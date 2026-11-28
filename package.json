@@ -1,0 +1,20 @@
+{
+  "name": "tandem",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "vitest run",
+    "gen": "node protocol/gen.mjs",
+    "dev": "flutter build web --no-web-resources-cdn && wrangler dev",
+    "deploy": "flutter build web --release --no-web-resources-cdn && wrangler deploy"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.9.2",
+    "culori": "^4.0.2",
+    "playwright-core": "^1.65.1",
+    "quicktype-core": "^26.0.0",
+    "typescript": "^7.0.2",
+    "vitest": "^4.1.12",
+    "wrangler": "^4.168.0"
+  }
+}

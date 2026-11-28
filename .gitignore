@@ -42,6 +42,10 @@ docs/hosting-alternatives.md
 **/build/
 coverage/
 
+# Node / Wrangler
+node_modules/
+.wrangler/
+
 # Symbolication / obfuscation
 app.*.symbols
 app.*.map.json

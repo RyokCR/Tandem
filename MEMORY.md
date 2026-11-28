@@ -4,7 +4,14 @@ Lasting context for this project: what was decided and why, what's still open, a
 
 ## Current state
 
-- **Spec 001, shared room with live cursors** (the walking skeleton, `specs/001-shared-room-live-cursors/`): spec approved 2026-11-25. Plan and tasks in progress. No code yet.
+- **Spec 001, shared room with live cursors** (the walking skeleton, `specs/001-shared-room-live-cursors/`): spec approved 2026-11-25. Plan and tasks approved 2026-11-25. T1–T8 done (uncommitted); next T9.
+
+## How to run and test
+
+From the repo root (spec 001 plan, D1, D11, D17):
+- Run locally: `npm run dev` (builds the Flutter web app, then `wrangler dev` serves it and the Worker at `http://localhost:8787`).
+- Test: `flutter analyze`, `flutter test` (Dart, `flutter_test`) and `npm test` (vitest: a `workers` project inside workerd and a `node` project).
+- Deploy: `npm run deploy`, by hand, after a one-time `npx wrangler login`.
 
 ## Decision log
 
@@ -33,13 +40,22 @@ Lasting context for this project: what was decided and why, what's still open, a
 | 2026-11-24 | Spec 001 (Q16): the 30 s disconnect limit is checked only for a foreground tab on an awake computer; background tabs and sleeping computers are best effort. | Browsers throttle background tabs and sleeping computers, so it can't be guaranteed there. |
 | 2026-11-24 | Spec 001 (Q17): the latency target is measured with only the 2 measuring tabs in the room. | A repeatable measurement. |
 | 2026-11-24 | Spec 001 (Q18): a new joiner sees an existing cursor only once that participant next moves; last positions are not kept or sent on join (FR-13 removed). | Simplifies the server: no per-room cursor state. |
+| 2026-11-25 | Protocol schema format: **JSON Schema**, one flat `Message` type, JSON on the wire; Dart and TypeScript generated with quicktype and committed, with a test that fails if they drift (spec 001 plan, D2). | P7 with the least tooling; plain JSON is easy to debug; message size doesn't matter at 20 messages/s. Protocol Buffers rejected (more tooling). |
+| 2026-11-25 | Measurements (NFR-1, NFR-2): a `?measure` console mode in the app plus `tools/measure.mjs` driving the installed Chrome with **playwright-core** (spec 001 plan, D15). | Repeatable numbers for P5; downloads no browsers. |
+| 2026-11-25 | Toolchain and packages: **Flutter stable, Node 24 LTS**. Flutter: `web_socket_channel`, `web`, `flutter_web_plugins`; dev `fake_async`. npm (dev): `wrangler`, `typescript`, `vitest`, `@cloudflare/vitest-plugin`, `quicktype-core`, `culori`, `playwright-core`. Flutter app at the repo root, Worker in `server/`, one root `package.json` (spec 001 plan, D1, D11–D14). Node and the test package updated 2026-11-25 (rows below). | Each package has one listed reason; the common check and deploy all run from the root. Node's built-in `WebSocket` serves `tools/check-deployed.mjs`. |
+| 2026-11-25 | Hosting: Cloudflare **Workers Free** plan, Worker `tandem` at `https://tandem.<subdomain>.workers.dev`; board links are `/<roomId>`, room connections `/ws/<roomId>`. Manual deploy (`npm run deploy`), no Cloudflare token in the repo or CI (spec 001 plan, D8, D17). | $0 and stops at its limits (P12); a path link is the shortest; no secrets needed anywhere (P11). |
+| 2026-11-25 | **Node 24 LTS** locally and in CI (`ci.yml` `node-version: 24`), replacing Node 22 (spec 001 T1a). | The dev machine has Node 24 LTS, which has the built-in `WebSocket`; local and CI should run the same version. |
+| 2026-11-25 | **`@cloudflare/vitest-plugin`** replaces `@cloudflare/vitest-pool-workers` for the workerd tests; same `cloudflareTest` API, only import paths changed (spec 001 T1a). | The old package was renamed to this one, is deprecated and gets no updates. |
+| 2026-11-28 | The server keeps accepting JSON messages with duplicate keys; the last value wins (JavaScript `JSON.parse` behavior, pinned by a spec 001 T3 test). | Harmless: the message that results is still checked in full. The spec doesn't address it, so no spec change is needed. |
+| 2026-11-28 | `stream_channel` (^2.1.4) is a direct Flutter dependency (spec 001 plan change, T6). | It provides D12's `StreamChannel`/`StreamChannelController`; it was already in the dependency tree (transitive via `flutter_test` and `web_socket_channel`), and the `depend_on_referenced_packages` lint requires importing only direct dependencies. |
+| 2026-11-28 | Web builds use `--no-web-resources-cdn` (`npm run dev` and `npm run deploy`): Flutter's engine files (CanvasKit) are bundled into `build/web` and served by our Worker, not loaded from Google's CDN (spec 001 plan change, D18). | Loading them from `www.gstatic.com` took a minute or more on the user's network, so loads exceeded FR-7's 10 s and NFR-2 was at risk. |
+| 2026-11-28 | Bundle one font: Roboto Regular (weight 400, Google Fonts download, OFL 1.1) as `assets/fonts/Roboto-Regular.ttf`, declared in `pubspec.yaml` and set as the theme's `fontFamily` (spec 001 plan change, D19). No `google_fonts` package. | Without it Flutter web fetched Roboto and Noto Sans Symbols from `fonts.gstatic.com` on every load, a third party on the load path that can delay the status text (FR-7, NFR-2, NFR-3). Now nothing on the load path leaves our origin. |
 
 ## Open questions
 
 Suggested answers in brackets. Not decided until they're moved to the decision log.
 
 - **How changes sync:** the server decides the final state, or clients merge with a CRDT. [A small custom CRDT: strokes can only be added or deleted, plus "latest edit wins" fields]
-- **Protocol schema:** the format the Dart and TypeScript code is generated from. [JSON Schema: plain JSON on the wire, easy to debug. Protocol Buffers if message size matters]
 - **Platforms for v1:** [Web and Android. iOS later, through cloud CI] Settled for spec 001 only: desktop web, Android in a later spec (decision log, Q2). Still open for v1 as a whole.
 - **Login:** [Anonymous rooms opened by link in v1. Accounts later] Settled for spec 001 only: anonymous, no accounts or names (spec 001 Out of scope; decision log, Q3). Still open for v1 as a whole.
 
