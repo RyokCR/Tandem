@@ -4,7 +4,7 @@ A collaborative whiteboard: users share a canvas, draw on it, and see each other
 
 ## Status
 
-Pre-spec. No code yet. The SDD tooling is set up in `.claude/`.
+Spec 001 (walking skeleton: shared room with live cursors) implemented and deployed at https://tandem.ryokwr.workers.dev; its final validation is pending. The SDD tooling is set up in `.claude/`.
 
 ## How we work
 

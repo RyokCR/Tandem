@@ -1,5 +1,5 @@
 # Spec 001 — Shared room with live cursors
-Status: approved (2026-11-25)
+Status: approved (2026-11-29; amended per Q19, NFR-3's verification; previously approved 2026-11-25)
 
 ## Context and objective
 Tandem has no code yet. This spec is the walking skeleton: the thinnest slice that goes end to end through the real, publicly deployed system. Two people open the same board link in their browsers, land in the same room, and each sees the other's pointer move on an empty board in near real time.
@@ -75,7 +75,7 @@ FR numbers are stable. Requirements added during clarification are numbered from
 ## Non-functional requirements
 - NFR-1 (P5): WHEN a participant moves their pointer, the other participant's screen SHALL show the live cursor at the new position within 250 ms at the 95th percentile. Measured against the deployed system in desktop Chrome on a reference connection, over at least 200 updates, with only the two measuring tabs in the room. Each update is timestamped when the sending tab registers the pointer movement and when the receiving tab first displays the cursor at that position, both on the same machine's clock.
 - NFR-2 (P1): A first-time visitor (empty browser cache) on a reference connection SHALL see the empty board and Connected within 10 seconds of opening a board link, as the median of 5 loads.
-- NFR-3 (P14): Every status (Definitions) SHALL be exposed to screen readers, and every status change SHALL be announced automatically without moving keyboard focus. Statuses SHALL meet WCAG AA contrast. The "Start a new board" control SHALL work with a keyboard. Verified with NVDA in desktop Chrome on Windows. The board area itself is exempt.
+- NFR-3 (P14): Every status (Definitions) SHALL be exposed to screen readers, and every status change SHALL be announced automatically without moving keyboard focus. Statuses SHALL meet WCAG AA contrast. The "Start a new board" control SHALL work with a keyboard. The board area itself is exempt. Verified by automated tests that check: each status's exact text is exposed to assistive technology; each status change is sent as an announcement while keyboard focus stays where it was; Tab reaches "Start a new board", and Enter and Space each activate it; each status text has a contrast ratio of at least 4.5:1 against its background. These tests verify what the app exposes to assistive technology, not the behaviour of a specific screen reader (see Out of scope).
 - NFR-4 (P12): Running the system SHALL cost $0 a month, using only free tiers with no paid add-ons. Reaching a free-tier limit SHALL never cause a charge; it may only refuse or stop service, and participants then see the ordinary statuses (for example Disconnected) or the page does not load.
 - NFR-5 (P13): The app SHALL work in current desktop Chrome, Edge and Firefox; these three are the acceptance targets. Mobile browsers are best effort and not checked for acceptance.
 - NFR-6: The project's common checks SHALL run automatically on every push to the repository and every pull request, with the result visible in the repository.
@@ -121,9 +121,10 @@ FR numbers are stable. Requirements added during clarification are numbered from
 - Custom domain.
 - Limits on connections or new rooms per client, beyond the per-room limit (FR-4) and the cursor rate limit (FR-17). For the backlog.
 - A specific capacity message when free-tier limits are reached. For the backlog.
+- A manual check with a real screen reader (NVDA in desktop Chrome on Windows). For the backlog.
 
 ## Completion criteria
-- Every FR and NFR has been checked, with evidence, against the deployed system, except NFR-6 (checked in the repository's CI results) and NFR-4 (checked in the hosting account: free tiers only, no paid add-ons).
+- Every FR and NFR has been checked, with evidence, against the deployed system, except NFR-6 (checked in the repository's CI results), NFR-4 (checked in the hosting account: free tiers only, no paid add-ons) and NFR-3 (checked by its automated tests, passing in the common checks).
 - On the public address: browser A opens the app and gets a new board link (FR-1); browser B (a different desktop browser among Chrome, Edge and Firefox) opens that link (FR-2); both show Connected (FR-6); each sees the other's live cursor follow the pointer in its own color (FR-8 to FR-10, FR-23); closing B removes its cursor from A within 2 seconds (FR-14).
 - The app has been checked in current desktop Chrome, Edge and Firefox (NFR-5).
 - The latency measurement for NFR-1 and the load measurement for NFR-2 have been run and their results recorded.
@@ -149,3 +150,6 @@ Resolved 2026-11-24:
 - Q16. The FR-21 30-second limit applies to acceptance only for a foreground tab on a computer that stays awake; background tabs and sleeping computers are best effort, and the tab shows Disconnected when it notices (FR-21).
 - Q17. NFR-1 is measured with only the 2 measuring tabs in the room (NFR-1).
 - Q18. Cut: a new joiner sees each existing cursor the next time that participant moves; last positions are not kept or sent on join. FR-13 removed, number not reused (Edge cases).
+
+Changed 2026-11-29 (after approval):
+- Q19. NFR-3's verification changed from a manual NVDA check to automated tests (user decision); the requirement itself is unchanged. A manual screen-reader check moved to the backlog (NFR-3, Out of scope, Completion criteria).

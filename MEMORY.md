@@ -4,9 +4,9 @@ Lasting context for this project: what was decided and why, what's still open, a
 
 ## Current state
 
-- **Spec 001, shared room with live cursors** (the walking skeleton, `specs/001-shared-room-live-cursors/`): spec approved 2026-11-25. Plan and tasks approved 2026-11-25. T1–T9 done (code committed). T10 in progress (steps 1, 2, 2b, 3 and 6 passed on the live build). T10a (Flutter pinned to 3.44.2 in CI and deploy) inserted 2026-11-29: step 1 done (workflows edited, uncommitted); awaiting the user's commit and push approval, then the `ci.yml` run, the deploy and the measure run on the new build.
-  - Deployed 2026-11-29 at `https://tandem.ryokwr.workers.dev` (version `8935f2de-0868-4246-970b-29e40fbba4c3`, deployment `44d42dc1-e7e6-4698-ab57-afb73e97e8e3`) via the manual "deploy" workflow (D21); `tools/check-deployed.mjs` 9/9 PASS from the runner. The seven local deploy attempts over 4G had failed (retry log under "Deploy").
-  - NFR-1 and NFR-2 measured from the runner with the "measure" workflow (D20), both passing: NFR-1 p95 52.0 ms over 427 updates, NFR-2 median 1142 ms. Run URLs not recorded (user decision 2026-11-29); figures in T9's Done line.
+- **Spec 001, shared room with live cursors** (the walking skeleton, `specs/001-shared-room-live-cursors/`): spec approved 2026-11-25, amended and re-approved 2026-11-29 (Q19). Plan and tasks approved 2026-11-25. Implementation complete 2026-11-29: T1–T10, T1a and T10a done (T10a pinned Flutter to 3.44.2 in CI and deploy). T10 manual acceptance passed: steps 1, 2, 2b, 3 and 6 on the earlier build `8935f2de-…` (not repeated on 3.44.2, user decision), step 4 (dropped connection) on `69ff0ebc-…`, step 5 by automated tests (Q19), step 7 via T10a. Next: the reviewer's FR-by-FR validation (Phase 5); the spec is set to "implemented" only after it and the user's sign-off.
+  - Live build: Flutter 3.44.2, version `69ff0ebc-30c3-4c51-adc4-001743a420c6` (deployment `2733a9ea-3084-4536-ba12-09eea5e30a57`, 2026-11-29 20:22:30 UTC) at `https://tandem.ryokwr.workers.dev`, via the manual "deploy" workflow (D21); `tools/check-deployed.mjs` 9/9 PASS from the runner. First deploy 2026-11-29 (version `8935f2de-…`, built with Flutter ≥ 3.47) replaced. The seven local deploy attempts over 4G had failed (retry log under "Deploy").
+  - NFR-1 and NFR-2 measured on this build from the runner with the "measure" workflow (D20), both passing: NFR-1 p95 66.9 ms over 410 updates, NFR-2 median 841 ms. Run URLs not recorded (user decision 2026-11-29); figures in T10a's Done line (the earlier build's in T9's).
   - Cloudflare account on the Workers Free plan, `workers.dev` subdomain `ryokwr.workers.dev`, `wrangler login` done on this machine. Free limits seen in the dashboard: 100,000 Workers requests a day, 200,000 observability events a day. Durable Objects free limits (https://developers.cloudflare.com/durable-objects/platform/pricing/, page dated 2026-11-13): 100,000 requests a day (HTTP requests and RPC sessions; incoming WebSocket messages are billed at 20:1), 13,000 GB-s of duration a day, SQLite 5 million rows read and 100,000 rows written a day, 5 GB stored in total. Over a limit, further operations of that type fail with an error; daily limits reset at 00:00 UTC.
 
 ## How to run and test
@@ -80,6 +80,7 @@ Retry log of the local attempts over the 4G link (why D21 exists; seven failed a
 | 2026-11-29 | NFR-1/NFR-2 are measured from a GitHub-hosted runner by the manually triggered `.github/workflows/measure.yml`: upload not measured, the runner's network figures recorded only (never failing the job), the job fails only if NFR-1 or NFR-2 prints FAIL; same `concurrency` group `deploy` as `deploy.yml`, without cancelling (spec 001 plan change, D20, approved). | The user's 4G link doesn't meet the spec's reference connection; a runner's datacenter network does, and it already has Chrome, `curl` and `xvfb-run`. |
 | 2026-11-29 | Spec 001 reading: "CI only runs the common checks" (Out of scope, Q5) means the automatic push/pull-request pipeline (`ci.yml`) only; the manual `deploy.yml` and `measure.yml` aren't covered by it. No spec change. | Agreed by the user with D20/D21: manual workflows are still manual deploys and measurements, and `ci.yml` keeps its three checks. |
 | 2026-11-29 | Flutter pinned to 3.44.2 (the dev machine's version) in `ci.yml` and `deploy.yml` (`subosito/flutter-action@v2` with `flutter-version: 3.44.2`, `channel: stable`), each followed by `flutter pub get --enforce-lockfile` (spec 001 plan change, D17, D21; task T10a). | The unpinned `channel: stable` runner got Flutter ≥ 3.47, whose `package:flutter/material.dart` deprecation made `flutter analyze` fail (3 infos, exit 1), and the live build `8935f2de-…` was built with a Flutter different from the one every local test used. Pinning makes analyze, test and build reproducible. |
+| 2026-11-29 | Spec 001 (Q19): NFR-3 verified by automated tests instead of a manual NVDA check; requirement unchanged. | User decision. P14 doesn't prescribe how it's checked and is still met. Avoids installing and running a screen reader for the walking skeleton. |
 
 ## Open questions
 
@@ -100,6 +101,8 @@ Undo where each user undoes only their own actions, shapes, offline drawing that
 From spec 001: a specific message when free-tier limits are reached, limits on connections and new rooms per client, automatic deployment from CI, names or labels on cursors. (Android and reconnecting are already planned for v1, in later specs.)
 
 Upgrade to the current Flutter stable and migrate `package:flutter/material.dart` to `package:material_ui` (deprecated since Flutter 3.47; affects `lib/board_screen.dart`, `lib/main.dart`, `test/board_screen_test.dart`), on a good connection (the SDK download is > 1 GB), as its own change; then move the CI and deploy pin to the new version.
+
+Manual screen-reader check of spec 001's statuses with NVDA in desktop Chrome on Windows (spec 001 Q19).
 
 ## Known challenges
 

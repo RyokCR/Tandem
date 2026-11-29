@@ -18,6 +18,8 @@ Approved 2026-11-29 by the user: D20 and D21. The user also agreed the spec read
 
 Change 2026-11-29 (during T10, decided by the user): Flutter is pinned to exactly 3.44.2, the dev machine's version (Dart 3.12.2), in `ci.yml` and `deploy.yml`, which used `channel: stable` with no version. The latest `ci.yml` run on `main` failed at `flutter analyze`: the runner got Flutter ≥ 3.47, which changed 7 SDK-pinned packages from those in `pubspec.lock`, rewrote `analysis_options.yaml`, and reports `package:flutter/material.dart` as deprecated (3 infos in `lib/board_screen.dart`, `lib/main.dart`, `test/board_screen_test.dart`; infos fail `flutter analyze` by default). The live build (version `8935f2de-…`) was built with that newer Flutter too, not the 3.44.2 used for every local test, so it is redeployed once from the pinned workflow and re-measured (T10a). Both workflows also run `flutter pub get --enforce-lockfile`, so CI never changes `pubspec.lock`. No code change. Moving to the current Flutter stable and `package:material_ui` goes to the backlog. See D17 and D21. The spec is unchanged. Scope and FR coverage are unchanged; T10a is inserted before T10's remaining steps.
 
+Change 2026-11-29 (during T10, decided by the user; spec change Q19, spec re-approved 2026-11-29): NFR-3 is verified by its automated tests (`test/board_screen_test.dart`, `server/test/repo.test.ts`) passing in the common checks, instead of a manual NVDA check; the manual screen-reader check goes to the backlog. The requirement, the code and D10's decision are unchanged. T10's NVDA step is replaced by that reference. Scope and task order are unchanged.
+
 This is the first spec, so the plan also covers the scaffolding it needs (Flutter web app, TypeScript Worker, CI). Nothing is scaffolded beyond what this spec uses: no Android platform folder, no storage tables, no auto-deploy.
 
 ## Needs approval
@@ -190,7 +192,7 @@ One screen, full window (FR-20, NFR-3):
 | D7 | Throttle with a leading send and one trailing send at `lastSent + 50 ms`; "pointer left" goes through the same throttle. | First movement goes out at once (NFR-1); the final position or the leaving is never lost (FR-19); the 50 ms spacing includes the leaving (FR-8). | A fixed 50 ms tick sending the latest position (adds up to 50 ms to every update). |
 | D8 | The app owns the address bar: `setUrlStrategy(null)` turns off Flutter's URL and history handling; `main.dart` calls `history.replaceState` and `location.assign` itself. Room ID = the address path after `/`; query and fragment are ignored. | Flutter's router writes its own history entries, which would break the Back behavior of FR-1 and FR-29. A path link is the shortest; the query is free for `?measure`. | Flutter Router with the path URL strategy; the hash link `/#/<id>` (Flutter's default; longer, and still Flutter-managed history). |
 | D9 | "Start a new board" is a full page load of `/`, and a page restored from the back/forward cache reloads. | Every address is then "handled as newly opened" (FR-20) by the same startup code, and leaving the old page closes its socket as a clean leave. | Resetting state inside the app (would have to reproduce the history rules by hand). |
-| D10 | Semantics forced on at startup (`ensureSemantics`); every status change sent through Flutter's semantics announcement API. | NVDA users get the status without first finding Flutter's hidden "Enable accessibility" button; an explicit announcement per change doesn't depend on DOM diffing (NFR-3). | Flutter's default opt-in semantics; a `liveRegion` alone. |
+| D10 | Semantics forced on at startup (`ensureSemantics`); every status change sent through Flutter's semantics announcement API. | Screen-reader users get the status without first finding Flutter's hidden "Enable accessibility" button; an explicit announcement per change doesn't depend on DOM diffing (NFR-3). | Flutter's default opt-in semantics; a `liveRegion` alone. |
 | D11 | Server tests with vitest and `@cloudflare/vitest-plugin` (real workerd, Durable Objects, WebSockets, alarms); a second vitest project in plain Node for repo checks and tools. | Tests the real runtime; `npm test` stays one command. Repo checks need the file system, which workerd tests don't have. | Mocking the Durable Object API by hand; Jest. |
 | D12 | Client tests with `flutter_test`; `RoomClient` tested over a `StreamChannelController` with `fake_async`. | The 10 s and 25 s timers and the 50 ms throttle are tested without waiting. `StreamChannel` is the interface `WebSocketChannel` already implements, so no new abstraction (P6). | Real-time waits (slow, flaky); a hand-made socket interface. |
 | D13 | `web_socket_channel` for the connection; `package:web` only in `main.dart`. | Same connection code will run on Android (P13); the address bar exists only in the browser, which is the reason for the web-only file. | Browser `WebSocket` through `package:web` (would be rewritten for Android). |
@@ -218,7 +220,7 @@ Runner: `flutter test` (Dart, VM) and `npm test` (vitest: `workers` and `node` p
 | `server/test/repo.test.ts` | `generate()` output equals the committed `lib/protocol.g.dart` and `server/src/protocol.ts`; palette rules from `lib/colors.dart`. P7, FR-10, NFR-3 | Running out of colors is impossible (10 colors = 10 participants). |
 | `tools/measure.test.mjs` | `matchLatencies`, `percentile`, `median` on small fixed inputs. NFR-1, NFR-2 | — |
 
-Not automated (checked by hand in the last tasks, with the reason): browser address bar and Back behavior (FR-1, FR-29), NVDA announcements (NFR-3), the three browsers (NFR-5), a real dropped connection (FR-15, FR-21), the deployed address (FR-18), the hosting plan (NFR-4), CI results on GitHub (NFR-6). Background tabs and sleeping computers are best effort and not checked (FR-21). Browser zoom is checked at 100% only.
+Not automated (checked by hand in the last tasks, with the reason): browser address bar and Back behavior (FR-1, FR-29), the three browsers (NFR-5), a real dropped connection (FR-15, FR-21), the deployed address (FR-18), the hosting plan (NFR-4), CI results on GitHub (NFR-6). Background tabs and sleeping computers are best effort and not checked (FR-21). Browser zoom is checked at 100% only.
 
 ## Principles check
 - **P1** OK: no account; a link opens the board; NFR-2 measured.
@@ -265,7 +267,7 @@ Not automated (checked by hand in the last tasks, with the reason): browser addr
 | FR-29 | `board_screen.dart` (button), `main.dart` (`location.assign`), `web/index.html` | `board_screen_test.dart`; T7, T10 |
 | NFR-1 | `main.dart` (`?measure`), `tools/measure.mjs` | `measure.test.mjs`; run in T9 |
 | NFR-2 | `main.dart` (`?measure`), `tools/measure.mjs` | run in T9 |
-| NFR-3 | `board_screen.dart`, `main.dart` (`ensureSemantics`), `colors.dart` | `board_screen_test.dart`, `repo.test.ts`; NVDA in T10 |
+| NFR-3 | `board_screen.dart`, `main.dart` (`ensureSemantics`), `colors.dart` | `board_screen_test.dart`, `repo.test.ts` |
 | NFR-4 | `wrangler.jsonc` (Free plan, SQLite class) | account check in T10 |
 | NFR-5 | — | T10 (Chrome, Edge, Firefox) |
 | NFR-6 | `.github/workflows/ci.yml` | T1 locally, GitHub result in T10 |
@@ -278,7 +280,7 @@ Each step leaves the common check green.
 4. Client pure logic and colors (T5), `RoomClient` (T6), screen and browser glue, first local two-browser run (T7).
 5. Measurement mode and tool (T8).
 6. Deployed checks tool, deploy from the manually triggered `deploy.yml` (D21), checks and measurements on the public address (T9).
-7. Pin Flutter 3.44.2 in CI and deploy, redeploy and re-measure (T10a, change 2026-11-29); manual acceptance in the three browsers and with NVDA, CI result, hosting plan, docs (T10).
+7. Pin Flutter 3.44.2 in CI and deploy, redeploy and re-measure (T10a, change 2026-11-29); manual acceptance in the three browsers, CI result, hosting plan, docs (T10).
 
 ## Open questions
 None blocking. The choices under "Needs approval" carry suggested defaults and are settled by approving this plan.
