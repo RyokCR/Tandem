@@ -1,0 +1,85 @@
+# Manual deploy to Cloudflare from a GitHub-hosted runner (spec 001 plan, D21).
+# Run it from the Actions tab: "deploy" → Run workflow on main.
+name: deploy
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+env:
+  ADDR: https://tandem.ryokwr.workers.dev
+
+defaults:
+  run:
+    # An explicit bash runs with -eo pipefail, so a piped command keeps its failing exit code.
+    shell: bash
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+
+      - name: Build web app (engine files bundled, D18)
+        run: |
+          flutter build web --release --no-web-resources-cdn
+          if ! grep -qF '"useLocalCanvasKit":true' build/web/flutter_bootstrap.js; then
+            echo '::error::build/web/flutter_bootstrap.js lacks "useLocalCanvasKit":true'
+            exit 1
+          fi
+
+      - name: Deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          npx wrangler deploy | tee deploy.log
+          if ! grep -q 'Current Version ID' deploy.log; then
+            echo '::error::wrangler printed no version ID'
+            exit 1
+          fi
+          {
+            echo '### Deploy'
+            echo '```'
+            grep -E 'workers\.dev|Current Version ID' deploy.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check deployments list
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          out=$(npx wrangler deployments list --json)
+          printf '### Deployments\n```\n%s\n```\n' "$out" >> "$GITHUB_STEP_SUMMARY"
+          compact=$(tr -d '[:space:]' <<< "$out")
+          if [ -z "$compact" ] || [ "$compact" = "[]" ]; then
+            echo '::error::wrangler deployments list shows no deployment'
+            exit 1
+          fi
+
+      - name: Wait for the public address
+        run: curl --fail --silent --show-error --output /dev/null --retry 10 --retry-delay 3 --retry-all-errors "$ADDR/"
+
+      - name: Deployed checks
+        run: |
+          set +e
+          node tools/check-deployed.mjs "$ADDR" 2>&1 | tee check.log
+          status=$?
+          set -e
+          printf '### check-deployed\n```\n%s\n```\n' "$(cat check.log)" >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"

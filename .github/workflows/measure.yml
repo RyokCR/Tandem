@@ -1,0 +1,71 @@
+# Manual NFR-1/NFR-2 measurement on the public address from a GitHub-hosted runner (spec 001 plan, D20).
+# Run it from the Actions tab after a green "deploy" run: "measure" → Run workflow on main.
+name: measure
+
+on:
+  workflow_dispatch:
+    inputs:
+      address:
+        description: Public address to measure
+        default: https://tandem.ryokwr.workers.dev
+        required: true
+
+permissions:
+  contents: read
+
+# Same group as deploy.yml: a measurement waits for a running deploy and never overlaps it.
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+env:
+  ADDR: ${{ inputs.address }}
+
+defaults:
+  run:
+    # An explicit bash runs with -eo pipefail, so a piped command keeps its failing exit code.
+    shell: bash
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+
+      - name: Preinstalled Chrome and virtual display
+        run: |
+          google-chrome --version
+          command -v xvfb-run
+
+      # Recorded only, never compared: whether they meet the reference is judged in T9's Done line.
+      - name: Network figures
+        run: |
+          rtts=$(for i in 1 2 3 4 5; do
+            curl --silent --show-error --output /dev/null --write-out '%{time_namelookup} %{time_connect}\n' "$ADDR/"
+          done | awk '{ printf "%.1f\n", ($2 - $1) * 1000 }' | sort -n)
+          rtt=$(sed -n 3p <<< "$rtts")
+          downs=$(for i in 1 2 3; do
+            curl --silent --show-error --output /dev/null --write-out '%{speed_download}\n' "$ADDR/canvaskit/canvaskit.wasm"
+          done | awk '{ printf "%.1f ", $1 * 8 / 1000000 }')
+          {
+            echo '### Network figures'
+            echo '```'
+            echo "round trip: ${rtt} ms median TCP connect of 5 ($(tr '\n' ' ' <<< "$rtts")ms) (reference: <= 100 ms)"
+            echo "download: ${downs}Mbit/s, 3 runs of canvaskit/canvaskit.wasm (reference: >= 10 Mbit/s)"
+            echo 'upload: not measured (no endpoint on the public address accepts large uploads; upstream cursor traffic is ~1 KB/s, so upload barely matters for NFR-1/NFR-2)'
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: NFR-1 and NFR-2
+        run: |
+          set +e
+          xvfb-run node tools/measure.mjs "$ADDR" 2>&1 | tee measure.log
+          status=$?
+          set -e
+          printf '### measure.mjs\n```\n%s\n```\n' "$(cat measure.log)" >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"

@@ -4,14 +4,42 @@ Lasting context for this project: what was decided and why, what's still open, a
 
 ## Current state
 
-- **Spec 001, shared room with live cursors** (the walking skeleton, `specs/001-shared-room-live-cursors/`): spec approved 2026-11-25. Plan and tasks approved 2026-11-25. T1–T8 done (uncommitted); next T9.
+- **Spec 001, shared room with live cursors** (the walking skeleton, `specs/001-shared-room-live-cursors/`): spec approved 2026-11-25. Plan and tasks approved 2026-11-25. T1–T8 done and committed. T9 in progress (2026-11-28):
+  - Step 1 done: `tools/check-deployed.mjs` prints 9/9 PASS against `http://localhost:8787` (uncommitted).
+  - Step 2 partly done: Cloudflare account on the Workers Free plan, `workers.dev` subdomain `ryokwr.workers.dev`, `wrangler login` succeeded on this machine. Free limits seen in the dashboard: 100,000 Workers requests a day, 200,000 observability events a day. Durable Objects free limits (https://developers.cloudflare.com/durable-objects/platform/pricing/, page dated 2026-11-13): 100,000 requests a day (HTTP requests and RPC sessions; incoming WebSocket messages are billed at 20:1), 13,000 GB-s of duration a day, SQLite 5 million rows read and 100,000 rows written a day, 5 GB stored in total. Over a limit, further operations of that type fail with an error; daily limits reset at 00:00 UTC.
+  - Step 3 (deploy) NOT done. Three `npm run deploy` runs on 2026-11-28 (00:49, 01:02 and 01:16 UTC) all failed while uploading the 40 static assets (`fetch failed`, undici `UND_ERR_CONNECT_TIMEOUT` to `api.cloudflare.com`, 10 s connect timeout, even with `NODE_OPTIONS`); the third was stopped mid-retry. The first run's `assets-upload-session` call created an empty `tandem` service, which is what the dashboard shows. `wrangler deployments list` and `wrangler versions list` return `[]`, and `https://tandem.ryokwr.workers.dev` answers 404 "error code: 1042" on every path. Two more attempts, user-approved, on 2026-11-29 (03:58 and 04:04 UTC) also failed. Short requests to `api.cloudflare.com` work from Node with `NODE_OPTIONS`; what fails is the large parallel `POST /workers/assets/upload` bodies (retry log under "Deploy"). Still `[]`, still 1042. Seven failed attempts in all; the user then chose to deploy from a GitHub runner (D21, approved 2026-11-29).
+  - 2026-11-29: plan changes D20 and D21 approved. Workflows written (uncommitted): `.github/workflows/deploy.yml` (manual deploy, D21) and `.github/workflows/measure.yml` (manual NFR-1/NFR-2 measurement, D20); `tools/measure.mjs` now exits 1 when NFR-1 or NFR-2 prints FAIL. Waiting on the user for: the Cloudflare token and the two repository secrets, approval of the commit, then of the push to `main`, then the "deploy" run (steps 3c–3d, 4), then the "measure" run (step 5).
+  - Public address once deployed: `https://tandem.ryokwr.workers.dev`.
 
 ## How to run and test
 
 From the repo root (spec 001 plan, D1, D11, D17):
 - Run locally: `npm run dev` (builds the Flutter web app, then `wrangler dev` serves it and the Worker at `http://localhost:8787`).
 - Test: `flutter analyze`, `flutter test` (Dart, `flutter_test`) and `npm test` (vitest: a `workers` project inside workerd and a `node` project).
-- Deploy: `npm run deploy`, by hand, after a one-time `npx wrangler login`.
+- Deploy: the manual "deploy" workflow on GitHub Actions (`.github/workflows/deploy.yml`, D21; procedure below). Local fallback: `npm run deploy` after a one-time `npx wrangler login`.
+- Measure NFR-1/NFR-2 on the public address: the manual "measure" workflow (`.github/workflows/measure.yml`, D20), after a green deploy run.
+
+### Windows and slow-network notes (2026-11-28)
+
+- PowerShell's execution policy blocks `npm.ps1`/`npx.ps1`: use `npm.cmd` / `npx.cmd` (or the user may choose to run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`).
+- On the slow 4G link, Node 24's network family auto-selection gives each connection attempt only 250 ms, so Node (wrangler, npm, `fetch`) fails with `ETIMEDOUT` while curl works. Fix, in each PowerShell window: `$env:NODE_OPTIONS = "--network-family-autoselection-attempt-timeout=2000"`. Verified 2026-11-28: with it, `wrangler login` succeeded.
+- Large npm downloads may still fail on this link. Workaround used in T1 and T8: download the tarball with curl from `registry.npmjs.org`, check its sha512 against the registry's `dist.integrity`, `npm cache add` it, then install. T8 also needed a hand-written `package-lock.json` entry and `npm install --offline`, because npm couldn't fetch playwright-core's registry metadata.
+
+### Deploy (spec 001 plan, D21)
+
+One-time setup (user): a Cloudflare API token from the "Edit Cloudflare Workers" template, Account Resources = the user's account only, Zone Resources = all zones from that account, no IP filter; pasted straight into the GitHub repository secret `CLOUDFLARE_API_TOKEN` (never into a file, a terminal or a chat), plus `CLOUDFLARE_ACCOUNT_ID` (Settings → Secrets and variables → Actions). Workflows must be on `main` to be triggered.
+
+Each deploy:
+1. GitHub → Actions → "deploy" → Run workflow on `main`. It builds the web app (checks `"useLocalCanvasKit":true`), runs `wrangler deploy` (URL and version ID in the job summary), checks `wrangler deployments list` isn't empty, waits for `https://tandem.ryokwr.workers.dev/` to answer, then runs `tools/check-deployed.mjs` on it (every line must be PASS). On a Cloudflare authentication or permission error, stop and report; don't widen the token.
+2. After a green deploy: Actions → "measure" → Run workflow (input `address`, default the public address). It records the runner's round trip and download figures (upload not measured) and runs `tools/measure.mjs`; it fails only if NFR-1 or NFR-2 prints FAIL (or on a setup error).
+
+Local fallback (only on a good connection), in one PowerShell window from `C:\repos\Tandem`:
+1. `$env:NODE_OPTIONS = "--network-family-autoselection-attempt-timeout=2000"`
+2. `npx.cmd wrangler whoami` (run `npx.cmd wrangler login` again if not logged in).
+3. `npm.cmd run deploy` (needs the user's explicit approval), then `npx.cmd wrangler deployments list` must not print `[]`. Wrangler's debug logs are in `%APPDATA%\xdg.config\.wrangler\logs`.
+4. `node tools/check-deployed.mjs https://tandem.ryokwr.workers.dev`: every line must be PASS (FR-17 and FR-25 are timing-sensitive over a slow link).
+
+Retry log of the local attempts over the 4G link (why D21 exists; seven failed attempts in all, per plan D21). Logged ones: 2026-11-28 00:49, 01:02, 01:16 UTC (`npm run deploy`) and 2026-11-29 03:58 (`npm.cmd run deploy`) and 04:04 UTC (`npx.cmd wrangler deploy`), the last two with `NODE_OPTIONS`. Each time the build and the short API calls (service, deployments, `assets-upload-session`) worked, and the parallel multi-MB `POST /workers/assets/upload` calls failed (`UND_ERR_CONNECT_TIMEOUT`, `write ECONNRESET`, `UND_ERR_HEADERS_TIMEOUT`); wrangler has no setting for those timeouts. Logs of the last two: `wrangler-2026-11-29_03-58-57_185.log`, `wrangler-2026-11-29_04-04-03_158.log` in `%APPDATA%\xdg.config\.wrangler\logs`.
 
 ## Decision log
 
@@ -50,6 +78,9 @@ From the repo root (spec 001 plan, D1, D11, D17):
 | 2026-11-28 | `stream_channel` (^2.1.4) is a direct Flutter dependency (spec 001 plan change, T6). | It provides D12's `StreamChannel`/`StreamChannelController`; it was already in the dependency tree (transitive via `flutter_test` and `web_socket_channel`), and the `depend_on_referenced_packages` lint requires importing only direct dependencies. |
 | 2026-11-28 | Web builds use `--no-web-resources-cdn` (`npm run dev` and `npm run deploy`): Flutter's engine files (CanvasKit) are bundled into `build/web` and served by our Worker, not loaded from Google's CDN (spec 001 plan change, D18). | Loading them from `www.gstatic.com` took a minute or more on the user's network, so loads exceeded FR-7's 10 s and NFR-2 was at risk. |
 | 2026-11-28 | Bundle one font: Roboto Regular (weight 400, Google Fonts download, OFL 1.1) as `assets/fonts/Roboto-Regular.ttf`, declared in `pubspec.yaml` and set as the theme's `fontFamily` (spec 001 plan change, D19). No `google_fonts` package. | Without it Flutter web fetched Roboto and Noto Sans Symbols from `fonts.gstatic.com` on every load, a third party on the load path that can delay the status text (FR-7, NFR-2, NFR-3). Now nothing on the load path leaves our origin. |
+| 2026-11-29 | **Reversed** the "no Cloudflare token in the repo or CI" part of the 2026-11-25 Hosting row: deploys run from the manually triggered `.github/workflows/deploy.yml` on a GitHub-hosted runner, with `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` as GitHub repository secrets, passed only to the two `wrangler` steps; still no secret in the repo (P11: the host's secret store). Token: the "Edit Cloudflare Workers" template as is, limited to the user's account. `npm run deploy` stays as the local fallback (spec 001 plan change, D21). | Seven deploy attempts over the user's 4G link failed uploading the static assets; the user chose to deploy from CI. Still a manual deploy (spec Q5); automatic deployment stays out of scope. |
+| 2026-11-29 | NFR-1/NFR-2 are measured from a GitHub-hosted runner by the manually triggered `.github/workflows/measure.yml`: upload not measured, the runner's network figures recorded only (never failing the job), the job fails only if NFR-1 or NFR-2 prints FAIL; same `concurrency` group `deploy` as `deploy.yml`, without cancelling (spec 001 plan change, D20, approved). | The user's 4G link doesn't meet the spec's reference connection; a runner's datacenter network does, and it already has Chrome, `curl` and `xvfb-run`. |
+| 2026-11-29 | Spec 001 reading: "CI only runs the common checks" (Out of scope, Q5) means the automatic push/pull-request pipeline (`ci.yml`) only; the manual `deploy.yml` and `measure.yml` aren't covered by it. No spec change. | Agreed by the user with D20/D21: manual workflows are still manual deploys and measurements, and `ci.yml` keeps its three checks. |
 
 ## Open questions
 

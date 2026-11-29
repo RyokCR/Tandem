@@ -106,6 +106,7 @@ async function latency(browser, base) {
   console.log(`  updates matched: ${ms.length} (sent ${a.lines.filter((l) => l.kind === "sent").length}, shown ${b.lines.filter((l) => l.kind === "shown").length})`);
   console.log(`  p50 ${percentile(ms, 50).toFixed(1)} ms, p95 ${p95.toFixed(1)} ms, max ${Math.max(...ms).toFixed(1)} ms`);
   console.log(`  ${ok ? "PASS" : "FAIL"} (target: p95 <= 250 ms over >= 200 updates)`);
+  if (!ok) process.exitCode = 1;
   await context.close();
 }
 
@@ -126,6 +127,7 @@ async function loads(browser, base) {
   }
   const m = median(times);
   console.log(`  median ${m.toFixed(0)} ms: ${m <= 10_000 ? "PASS" : "FAIL"} (target: <= 10000 ms)`);
+  if (m > 10_000) process.exitCode = 1;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
