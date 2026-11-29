@@ -1,5 +1,5 @@
 # Spec 001 — Shared room with live cursors
-Status: approved (2026-11-29; amended per Q19, NFR-3's verification; previously approved 2026-11-25)
+Status: implemented (2026-11-29; validated FR by FR, verdict APPROVED; approved 2026-11-29, amended per Q19; previously approved 2026-11-25)
 
 ## Context and objective
 Tandem has no code yet. This spec is the walking skeleton: the thinnest slice that goes end to end through the real, publicly deployed system. Two people open the same board link in their browsers, land in the same room, and each sees the other's pointer move on an empty board in near real time.

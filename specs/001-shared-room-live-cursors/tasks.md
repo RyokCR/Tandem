@@ -1,5 +1,5 @@
 # Tasks 001 — Shared room with live cursors
-From spec.md (approved 2026-11-29, amended per Q19) and plan.md (approved 2026-11-25). Status: T1–T10 done (T1a and T10a included); awaiting validation
+From spec.md (approved 2026-11-29, amended per Q19) and plan.md (approved 2026-11-25). Status: done (T1–T10 incl. T1a, T10a); validated 2026-11-29, APPROVED
 Common check after every task: `flutter analyze`, `flutter test` and `npm test` must all pass, run from the repo root.
 
 Steps marked **[USER]** need the user (accounts, logins, deploys, pushes, manual browser checks). The implementer prepares everything else, then stops and asks. Never commit or push without the user's explicit yes for that action.
