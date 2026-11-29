@@ -23,7 +23,7 @@ Pre-spec. No code yet. The SDD tooling is set up in `.claude/`.
 
 ## Stack
 
-Decided (see `MEMORY.md`: decision log, and "How to run and test"). Packages, toolchain (Flutter stable, Node 24) and how to run and test were settled with the spec 001 plan on 2026-11-25.
+Decided (see `MEMORY.md`: decision log, and "How to run and test"). Packages, toolchain (Flutter 3.44.2, pinned in CI and deploy, Node 24) and how to run and test were settled with the spec 001 plan on 2026-11-25.
 
 - **Client:** Flutter (web and Android).
 - **Server:** TypeScript on Cloudflare Workers + Durable Objects, one Durable Object per room with its SQLite storage.
