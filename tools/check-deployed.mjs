@@ -137,9 +137,10 @@ async function main(base) {
     b.ws.send(new Uint8Array([123, 125]));
     b.send({ type: "cursor", x: 7, y: 8 });
     const want = [{ type: "cursor", color: b.color, x: 7, y: 8 }];
-    await c.until(() => c.got.length >= 1, "the valid cursor after the invalid ones");
+    // Every receiver, not just c: a late copy would land in the next check's inbox.
+    for (const p of others(b)) await p.until(() => p.got.length >= 1, "the valid cursor after the invalid ones");
     await sleep(QUIET_MS);
-    assert(isDeepStrictEqual(c.got, want), `another participant got ${show(c.got)}`);
+    for (const p of others(b)) assert(isDeepStrictEqual(p.got, want), `color ${p.color} got ${show(p.got)}`);
     assert(b.got.length === 0, `sender got ${show(b.got)}`);
     assert(!b.closed && b.ws.readyState === WebSocket.OPEN, "sender's connection was closed");
     return `${bad.length + 1} invalid messages (incl. binary, 1029 bytes) not forwarded, nothing sent back, sender open, its next valid cursor forwarded`;
@@ -152,7 +153,8 @@ async function main(base) {
     await sleep(1100); // also lets the window slide
     const burst = d.got.map((m) => m.x);
     c.send({ type: "cursor", x: 999, y: 0 });
-    await d.until(() => d.got.length > burst.length, "the update after the window");
+    // Every receiver, not just d: a late copy would land in FR-14's inbox (deploy run 2026-11-29).
+    for (const p of others(c)) await p.until(() => p.got.at(-1)?.x === 999, "the update after the window");
     const want = Array.from({ length: 30 }, (_, i) => i + 1);
     assert(isDeepStrictEqual(burst, want), `burst of 31 forwarded ${show(burst)}`);
     assert(d.got.at(-1).x === 999, `after 1.1 s got ${show(d.got.at(-1))}`);
