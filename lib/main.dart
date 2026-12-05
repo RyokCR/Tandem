@@ -14,6 +14,7 @@ import 'board_screen.dart';
 import 'room_client.dart';
 import 'room_id.dart';
 import 'room_state.dart';
+import 'strokes.dart';
 
 void main() {
   // The app owns the address bar and history (D8); semantics on from the
@@ -33,9 +34,15 @@ void main() {
 
   if (!isValidRoomId(id)) {
     _run(
-      ValueNotifier((status: Status.invalidLink, cursors: const {})),
-      (_) {},
-      startNewBoard,
+      BoardScreen(
+        state: ValueNotifier((status: Status.invalidLink, cursors: const {})),
+        board: ValueNotifier(emptyBoard),
+        onPointer: (_) {},
+        onStrokeDown: (_) {},
+        onStrokeMove: (_) {},
+        onStrokeUp: (_) {},
+        onStartNewBoard: startNewBoard,
+      ),
     );
     return;
   }
@@ -48,17 +55,28 @@ void main() {
     Duration(milliseconds: 10000 - nowMs()),
     nowMs,
   );
+  BoardScreen screen(ValueChanged<Offset?> onPointer) => BoardScreen(
+    state: client.state,
+    board: client.board,
+    onPointer: onPointer,
+    onStrokeDown: client.strokeDown,
+    onStrokeMove: client.strokeMove,
+    onStrokeUp: client.strokeUp,
+    onStartNewBoard: startNewBoard,
+  );
   if (!Uri.base.queryParameters.containsKey('measure')) {
-    _run(client.state, client.pointer, startNewBoard);
+    _run(screen(client.pointer));
     return;
   }
   // Measurement mode (plan D15, tools/measure.mjs): console lines only;
   // nothing changes on screen or on the wire.
   _logShown(client.state);
-  _run(client.state, (p) {
-    if (p != null) _log('sent', '${p.dx} ${p.dy}');
-    client.pointer(p);
-  }, startNewBoard);
+  _run(
+    screen((p) {
+      if (p != null) _log('sent', '${p.dx} ${p.dy}');
+      client.pointer(p);
+    }),
+  );
 }
 
 /// `tandem:<kind> <t> ...` with t on the machine's clock, comparable across
@@ -89,21 +107,13 @@ void _logShown(ValueListenable<RoomState> state) {
   });
 }
 
-void _run(
-  ValueListenable<RoomState> state,
-  ValueChanged<Offset?> onPointer,
-  VoidCallback onStartNewBoard,
-) => runApp(
+void _run(BoardScreen screen) => runApp(
   MaterialApp(
     title: 'Tandem',
     debugShowCheckedModeBanner: false,
     // The bundled font (plan D19); without it Flutter web downloads Roboto
     // from fonts.gstatic.com.
     theme: ThemeData(fontFamily: 'Roboto'),
-    home: BoardScreen(
-      state: state,
-      onPointer: onPointer,
-      onStartNewBoard: onStartNewBoard,
-    ),
+    home: screen,
   ),
 );
