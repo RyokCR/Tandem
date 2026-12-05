@@ -56,6 +56,18 @@ Board admittedBoard(int ownColor) => (
   notice: false,
 );
 
+/// The selection changed (RoomClient's selectColor/selectWidth); strokes
+/// already started keep theirs (FR-9, FR-13).
+Board withSelection(Board b, {int? color, double? width}) => (
+  strokes: b.strokes,
+  drawing: b.drawing,
+  lastPointMs: b.lastPointMs,
+  nextLocal: b.nextLocal,
+  color: color ?? b.color,
+  width: width ?? b.width,
+  notice: b.notice,
+);
+
 /// A server `start`/`points`/`end`/`accepted`/`refused` (plan: Algorithm,
 /// client board); anything that doesn't fit returns [b] unchanged (FR-17 to
 /// FR-20, FR-24).

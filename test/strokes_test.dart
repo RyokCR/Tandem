@@ -43,17 +43,6 @@ List<List<Object?>> view(Board b) => [
     [s.number, s.local, s.color, s.width, s.points, s.done],
 ];
 
-/// The selection changed (what RoomClient's selectColor/selectWidth do).
-Board select(Board b, {int? color, double? width}) => (
-  strokes: b.strokes,
-  drawing: b.drawing,
-  lastPointMs: b.lastPointMs,
-  nextLocal: b.nextLocal,
-  color: color ?? b.color,
-  width: width ?? b.width,
-  notice: b.notice,
-);
-
 /// An own stroke in progress / an own stroke ended, both unanswered.
 Board pressed(Board b) => pressStroke(b, const Offset(1, 1), 0).board;
 Board drawn(Board b) => releaseStroke(pressed(b), null, 0).board;
@@ -335,7 +324,7 @@ void main() {
   group('drawing', () {
     test('a press starts a stroke in the selected color and width at the '
         'position rounded to 0.1 (FR-1, FR-9, FR-13, D4)', () {
-      final b = select(admittedBoard(3), width: 8);
+      final b = withSelection(admittedBoard(3), width: 8);
       final r = pressStroke(b, const Offset(12.34, 56.789), 1000);
       expect(wire(r.send), [
         startWire(3, 8, [12.3, 56.8]),
@@ -532,7 +521,7 @@ void main() {
     test('a selection change mid-stroke applies only to the next stroke '
         '(FR-9, FR-13)', () {
       var b = pressStroke(admittedBoard(1), Offset.zero, 0).board;
-      b = select(b, color: 6, width: 2);
+      b = withSelection(b, color: 6, width: 2);
       b = moveStroke(b, const Offset(3, 3), 16).board;
       b = releaseStroke(b, null, 20).board;
       expect(view(b).single.sublist(2, 4), [1, 4.0]);
@@ -542,6 +531,26 @@ void main() {
       ]);
       expect(view(r.board).last.sublist(2, 4), [6, 2.0]);
     });
+  });
+
+  test('withSelection changes only the selection given (FR-9, FR-13)', () {
+    final b = (
+      strokes: pressed(admittedBoard(1)).strokes,
+      drawing: 0,
+      lastPointMs: 7,
+      nextLocal: 1,
+      color: 1,
+      width: 4.0,
+      notice: true,
+    );
+    final c = withSelection(b, color: 9);
+    expect((c.color, c.width), (9, 4.0));
+    final w = withSelection(c, width: 8);
+    expect((w.color, w.width), (9, 8.0));
+    expect(
+      (w.strokes, w.drawing, w.lastPointMs, w.nextLocal, w.notice),
+      (b.strokes, 0, 7, 1, true),
+    );
   });
 
   test('endOwnStroke ends the own stroke in progress and keeps every stroke '
@@ -689,7 +698,7 @@ void main() {
                 sim.draw(
                   tab,
                   (b) => pressStroke(
-                    select(b, width: width),
+                    withSelection(b, width: width),
                     pos() ?? Offset.zero,
                     now,
                   ),

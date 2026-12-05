@@ -1,14 +1,37 @@
+import 'dart:convert';
+
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:stream_channel/stream_channel.dart';
 import 'package:tandem/room_client.dart';
 import 'package:tandem/room_state.dart';
+import 'package:tandem/strokes.dart';
 
 const welcome = '{"type":"welcome","color":2}';
 const full = '{"type":"full"}';
 const ping = '{"type":"ping"}';
 String cursor(int c, double x, double y) =>
     '{"type":"cursor","color":$c,"x":$x,"y":$y}';
+
+// Server stroke messages (spec 002 plan: Protocol).
+String sStart(int n, int c, num w, List<num> p) => jsonEncode({
+  'type': 'start',
+  'stroke': n,
+  'color': c,
+  'width': w,
+  'points': p,
+});
+String sPoints(int n, List<num> p) =>
+    jsonEncode({'type': 'points', 'stroke': n, 'points': p});
+String sEnd(int n) => '{"type":"end","stroke":$n}';
+String sAccepted(int n) => '{"type":"accepted","stroke":$n}';
+const sRefused = '{"type":"refused"}';
+
+/// Strokes as comparable values: [number, local, color, width, points, done].
+List<List<Object?>> view(Board b) => [
+  for (final s in b.strokes)
+    [s.number, s.local, s.color, s.width, s.points, s.done],
+];
 
 /// A RoomClient over a fake socket under fake time. [sent] records what
 /// reached the server side, with the fake time it arrived.
@@ -37,6 +60,7 @@ class Harness {
   }
 
   Status get status => client.state.value.status;
+  Board get board => client.board.value;
   List<String> get sentMessages => [for (final (_, m) in sent) m];
 
   void receive(Object raw) {
@@ -269,5 +293,318 @@ void main() {
       h.receive(cursor(1, 1, 2));
       h.expectState(Status.connected, {1: const Offset(1, 2)});
     });
+  });
+
+  group('drawing (spec 002)', () {
+    /// Every stroke and selection call, with time passing between them.
+    void tryDraw(Harness h) {
+      h.client.selectColor(5);
+      h.client.selectWidth(8);
+      h.client.strokeDown(const Offset(1, 1));
+      h.elapseMs(20);
+      h.client.strokeMove(const Offset(5, 5));
+      h.elapseMs(20);
+      h.client.strokeUp(const Offset(9, 9));
+      h.elapseMs(1000);
+    }
+
+    test('the board is empty until admission; welcome selects the own color '
+        'and Medium (FR-8, FR-12)', () {
+      fakeAsync((async) {
+        for (final c in [2, 7]) {
+          final h = Harness(async);
+          expect(h.board.strokes, isEmpty);
+          h.receive(sStart(0, 1, 4, [1, 1])); // not admitted yet: ignored
+          expect(h.board.strokes, isEmpty);
+          h.receive('{"type":"welcome","color":$c}');
+          expect((h.board.color, h.board.width), (c, 4.0));
+          expect(h.board.strokes, isEmpty);
+          expect(h.board.notice, isFalse);
+        }
+      });
+    });
+
+    test('stroke and selection calls do nothing unless Connected (FR-5)', () {
+      fakeAsync((async) {
+        final connecting = Harness(async);
+        tryDraw(connecting);
+        expect(connecting.status, Status.connecting);
+        expect(view(connecting.board), isEmpty);
+        expect(connecting.sent, isEmpty);
+
+        final roomFull = Harness(async)..receive(full);
+        tryDraw(roomFull);
+        expect(view(roomFull.board), isEmpty);
+        expect(roomFull.sent, isEmpty);
+
+        final lost = Harness(async)..receive(welcome);
+        lost.controller.foreign.sink.addError('reset');
+        async.flushMicrotasks();
+        tryDraw(lost);
+        expect(lost.status, Status.disconnected);
+        expect(view(lost.board), isEmpty);
+        expect((lost.board.color, lost.board.width), (2, 4.0));
+        expect(lost.sent, isEmpty);
+      });
+    });
+
+    test('a drawn stroke shows at once and reaches the wire as start, points '
+        '(<= 10 each), end, >= 50 ms apart (FR-1, FR-2, FR-15, FR-16)', () {
+      fakeAsync((async) {
+        final h = Harness(async)..receive(welcome);
+        h.client.pointer(const Offset(10, 20));
+        h.client.strokeDown(const Offset(10, 20));
+        async.flushMicrotasks();
+        // Cursor and stroke sends are spaced independently.
+        expect(h.sent, [
+          (0, '{"type":"cursor","x":10.0,"y":20.0}'),
+          (0, '{"color":2,"points":[10.0,20.0],"type":"start","width":4.0}'),
+        ]);
+        expect(view(h.board), [
+          [
+            null,
+            0,
+            2,
+            4.0,
+            [10.0, 20.0],
+            false,
+          ],
+        ]);
+        for (var k = 1; k <= 25; k++) {
+          h.elapseMs(16);
+          h.client.strokeMove(Offset(10.0 + k, 20.04));
+          // On the board at once, before any reply (FR-2, P2).
+          expect(h.board.strokes.single.points, hasLength(2 * (k + 1)));
+          expect(h.board.strokes.single.points.sublist(2 * k), [
+            10.0 + k,
+            20.0,
+          ]);
+        }
+        h.elapseMs(4); // t = 404
+        h.client.strokeUp(const Offset(50.06, 30));
+        final drawn = h.board.strokes.single;
+        expect(drawn.done, isTrue);
+        expect(drawn.points.sublist(drawn.points.length - 2), [50.1, 30.0]);
+        h.elapseMs(1000);
+
+        final strokeSends = h.sent.skip(1).toList();
+        for (var i = 1; i < strokeSends.length; i++) {
+          expect(
+            strokeSends[i].$1 - strokeSends[i - 1].$1,
+            greaterThanOrEqualTo(50),
+          );
+        }
+        final msgs = [
+          for (final (_, m) in strokeSends)
+            jsonDecode(m) as Map<String, dynamic>,
+        ];
+        expect(msgs.last, {'type': 'end'});
+        final sentPoints = <num>[];
+        for (final m in msgs.sublist(1, msgs.length - 1)) {
+          expect(m.keys, unorderedEquals(['type', 'points']));
+          expect(m['type'], 'points');
+          expect((m['points'] as List).length, inInclusiveRange(2, 20));
+          sentPoints.addAll((m['points'] as List).cast<num>());
+        }
+        expect(sentPoints, drawn.points.sublist(2)); // none lost, in order
+        expect(strokeSends.every((s) => s.$2.length <= 1024), isTrue);
+        expect(
+          strokeSends.firstWhere((s) => s.$1 >= 404).$1,
+          lessThanOrEqualTo(454),
+        );
+      });
+    });
+
+    test('a selection applies to the next stroke only (FR-9, FR-13)', () {
+      fakeAsync((async) {
+        final h = Harness(async)..receive(welcome);
+        h.client.strokeDown(const Offset(1, 1));
+        h.client.selectColor(5);
+        h.client.selectWidth(8);
+        expect((h.board.color, h.board.width), (5, 8.0));
+        h.elapseMs(20);
+        h.client.strokeUp(null);
+        h.elapseMs(100);
+        h.client.strokeDown(const Offset(3, 3));
+        async.flushMicrotasks();
+        expect(view(h.board), [
+          [
+            null,
+            0,
+            2,
+            4.0,
+            [1.0, 1.0],
+            true,
+          ],
+          [
+            null,
+            1,
+            5,
+            8.0,
+            [3.0, 3.0],
+            false,
+          ],
+        ]);
+        expect(h.sentMessages, [
+          '{"color":2,"points":[1.0,1.0],"type":"start","width":4.0}',
+          '{"type":"end"}',
+          '{"color":5,"points":[3.0,3.0],"type":"start","width":8.0}',
+        ]);
+      });
+    });
+
+    test('server stroke messages update the board: the board on join, live '
+        'strokes, accepted (FR-17, FR-19)', () {
+      fakeAsync((async) {
+        final h = Harness(async)..receive(welcome);
+        h.receive(sStart(0, 4, 2, [1, 2, 3, 4]));
+        h.receive(sEnd(0));
+        h.receive(sStart(1, 5, 8, [5, 6]));
+        expect(view(h.board), [
+          [
+            0,
+            null,
+            4,
+            2.0,
+            [1.0, 2.0, 3.0, 4.0],
+            true,
+          ],
+          [
+            1,
+            null,
+            5,
+            8.0,
+            [5.0, 6.0],
+            false,
+          ],
+        ]);
+        h.receive(sPoints(1, [7, 8]));
+        h.receive(sEnd(1));
+        h.client.strokeDown(const Offset(9, 9));
+        h.receive(sStart(2, 6, 4, [0, 0]));
+        h.receive(sAccepted(3));
+        h.client.strokeMove(const Offset(10, 10));
+        h.elapseMs(20);
+        h.client.strokeMove(const Offset(11, 11));
+        expect(view(h.board), [
+          [
+            0,
+            null,
+            4,
+            2.0,
+            [1.0, 2.0, 3.0, 4.0],
+            true,
+          ],
+          [
+            1,
+            null,
+            5,
+            8.0,
+            [5.0, 6.0, 7.0, 8.0],
+            true,
+          ],
+          [
+            2,
+            null,
+            6,
+            4.0,
+            [0.0, 0.0],
+            false,
+          ],
+          [
+            3,
+            0,
+            2,
+            4.0,
+            [9.0, 9.0, 11.0, 11.0],
+            false,
+          ],
+        ]);
+      });
+    });
+
+    test('refused removes the own stroke, even ended, and shows the notice at '
+        'once (FR-24)', () {
+      fakeAsync((async) {
+        final h = Harness(async)..receive(welcome);
+        h.receive(sStart(0, 4, 2, [1, 2]));
+        h.receive(sEnd(0));
+        h.client.strokeDown(const Offset(1, 1));
+        h.client.strokeUp(null);
+        h.elapseMs(100);
+        expect(h.board.notice, isFalse);
+        h.receive(sRefused);
+        expect(view(h.board), [
+          [
+            0,
+            null,
+            4,
+            2.0,
+            [1.0, 2.0],
+            true,
+          ],
+        ]);
+        expect(h.board.notice, isTrue);
+
+        // A refused stroke in progress: removed, and the drag draws nothing.
+        h.client.strokeDown(const Offset(2, 2));
+        h.receive(sRefused);
+        h.elapseMs(20);
+        h.client.strokeMove(const Offset(3, 3));
+        h.client.strokeUp(const Offset(4, 4));
+        h.elapseMs(1000);
+        expect(view(h.board), hasLength(1));
+        expect(h.sentMessages, hasLength(3)); // start, end, start
+      });
+    });
+
+    for (final (String name, void Function(Harness) end) in [
+      ('error', (Harness h) => h.controller.foreign.sink.addError('reset')),
+      // The server closing the socket, as FR-27 does.
+      ('server close', (Harness h) => h.controller.foreign.sink.close()),
+    ]) {
+      test('$name mid-stroke -> Disconnected at once, the stroke ends, every '
+          'stroke stays, nothing more is sent (FR-3, FR-6, FR-27)', () {
+        fakeAsync((async) {
+          final h = Harness(async)..receive(welcome);
+          h.receive(sStart(0, 4, 2, [1, 2]));
+          h.receive(sEnd(0));
+          h.client.strokeDown(const Offset(1, 1)); // start out at t = 0
+          h.elapseMs(16);
+          h.client.strokeMove(const Offset(2, 2)); // queued until t = 50
+          h.elapseMs(4);
+          end(h);
+          async.flushMicrotasks();
+          expect(h.status, Status.disconnected);
+          expect(h.closed, isTrue);
+          expect(view(h.board), [
+            [
+              0,
+              null,
+              4,
+              2.0,
+              [1.0, 2.0],
+              true,
+            ],
+            [
+              null,
+              0,
+              2,
+              4.0,
+              [1.0, 1.0, 2.0, 2.0],
+              true,
+            ],
+          ]);
+          expect(h.board.drawing, isNull);
+          h.client.strokeMove(const Offset(3, 3));
+          h.client.strokeDown(const Offset(4, 4));
+          h.elapseMs(60000);
+          expect(view(h.board), hasLength(2));
+          expect(h.sentMessages, [
+            '{"color":2,"points":[1.0,1.0],"type":"start","width":4.0}',
+          ]);
+        });
+      });
+    }
   });
 }
