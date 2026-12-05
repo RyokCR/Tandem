@@ -96,6 +96,26 @@ describe("Room admission (FR-4, FR-10, FR-14, FR-25)", () => {
     const late = await join(id);
     expect(late.color).toBe(3);
   });
+
+  // A clean close fires both `close` and `error` on the server socket (002 T2).
+  it("a leave sends one hide only, so a reused color is never hidden (D3)", async () => {
+    const id = newId();
+    const a = await join(id);
+    const b = await join(id);
+    a.ws.close(1000);
+    await b.count(2);
+    await sleep(100);
+    const c = await join(id);
+    expect(c.color).toBe(a.color);
+    c.send({ type: "cursor", x: 1, y: 1 });
+    expect(await b.count(3)).toEqual([
+      { type: "welcome", color: b.color },
+      { type: "hide", color: a.color },
+      { type: "cursor", color: c.color, x: 1, y: 1 },
+    ]);
+    await sleep(100);
+    expect(b.received).toHaveLength(3);
+  });
 });
 
 describe("Forwarding (FR-11, FR-16, FR-17, FR-24)", () => {
@@ -170,7 +190,7 @@ describe("Room lifetime (FR-22)", () => {
     b.ws.close(1000);
     c.ws.close(1000);
     await vi.waitFor(() =>
-      runInDurableObject(stubFor(id), (_, state) => expect(state.getWebSockets()).toHaveLength(0)),
+      runInDurableObject(stubFor(id), (room) => expect(room.participants.size).toBe(0)),
     );
 
     const d = await join(id);
@@ -189,16 +209,13 @@ describe("Heartbeat (FR-15, FR-25)", () => {
     expect(await runInDurableObject(stub, (_, s) => s.storage.getAlarm())).not.toBeNull();
 
     // a has not answered for 16 s; b's lastSeenMs is set to 0 and then refreshed by a pong.
-    await runInDurableObject(stub, (_, s) => {
-      for (const ws of s.getWebSockets()) {
-        const att = ws.deserializeAttachment() as { color: number; lastSeenMs: number };
-        ws.serializeAttachment({ ...att, lastSeenMs: att.color === a.color ? Date.now() - 16_000 : 0 });
-      }
+    await runInDurableObject(stub, (room) => {
+      for (const p of room.participants.values()) p.lastSeenMs = p.color === a.color ? Date.now() - 16_000 : 0;
     });
     b.send({ type: "pong" });
     await vi.waitFor(() =>
-      runInDurableObject(stub, (_, s) => {
-        const att = s.getWebSockets().map((ws) => ws.deserializeAttachment() as { color: number; lastSeenMs: number });
+      runInDurableObject(stub, (room) => {
+        const att = [...room.participants.values()];
         expect(att.find((x) => x.color === b.color)!.lastSeenMs).toBeGreaterThan(0);
       }),
     );
@@ -213,8 +230,8 @@ describe("Heartbeat (FR-15, FR-25)", () => {
     expect(await runInDurableObject(stub, (_, s) => s.storage.getAlarm())).not.toBeNull();
 
     // The last participant goes stale: removed, and no further alarm.
-    await runInDurableObject(stub, (_, s) => {
-      for (const ws of s.getWebSockets()) if (ws.readyState === WebSocket.OPEN) ws.serializeAttachment({ color: b.color, lastSeenMs: Date.now() - 16_000 });
+    await runInDurableObject(stub, (room) => {
+      for (const p of room.participants.values()) p.lastSeenMs = Date.now() - 16_000;
     });
     expect(await runDurableObjectAlarm(stub)).toBe(true);
     await b.closed();
