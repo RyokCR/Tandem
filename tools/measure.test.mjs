@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { formatBreakdown, joinBreakdown, matchLatencies, median, parseLine, percentile, strokeMessages } from "./measure.mjs";
+import { JOIN_MAX_MS, formatBreakdown, joinBreakdown, matchLatencies, median, parseLine, percentile, strokeMessages } from "./measure.mjs";
 
 describe("parseLine", () => {
   it("reads the three tandem: kinds", () => {
@@ -190,5 +190,11 @@ describe("strokeMessages", () => {
   it("is the same for the same stroke and differs between strokes", () => {
     expect(strokeMessages(5, 500)).toEqual(strokeMessages(5, 500));
     expect(strokeMessages(5, 500)).not.toEqual(strokeMessages(6, 500));
+  });
+});
+
+describe("JOIN_MAX_MS", () => {
+  it("is 002 NFR-2's target: 10 s (Q14)", () => {
+    expect(JOIN_MAX_MS).toBe(10_000);
   });
 });

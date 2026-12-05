@@ -95,6 +95,7 @@ const MOVE_GAP_MS = 30;
 const LOADS = 5;
 const STROKE_MOVES = 300; // 002 NFR-1: one stroke of ~300 points, 1 px apart (under 500)
 const STROKES = 500; // 002 NFR-2, NFR-4: a full room
+export const JOIN_MAX_MS = 10_000; // 002 NFR-2: median join target (5 s until Q14, 2026-12-05)
 const STROKE_POINTS = 500;
 const SEEDERS = 8;
 const SEED_GAP_MS = 1000 / 16; // per seeder, under FR-27's 30 a second (002 D10)
@@ -354,8 +355,8 @@ async function fullRoom(browser, base) {
       await context.close();
     }
     const m = median(times);
-    console.log(`  median ${m.toFixed(0)} ms: ${m <= 5000 ? "PASS" : "FAIL"} (target: <= 5000 ms)`);
-    if (m > 5000) process.exitCode = 1;
+    console.log(`  median ${m.toFixed(0)} ms: ${m <= JOIN_MAX_MS ? "PASS" : "FAIL"} (target: <= ${JOIN_MAX_MS} ms)`);
+    if (m > JOIN_MAX_MS) process.exitCode = 1;
 
     // NFR-4: spec 001 NFR-1 with the full board, only the two measuring tabs in the room.
     const { close, a, b } = await pair(browser, url);

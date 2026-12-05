@@ -1,5 +1,5 @@
 # Spec 002 — Freehand strokes with colors
-Status: draft (2026-12-05: NFR-2 target changed, Q14; previously approved 2026-11-30)
+Status: approved (2026-12-05; amended per Q14, NFR-2's target; previously approved 2026-11-30)
 
 ## Context and objective
 Spec 001 (implemented 2026-11-29) gives a shared room by link with live cursors on an empty board. This spec lets participants draw on that board: each participant draws freehand strokes in a color and width they choose, and everyone in the room sees everyone's strokes in near real time.
