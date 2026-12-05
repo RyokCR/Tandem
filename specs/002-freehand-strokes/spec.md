@@ -1,5 +1,5 @@
 # Spec 002 — Freehand strokes with colors
-Status: approved (2026-11-30)
+Status: draft (2026-12-05: NFR-2 target changed, Q14; previously approved 2026-11-30)
 
 ## Context and objective
 Spec 001 (implemented 2026-11-29) gives a shared room by link with live cursors on an empty board. This spec lets participants draw on that board: each participant draws freehand strokes in a color and width they choose, and everyone in the room sees everyone's strokes in near real time.
@@ -83,7 +83,7 @@ FR numbers are stable. Requirements added during clarification are numbered from
 
 ## Non-functional requirements
 - NFR-1 (P5): WHEN a participant draws, the other participant's screen SHALL show each new point within 250 ms at the 95th percentile. Measured as spec 001 NFR-1: against the deployed system in desktop Chrome on a reference connection, over at least 200 points, with only the two measuring tabs in the room; each point is timestamped when the drawing tab registers the pointer movement that produced it and when the receiving tab first displays that point, both on the same machine's clock.
-- NFR-2 (P5): A tab joining a room that holds 500 finished strokes of 500 points each SHALL show all of them within 5 seconds of showing Connected, as the median of 5 joins, against the deployed system in desktop Chrome on a reference connection.
+- NFR-2 (P5): A tab joining a room that holds 500 finished strokes of 500 points each SHALL show all of them within 10 seconds of showing Connected, as the median of 5 joins, against the deployed system in desktop Chrome on a reference connection. The 10 seconds match spec 001 NFR-2's budget for a first load, and hold on a reference computer without a graphics processor, where the browser takes far longer to draw a full board than to receive it.
 - NFR-3 (P14): The stroke color controls and the stroke width controls SHALL work with a keyboard (Tab reaches each one; Enter and Space each select it), SHALL each expose to screen readers the color's or width's name (Definitions) and whether it is selected, SHALL show which one is selected by more than color alone (for example an outline or a check mark), and SHALL each show a keyboard focus indicator while focused, with a contrast ratio of at least 3:1 against the colors next to it. Each control and its selected-state indication SHALL have a contrast ratio of at least 3:1 against what surrounds it. The stroke-limit notice SHALL be exposed to screen readers and announced automatically when it appears, without moving keyboard focus, and its text SHALL have a contrast ratio of at least 4.5:1 against its background. The board area itself (drawing and live cursors) is exempt; the controls and the notice shown inside it are not. Verified by automated tests, as spec 001 NFR-3.
 - NFR-4: Spec 001 NFR-1 SHALL still be met when measured as there but with the room already holding 500 finished strokes of 500 points each and nobody drawing during the run; spec 001 NFR-2 to NFR-6 SHALL still be met as stated there.
 
@@ -152,3 +152,6 @@ Resolved 2026-11-30:
 - Q11. Drawing only while Connected is a temporary exception to P2, closed by the reconnecting spec (Context, FR-5).
 - Q12. The reconnecting spec (v1) closes the P2 exception and includes drawing while disconnected and sending it later; this moves MEMORY.md's after-v1 backlog item "offline drawing that merges later" into v1's reconnecting spec (Context, Out of scope).
 - Q13. Precision fixes from the second review accepted without a third review: the P4 exception 2 covers every point or stroke end the server never accepted because the connection ended, drawn before or after the end (Q10's loss, worded precisely); at most 10 points and 1024 bytes per stroke send (FR-15, FR-16); FR-24 applies to every start refused under FR-26; FR-25 and FR-26 take precedence over FR-27; the controls and notice are not over the board for drawing but are for live cursors (Definitions); spec 001's "Saving anything" replaced while the room exists (Context); a 3:1 focus indicator (NFR-3).
+
+Changed 2026-12-05 (after approval):
+- Q14. NFR-2's target relaxed from 5 seconds to 10 seconds (user decision): on the reference computer without a graphics processor the browser needs about 4.7 seconds to draw a full board, while the server delivers it in about 0.25 seconds. Nothing else in NFR-2 changes; Q6's other limits stand (NFR-2).
