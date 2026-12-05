@@ -1,12 +1,20 @@
 import { DurableObject } from "cloudflare:workers";
-import { allowUpdate, isStale, isValidRoomId, parseClientMessage, pickColor, PING_INTERVAL_MS } from "./logic";
+import { allowUpdate, isStale, isValidRoomId, parseClientMessage, pickColor, PING_INTERVAL_MS, strokeDecision } from "./logic";
 import type { Message } from "./protocol";
 
-export type Participant = { color: number; lastSeenMs: number; cursorWindow: number[] };
+export type Participant = {
+  color: number;
+  lastSeenMs: number;
+  cursorWindow: number[];
+  strokeWindow: number[]; // 002 FR-27
+  drawing: number | null; // number of the stroke in progress
+};
+// In progress: points. Finished: json, its server `start` with every point (002 D5).
+export type Stroke = { color: number; width: number; points: number[] | null; json: string | null };
 
 // Skips a socket that is already closing, whose close event has not run yet.
-const send = (ws: WebSocket, m: Message) => {
-  if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(m));
+const send = (ws: WebSocket, m: Message | string) => {
+  if (ws.readyState === WebSocket.OPEN) ws.send(typeof m === "string" ? m : JSON.stringify(m));
 };
 
 // One instance per room ID (idFromName). Nothing is stored except the alarm, so a room
@@ -15,6 +23,8 @@ const send = (ws: WebSocket, m: Message) => {
 export class Room extends DurableObject<Env> {
   // Current participants only: remove() deletes, so a socket's hide goes out once (D3).
   readonly participants = new Map<WebSocket, Participant>();
+  // Numbered by acceptance order (002 D3); in memory only, cleared when the room empties (FR-21).
+  readonly strokes: Stroke[] = [];
 
   private broadcast(from: WebSocket, m: Message) {
     for (const ws of this.participants.keys()) if (ws !== from) send(ws, m); // FR-11
@@ -30,11 +40,20 @@ export class Room extends DurableObject<Env> {
       server.close(1000, "full");
       return new Response(null, { status: 101, webSocket: client });
     }
-    this.participants.set(server, { color, lastSeenMs: Date.now(), cursorWindow: [] }); // FR-24
+    this.participants.set(server, { color, lastSeenMs: Date.now(), cursorWindow: [], strokeWindow: [], drawing: null }); // FR-24
     server.addEventListener("message", (e) => this.onMessage(server, e.data));
     server.addEventListener("close", () => this.remove(server)); // FR-14, FR-25
     server.addEventListener("error", () => this.remove(server));
     send(server, { type: "welcome", color });
+    // 002 FR-19: finished strokes as stored, strokes in progress as drawn so far.
+    this.strokes.forEach((s, stroke) => {
+      if (s.json === null) {
+        send(server, { type: "start", stroke, color: s.color, width: s.width, points: s.points! });
+      } else {
+        send(server, s.json);
+        send(server, { type: "end", stroke });
+      }
+    });
     if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now() + PING_INTERVAL_MS);
     return new Response(null, { status: 101, webSocket: client });
   }
@@ -48,7 +67,25 @@ export class Room extends DurableObject<Env> {
       p.lastSeenMs = now;
       return;
     }
-    if (m.type !== "cursor" && m.type !== "hide") return; // strokes: discarded as in spec 001 until 002 T3
+    if (m.type !== "cursor" && m.type !== "hide") {
+      const drawingPoints = p.drawing === null ? null : this.strokes[p.drawing].points!.length / 2;
+      const d = strokeDecision({ drawingPoints, strokes: this.strokes.length }, m);
+      if (d === "discard") return; // 002 FR-25
+      if (d === "refuse") return send(ws, { type: "refused" }); // 002 FR-26
+      const strokeWindow = allowUpdate(p.strokeWindow, now);
+      if (!strokeWindow) return this.remove(ws); // 002 FR-27, D6
+      p.strokeWindow = strokeWindow;
+      if (m.type === "start") {
+        const stroke = this.strokes.push({ color: m.color, width: m.width, points: [...m.points], json: null }) - 1;
+        p.drawing = stroke;
+        send(ws, { type: "accepted", stroke });
+        this.broadcast(ws, { type: "start", stroke, color: m.color, width: m.width, points: m.points });
+      } else if (m.type === "points") {
+        this.strokes[p.drawing!].points!.push(...m.points);
+        this.broadcast(ws, { type: "points", stroke: p.drawing!, points: m.points });
+      } else this.finish(ws, p);
+      return;
+    }
     const window = allowUpdate(p.cursorWindow, now);
     if (!window) return; // FR-17
     p.cursorWindow = window;
@@ -75,7 +112,18 @@ export class Room extends DurableObject<Env> {
     } catch {
       // already closed (the runtime replies to a close frame itself at this compatibility_date)
     }
+    if (p.drawing !== null) this.finish(ws, p); // 002 FR-20: at its last accepted point
     this.broadcast(ws, { type: "hide", color: p.color });
+    if (this.participants.size === 0) this.strokes.length = 0; // 002 FR-21, FR-22
+  }
+
+  private finish(ws: WebSocket, p: Participant) {
+    const stroke = p.drawing!;
+    const s = this.strokes[stroke];
+    s.json = JSON.stringify({ type: "start", stroke, color: s.color, width: s.width, points: s.points });
+    s.points = null;
+    p.drawing = null;
+    this.broadcast(ws, { type: "end", stroke });
   }
 }
 

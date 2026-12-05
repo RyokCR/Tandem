@@ -238,3 +238,334 @@ describe("Heartbeat (FR-15, FR-25)", () => {
     expect(await runInDurableObject(stub, (_, s) => s.storage.getAlarm())).toBeNull();
   });
 });
+
+// Spec 002 (T3)
+const start = (x: number, y: number, color = 0, width = 4) => ({ type: "start", color, width, points: [x, y] });
+const pts = (...points: number[]) => ({ type: "points", points });
+const END = { type: "end" };
+const cursorFrom = (c: { color: number }, x: number, y: number) => ({ type: "cursor", color: c.color, x, y });
+
+// Adds n finished strokes to the room directly (filling it through the protocol would
+// take seconds under FR-27).
+const seedStrokes = (id: string, n: number) =>
+  runInDurableObject(stubFor(id), (room) => {
+    for (let i = 0; i < n; i++) {
+      const stroke = room.strokes.length;
+      const json = JSON.stringify({ type: "start", stroke, color: 0, width: 2, points: [0, 0] });
+      room.strokes.push({ color: 0, width: 2, points: null, json });
+    }
+  });
+
+describe("Strokes (spec 002 FR-15 to FR-19)", () => {
+  it("answers a start with accepted(0) and forwards start, points and end with the number, never to the drawer", async () => {
+    const id = newId();
+    const a = await join(id);
+    const b = await join(id);
+    const c = await join(id);
+    a.send(start(1, 2, 5, 8));
+    a.send(pts(3, 4, 5.5, 6));
+    a.send(END);
+    const expected = [
+      { type: "start", stroke: 0, color: 5, width: 8, points: [1, 2] },
+      { type: "points", stroke: 0, points: [3, 4, 5.5, 6] },
+      { type: "end", stroke: 0 },
+    ];
+    expect((await b.count(4)).slice(1)).toEqual(expected);
+    expect((await c.count(4)).slice(1)).toEqual(expected);
+
+    // b's cursor reaching a proves the server handled a's messages before it.
+    b.send({ type: "cursor", x: 1, y: 2 });
+    expect(await a.count(3)).toEqual([
+      { type: "welcome", color: a.color },
+      { type: "accepted", stroke: 0 },
+      cursorFrom(b, 1, 2),
+    ]);
+  });
+
+  it("numbers strokes in the order their starts are accepted, across drawers (FR-18)", async () => {
+    const id = newId();
+    const a = await join(id);
+    const b = await join(id);
+    const c = await join(id);
+    a.send(start(1, 1, 3));
+    await a.count(2);
+    b.send(start(2, 2, 7));
+    await b.count(3);
+    a.send(END);
+    a.send(start(3, 3, 3));
+    expect((await a.count(4)).slice(1)).toEqual([
+      { type: "accepted", stroke: 0 },
+      { type: "start", stroke: 1, color: 7, width: 4, points: [2, 2] },
+      { type: "accepted", stroke: 2 },
+    ]);
+    expect((await b.count(3)).slice(1, 3)).toEqual([
+      { type: "start", stroke: 0, color: 3, width: 4, points: [1, 1] },
+      { type: "accepted", stroke: 1 },
+    ]);
+    expect((await c.count(5)).slice(1)).toEqual([
+      { type: "start", stroke: 0, color: 3, width: 4, points: [1, 1] },
+      { type: "start", stroke: 1, color: 7, width: 4, points: [2, 2] },
+      { type: "end", stroke: 0 },
+      { type: "start", stroke: 2, color: 3, width: 4, points: [3, 3] },
+    ]);
+    await sleep(100);
+    expect(b.received).toHaveLength(5); // b also got a's end and start 2, after accepted(1)
+  });
+
+  it("sends a joiner every finished stroke with all its points plus end, a stroke in progress as drawn so far, then its next points (FR-19)", async () => {
+    const id = newId();
+    const a = await join(id);
+    const b = await join(id);
+    a.send(start(1, 2, 2, 2));
+    a.send(pts(3, 4));
+    a.send(pts(5, 6));
+    a.send(END);
+    await b.count(5);
+    b.send(start(10, 10, 9, 8));
+    b.send(pts(11, 11.5));
+    await a.count(4); // welcome, accepted(0), b's start and points
+
+    const c = await join(id);
+    expect(await c.count(4)).toEqual([
+      { type: "welcome", color: c.color },
+      { type: "start", stroke: 0, color: 2, width: 2, points: [1, 2, 3, 4, 5, 6] },
+      { type: "end", stroke: 0 },
+      { type: "start", stroke: 1, color: 9, width: 8, points: [10, 10, 11, 11.5] },
+    ]);
+    b.send(pts(12, 12));
+    b.send(END);
+    expect((await c.count(6)).slice(4)).toEqual([
+      { type: "points", stroke: 1, points: [12, 12] },
+      { type: "end", stroke: 1 },
+    ]);
+    await a.count(6);
+    await sleep(100);
+    expect(c.received).toHaveLength(6);
+  });
+});
+
+describe("Strokes when a drawer is removed and when the room ends (spec 002 FR-20, FR-21)", () => {
+  it("a clean leave mid-stroke sends end(n) then hide, and a new joiner sees the stroke finished", async () => {
+    const id = newId();
+    const a = await join(id);
+    const b = await join(id);
+    a.send(start(1, 1));
+    a.send(pts(2, 2));
+    await b.count(3);
+    a.ws.close(1000);
+    expect((await b.count(5)).slice(3)).toEqual([
+      { type: "end", stroke: 0 },
+      { type: "hide", color: a.color },
+    ]);
+    const c = await join(id);
+    expect(await c.count(3)).toEqual([
+      { type: "welcome", color: c.color },
+      { type: "start", stroke: 0, color: 0, width: 4, points: [1, 1, 2, 2] },
+      { type: "end", stroke: 0 },
+    ]);
+  });
+
+  it("an alarm removal mid-stroke sends end(n) then hide", async () => {
+    const id = newId();
+    const stub = stubFor(id);
+    const a = await join(id);
+    const b = await join(id);
+    a.send(start(1, 1));
+    a.send(pts(2, 2));
+    await b.count(3);
+    await runInDurableObject(stub, (room) => {
+      for (const p of room.participants.values()) if (p.color === a.color) p.lastSeenMs = Date.now() - 16_000;
+    });
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    await a.closed();
+    const got = (await b.count(6)).slice(3);
+    expect(got).toContainEqual({ type: "ping" });
+    expect(got.filter((m) => m.type !== "ping")).toEqual([
+      { type: "end", stroke: 0 },
+      { type: "hide", color: a.color },
+    ]);
+  });
+
+  it("after everyone leaves, a rejoin gets only welcome: no strokes", async () => {
+    const id = newId();
+    const a = await join(id);
+    const b = await join(id);
+    a.send(start(1, 1));
+    a.send(END);
+    b.send(start(2, 2));
+    await a.count(3); // welcome, accepted(0), b's start
+    await b.count(4); // welcome, a's start and end, accepted(1)
+    a.ws.close(1000);
+    b.ws.close(1000);
+    await vi.waitFor(() =>
+      runInDurableObject(stubFor(id), (room) => expect(room.participants.size).toBe(0)),
+    );
+
+    const d = await join(id);
+    await sleep(100);
+    expect(d.received).toEqual([{ type: "welcome", color: 0 }]);
+  });
+});
+
+describe("Untrusted stroke messages (spec 002 FR-22, FR-25, FR-26)", () => {
+  it("discards each invalid stroke message without replying and keeps the sender connected", async () => {
+    const id = newId();
+    const a = await join(id);
+    const b = await join(id);
+    const p200 = Array.from({ length: 400 }, (_, i) => i % 10);
+    for (const bad of [
+      "not json",
+      { type: "start", color: 10, width: 4, points: [1, 1] },
+      { type: "start", color: 0, width: 3, points: [1, 1] },
+      { type: "start", color: 0, width: 4, points: [1, 1, 2, 2] },
+      { type: "start", color: 0, width: 4, points: [100000.5, 1] },
+      { type: "start", color: 0, width: 4, points: [1, 1], stroke: 0 },
+      { type: "start", color: 0, width: 4, points: [1, 1], pad: "x".repeat(1024) },
+      pts(1, 1), // no stroke in progress
+      END,
+    ])
+      a.send(bad);
+    a.send(start(1, 1)); // accepted: stroke 0
+    for (const bad of [
+      start(2, 2), // a start while drawing
+      pts(1, -1),
+      pts(1),
+      { type: "points", points: [] },
+      { type: "end", stroke: 0 },
+    ])
+      a.send(bad);
+    a.send(pts(...p200));
+    a.send(pts(...p200));
+    a.send(pts(...p200.slice(0, 198))); // 1 + 200 + 200 + 99 = 500 points (FR-22)
+    a.send(pts(5, 5)); // the 501st point
+    b.send(END); // not b's stroke
+    b.send(pts(5, 5));
+    a.send(END);
+
+    expect((await b.count(6)).slice(1)).toEqual([
+      { type: "start", stroke: 0, color: 0, width: 4, points: [1, 1] },
+      { type: "points", stroke: 0, points: p200 },
+      { type: "points", stroke: 0, points: p200 },
+      { type: "points", stroke: 0, points: p200.slice(0, 198) },
+      { type: "end", stroke: 0 },
+    ]);
+    b.send({ type: "cursor", x: 1, y: 2 });
+    expect(await a.count(3)).toEqual([
+      { type: "welcome", color: a.color },
+      { type: "accepted", stroke: 0 },
+      cursorFrom(b, 1, 2),
+    ]);
+    await sleep(100);
+    expect(b.received).toHaveLength(6);
+    expect(a.isClosed).toBe(false);
+    expect(b.isClosed).toBe(false);
+  });
+
+  it("at 500 strokes answers a start with refused to the sender only, keeps it connected, and refuses before FR-27", async () => {
+    const id = newId();
+    const a = await join(id);
+    const b = await join(id);
+    await seedStrokes(id, 498);
+    b.send(start(1, 1));
+    b.send(END);
+    await a.count(3); // welcome, b's start(498) and end
+    // 30 accepted messages from a (start 499, 28 points, end), then two starts on a full room.
+    a.send(start(2, 2));
+    for (let i = 0; i < 28; i++) a.send(pts(i, i));
+    a.send(END);
+    a.send(start(3, 3));
+    a.send(start(4, 4));
+    expect((await a.count(6)).slice(3)).toEqual([
+      { type: "accepted", stroke: 499 },
+      { type: "refused" },
+      { type: "refused" },
+    ]);
+    const got = (await b.count(32)).slice(2);
+    expect(got[0]).toEqual({ type: "start", stroke: 499, color: 0, width: 4, points: [2, 2] });
+    expect(got.slice(1, 29).map((m) => m.type)).toEqual(Array(28).fill("points"));
+    expect(got[29]).toEqual({ type: "end", stroke: 499 });
+
+    a.send({ type: "cursor", x: 1, y: 2 });
+    expect((await b.count(33))[32]).toEqual(cursorFrom(a, 1, 2));
+    expect(a.isClosed).toBe(false);
+    expect(a.received).toHaveLength(6);
+  });
+
+  it("two starts racing for the 500th stroke: one accepted, the other refused and never seen", async () => {
+    const id = newId();
+    const a = await join(id);
+    const b = await join(id);
+    const c = await join(id);
+    await seedStrokes(id, 499);
+    a.send(start(1, 1, 1));
+    b.send(start(2, 2, 2));
+    const reply = async (x: Client) => {
+      while (!x.received.some((m) => m.type === "accepted" || m.type === "refused")) await x.count(x.received.length + 1);
+      return x.received.find((m) => m.type === "accepted" || m.type === "refused")!;
+    };
+    const [ra, rb] = [await reply(a), await reply(b)];
+    expect([ra, rb]).toContainEqual({ type: "accepted", stroke: 499 });
+    expect([ra, rb]).toContainEqual({ type: "refused" });
+    const [winner, loser] = ra.type === "accepted" ? [a, b] : [b, a];
+    const seen = { type: "start", stroke: 499, color: winner === a ? 1 : 2, width: 4, points: winner === a ? [1, 1] : [2, 2] };
+    expect((await c.count(2))[1]).toEqual(seen);
+    // The loser gets the winner's start (before or after its refusal), nothing else.
+    expect((await loser.count(3)).slice(1)).toContainEqual(seen);
+    expect(loser.received.slice(1)).toContainEqual({ type: "refused" });
+    await sleep(100);
+    expect(c.received).toHaveLength(2);
+    expect(winner.received).toHaveLength(2);
+    expect(loser.received).toHaveLength(3);
+  });
+});
+
+describe("Stroke message rate (spec 002 FR-27)", () => {
+  it("the 31st accepted stroke message within 1 s ends the sender's connection, as a clean leave", async () => {
+    const id = newId();
+    const a = await join(id);
+    const b = await join(id);
+    a.send(start(0, 0));
+    for (let i = 1; i <= 29; i++) {
+      a.send(pts(i, i));
+      if (i % 6 === 0) a.send("not json"); // discarded: not counted
+      if (i === 10) a.send(start(1, 1)); // discarded (already drawing): not counted
+    }
+    a.send(pts(30, 30)); // the 31st message that FR-25 and FR-26 let through
+    await a.closed();
+    const got = (await b.count(33)).slice(1);
+    expect(got[0]).toEqual({ type: "start", stroke: 0, color: 0, width: 4, points: [0, 0] });
+    expect(got.slice(1, 30)).toEqual(Array.from({ length: 29 }, (_, i) => ({ type: "points", stroke: 0, points: [i + 1, i + 1] })));
+    expect(got.slice(30)).toEqual([
+      { type: "end", stroke: 0 },
+      { type: "hide", color: a.color },
+    ]);
+    expect(a.received).toEqual([
+      { type: "welcome", color: a.color },
+      { type: "accepted", stroke: 0 },
+    ]);
+
+    // a no longer counts toward the 10: its color is free again; the stroke ends at its last accepted point.
+    const c = await join(id);
+    expect(c.color).toBe(a.color);
+    expect(await c.count(3)).toEqual([
+      { type: "welcome", color: c.color },
+      { type: "start", stroke: 0, color: 0, width: 4, points: Array.from({ length: 30 }, (_, i) => [i, i]).flat() },
+      { type: "end", stroke: 0 },
+    ]);
+  });
+
+  it("cursor updates do not count toward FR-27 and a cursor flood is still only discarded (spec 001 FR-17)", async () => {
+    const id = newId();
+    const a = await join(id);
+    const b = await join(id);
+    for (let i = 1; i <= 35; i++) a.send({ type: "cursor", x: i, y: 0 });
+    a.send(start(0, 0));
+    for (let i = 1; i <= 29; i++) a.send(pts(i, i));
+    const got = (await b.count(61)).slice(1);
+    expect(got.filter((m) => m.type === "cursor").map((m) => m.x)).toEqual(Array.from({ length: 30 }, (_, i) => i + 1));
+    expect(got.filter((m) => m.type !== "cursor")).toHaveLength(30);
+    b.send({ type: "hide" });
+    expect((await a.count(3))[2]).toEqual({ type: "hide", color: b.color });
+    expect(a.isClosed).toBe(false);
+  });
+});
