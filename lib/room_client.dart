@@ -94,9 +94,12 @@ class RoomClient {
   }
 
   /// The server rejects any key it doesn't expect, so absent fields (written
-  /// as null by the generated code) are dropped.
+  /// as null by the generated code, or as `[]` for `points`) are dropped. No
+  /// valid client message carries an empty list.
   void _send(Message m) => _channel.sink.add(
-    jsonEncode(m.toJson()..removeWhere((_, v) => v == null)),
+    jsonEncode(
+      m.toJson()..removeWhere((_, v) => v == null || (v is List && v.isEmpty)),
+    ),
   );
 }
 

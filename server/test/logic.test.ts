@@ -1,6 +1,16 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { allowUpdate, isStale, isValidRoomId, parseClientMessage, pickColor } from "../src/logic";
+import {
+  allowUpdate,
+  isStale,
+  isValidRoomId,
+  MAX_STROKE_POINTS,
+  MAX_STROKES,
+  parseClientMessage,
+  pickColor,
+  STROKE_WIDTHS,
+  strokeDecision,
+} from "../src/logic";
 
 const fixture: { valid: string[]; invalid: string[] } = JSON.parse(
   readFileSync("protocol/room-ids.json", "utf8"),
@@ -67,6 +77,129 @@ describe("parseClientMessage (FR-16)", () => {
 
   it("rejects binary", () => {
     expect(parseClientMessage(new TextEncoder().encode('{"type":"hide"}').buffer as ArrayBuffer)).toBeNull();
+  });
+});
+
+describe("stroke limits (spec 002 Definitions, FR-22, FR-26)", () => {
+  it("match the spec's numbers", () => {
+    expect(MAX_STROKE_POINTS).toBe(500);
+    expect(MAX_STROKES).toBe(500);
+    expect(STROKE_WIDTHS).toEqual([2, 4, 8]);
+  });
+});
+
+describe("parseClientMessage, stroke messages (spec 002 FR-25)", () => {
+  it.each([
+    ['{"type":"start","color":3,"width":4,"points":[10,20]}', { type: "start", color: 3, width: 4, points: [10, 20] }],
+    ['{"type":"start","color":0,"width":2,"points":[0,0]}', { type: "start", color: 0, width: 2, points: [0, 0] }],
+    ['{"type":"start","color":9,"width":8,"points":[100000,100000]}', { type: "start", color: 9, width: 8, points: [100000, 100000] }],
+    ['{"type":"start","color":1,"width":4.0,"points":[0.5,1234.5]}', { type: "start", color: 1, width: 4, points: [0.5, 1234.5] }],
+    ['{"points":[1,2],"width":2,"color":5,"type":"start"}', { type: "start", color: 5, width: 2, points: [1, 2] }],
+    ['{"type":"points","points":[1,2]}', { type: "points", points: [1, 2] }],
+    ['{"type":"points","points":[0,0,100000,100000,0.1,99999.9]}', { type: "points", points: [0, 0, 100000, 100000, 0.1, 99999.9] }],
+    ['{"type":"end"}', { type: "end" }],
+  ])("accepts %s", (raw, expected) => expect(parseClientMessage(raw)).toEqual(expected));
+
+  it.each([0, 1, 2, 3, 4, 5, 6, 7, 8, 9])("accepts color %i", (c) =>
+    expect(parseClientMessage(`{"type":"start","color":${c},"width":4,"points":[1,2]}`)).not.toBeNull(),
+  );
+
+  it.each([2, 4, 8])("accepts width %i", (w) =>
+    expect(parseClientMessage(`{"type":"start","color":0,"width":${w},"points":[1,2]}`)).not.toBeNull(),
+  );
+
+  it("accepts a points message of exactly 1024 bytes", () => {
+    const raw = '{"type":"points","points":[1,2]}'.padEnd(1024, " ");
+    expect(parseClientMessage(raw)).toEqual({ type: "points", points: [1, 2] });
+  });
+
+  const start = (fields: string) => `{"type":"start",${fields}}`;
+  it.each([
+    ["bad JSON", '{"type":"start","color":0,"width":4,"points":[1,2]'],
+    ["points message over 1024 bytes", '{"type":"points","points":[1,2]}'.padEnd(1025, " ")],
+    ["start, extra key", start('"color":0,"width":4,"points":[1,2],"stroke":0')],
+    ["start, extra key x", start('"color":0,"width":4,"points":[1,2],"x":1')],
+    ["start, missing color", start('"width":4,"points":[1,2]')],
+    ["start, missing width", start('"color":0,"points":[1,2]')],
+    ["start, missing points", start('"color":0,"width":4')],
+    ["start, color 10", start('"color":10,"width":4,"points":[1,2]')],
+    ["start, color -1", start('"color":-1,"width":4,"points":[1,2]')],
+    ["start, color 1.5", start('"color":1.5,"width":4,"points":[1,2]')],
+    ['start, color "1"', start('"color":"1","width":4,"points":[1,2]')],
+    ["start, color null", start('"color":null,"width":4,"points":[1,2]')],
+    ["start, width 3", start('"color":0,"width":3,"points":[1,2]')],
+    ["start, width 0", start('"color":0,"width":0,"points":[1,2]')],
+    ["start, width 4.5", start('"color":0,"width":4.5,"points":[1,2]')],
+    ['start, width "4"', start('"color":0,"width":"4","points":[1,2]')],
+    ["start, 0 points", start('"color":0,"width":4,"points":[]')],
+    ["start, 2 points", start('"color":0,"width":4,"points":[1,2,3,4]')],
+    ["start, half a point", start('"color":0,"width":4,"points":[1]')],
+    ["start, points not an array", start('"color":0,"width":4,"points":{"0":1,"1":2}')],
+    ['start, coordinate "1"', start('"color":0,"width":4,"points":["1",2]')],
+    ["start, coordinate null", start('"color":0,"width":4,"points":[1,null]')],
+    ["start, x below 0", start('"color":0,"width":4,"points":[-0.0001,2]')],
+    ["start, y above 100000", start('"color":0,"width":4,"points":[1,100000.0001]')],
+    ["start, x not finite (1e999)", start('"color":0,"width":4,"points":[1e999,2]')],
+    ["points, empty", '{"type":"points","points":[]}'],
+    ["points, odd length", '{"type":"points","points":[1,2,3]}'],
+    ["points, missing points", '{"type":"points"}'],
+    ["points, extra key stroke", '{"type":"points","points":[1,2],"stroke":0}'],
+    ["points, not an array", '{"type":"points","points":1}'],
+    ["points, nested pairs", '{"type":"points","points":[[1,2]]}'],
+    ['points, coordinate "1"', '{"type":"points","points":[1,"2"]}'],
+    ["points, coordinate below 0", '{"type":"points","points":[1,2,-0.0001,4]}'],
+    ["points, coordinate above 100000", '{"type":"points","points":[1,2,3,100000.0001]}'],
+    ["points, coordinate not finite (-1e999)", '{"type":"points","points":[1,-1e999]}'],
+    ["end, extra key stroke", '{"type":"end","stroke":0}'],
+    ["end, extra key points", '{"type":"end","points":[]}'],
+    ["server-only type accepted", '{"type":"accepted","stroke":0}'],
+    ["server-only type refused", '{"type":"refused"}'],
+  ])("rejects %s", (_, raw) => expect(parseClientMessage(raw)).toBeNull());
+});
+
+describe("strokeDecision (spec 002 FR-25, FR-26)", () => {
+  const startMsg = { type: "start" as const, color: 0, width: 4, points: [1, 2] };
+  const pts = (n: number) => ({ type: "points", points: Array<number>(2 * n).fill(1) }) as const;
+  const end = { type: "end" } as const;
+
+  it("accepts a start when not drawing and below 500 strokes", () => {
+    expect(strokeDecision({ drawingPoints: null, strokes: 0 }, startMsg)).toBe("accept");
+    expect(strokeDecision({ drawingPoints: null, strokes: 499 }, startMsg)).toBe("accept");
+  });
+
+  it("discards a start while drawing", () => {
+    expect(strokeDecision({ drawingPoints: 1, strokes: 0 }, startMsg)).toBe("discard");
+  });
+
+  it("discards points and end while not drawing", () => {
+    expect(strokeDecision({ drawingPoints: null, strokes: 3 }, pts(1))).toBe("discard");
+    expect(strokeDecision({ drawingPoints: null, strokes: 3 }, end)).toBe("discard");
+  });
+
+  it("accepts points and end while drawing", () => {
+    expect(strokeDecision({ drawingPoints: 1, strokes: 1 }, pts(10))).toBe("accept");
+    expect(strokeDecision({ drawingPoints: 1, strokes: 1 }, end)).toBe("accept");
+    expect(strokeDecision({ drawingPoints: 500, strokes: 1 }, end)).toBe("accept");
+  });
+
+  it("accepts points up to 500 in the stroke, discards past it", () => {
+    expect(strokeDecision({ drawingPoints: 499, strokes: 1 }, pts(1))).toBe("accept");
+    expect(strokeDecision({ drawingPoints: 490, strokes: 1 }, pts(10))).toBe("accept");
+    expect(strokeDecision({ drawingPoints: 500, strokes: 1 }, pts(1))).toBe("discard");
+    expect(strokeDecision({ drawingPoints: 491, strokes: 1 }, pts(10))).toBe("discard");
+  });
+
+  it("refuses a start at 500 strokes", () => {
+    expect(strokeDecision({ drawingPoints: null, strokes: 500 }, startMsg)).toBe("refuse");
+  });
+
+  it("checks discard before refuse", () => {
+    expect(strokeDecision({ drawingPoints: 3, strokes: 500 }, startMsg)).toBe("discard");
+  });
+
+  it("points and end are never refused at 500 strokes", () => {
+    expect(strokeDecision({ drawingPoints: 3, strokes: 500 }, pts(1))).toBe("accept");
+    expect(strokeDecision({ drawingPoints: 3, strokes: 500 }, end)).toBe("accept");
   });
 });
 
