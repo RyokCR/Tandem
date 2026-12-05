@@ -1,5 +1,6 @@
 // Browser glue (plan: main.dart): the only file that imports package:web
 // (P13). Not unit tested; checked in the browser (T7, T10).
+import 'dart:async';
 import 'dart:js_interop';
 import 'dart:math';
 
@@ -7,6 +8,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter_web_plugins/url_strategy.dart';
+import 'package:stream_channel/stream_channel.dart';
 import 'package:web/web.dart' as web;
 import 'package:web_socket_channel/web_socket_channel.dart';
 
@@ -51,8 +53,12 @@ void main() {
 
   final scheme = location.protocol == 'https:' ? 'wss' : 'ws';
   int nowMs() => web.window.performance.now().round();
+  final measure = Uri.base.queryParameters.containsKey('measure');
+  final channel = WebSocketChannel.connect(
+    Uri.parse('$scheme://${location.host}/ws/$id'),
+  );
   final client = RoomClient(
-    WebSocketChannel.connect(Uri.parse('$scheme://${location.host}/ws/$id')),
+    measure ? _timed(channel) : channel,
     // The 10 s of FR-7 count from the navigation start.
     Duration(milliseconds: 10000 - nowMs()),
     nowMs,
@@ -68,7 +74,7 @@ void main() {
     onSelectWidth: client.selectWidth,
     onStartNewBoard: startNewBoard,
   );
-  if (!Uri.base.queryParameters.containsKey('measure')) {
+  if (!measure) {
     _run(screen(client.pointer));
     return;
   }
@@ -84,12 +90,50 @@ void main() {
   );
 }
 
-/// `tandem:<kind> <t> ...` with t on the machine's clock, comparable across
-/// tabs (NFR-1); the tool subtracts `performance.timeOrigin` for loads (NFR-2).
-void _log(String kind, String rest) {
+/// The machine's clock, comparable across tabs (NFR-1), in ms.
+double _now() {
   final p = web.window.performance;
-  final t = (p.timeOrigin + p.now()).toStringAsFixed(1);
-  web.console.log('tandem:$kind $t $rest'.toJS);
+  return p.timeOrigin + p.now();
+}
+
+/// `tandem:<kind> <t> ...` with t = [_now]; the tool subtracts
+/// `performance.timeOrigin` for loads (NFR-2).
+void _log(String kind, [String rest = '']) => web.console.log(
+  'tandem:$kind ${_now().toStringAsFixed(1)}${rest.isEmpty ? '' : ' $rest'}'
+      .toJS,
+);
+
+/// Join diagnosis (spec 002 T10, NFR-2), for the `join` line: board messages
+/// (`start`, `end`) received, the arrival of the first and the last, and the
+/// time RoomClient spent handling them (parse, apply, listeners); frames
+/// where the board changed and their time from the frame start to the end of
+/// drawFrame (build, layout, paint with the image cache).
+var _msgs = 0, _frames = 0;
+double _first = 0, _last = 0, _handleMs = 0, _frameMs = 0;
+
+/// [channel] with `ws-open` and `welcome` lines and the board message counts.
+StreamChannel<dynamic> _timed(WebSocketChannel channel) {
+  channel.ready.then((_) => _log('ws-open'), onError: (Object _) {});
+  return channel.changeStream(
+    (s) => s.transform(
+      StreamTransformer.fromHandlers(
+        handleData: (raw, sink) {
+          final t = _now();
+          if (raw is String && raw.startsWith('{"type":"welcome"')) {
+            _log('welcome');
+          }
+          sink.add(raw); // RoomClient handles it before this returns
+          if (raw is String &&
+              (raw.startsWith('{"type":"start"') ||
+                  raw.startsWith('{"type":"end"'))) {
+            if (_msgs++ == 0) _first = t;
+            _last = t;
+            _handleMs += _now() - t;
+          }
+        },
+      ),
+    ),
+  );
 }
 
 /// After the first frame that shows a change: each moved or new cursor
@@ -148,6 +192,16 @@ void _logBoard(ValueListenable<Board> board) {
       shown = [for (final s in numbered) s.points.length];
       final points = b.strokes.fold(0, (n, s) => n + s.points.length ~/ 2);
       _log('board', '${strokeCount(b)} $points');
+      final frameStart =
+          SchedulerBinding.instance.currentSystemFrameTimeStamp.inMicroseconds /
+          1000;
+      _frames++;
+      _frameMs += web.window.performance.now() - frameStart;
+      String f(double v) => v.toStringAsFixed(1);
+      _log(
+        'join',
+        '$_msgs ${f(_first)} ${f(_last)} ${f(_handleMs)} $_frames ${f(_frameMs)}',
+      );
     });
   });
 }

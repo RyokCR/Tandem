@@ -3,22 +3,56 @@
 // (downloads no browsers) against a base URL, reading the app's `?measure`
 // console lines; seeds the full room over raw WebSockets. Exit 1 on any FAIL.
 //   node tools/measure.mjs http://localhost:8787
+// MEASURE_CHROME_ARGS (space-separated, e.g. "--disable-gpu") adds Chrome flags,
+// to reproduce the runner's rendering locally (spec 002 T10 diagnosis).
 import { randomBytes } from "node:crypto";
 import { pathToFileURL } from "node:url";
 
 // `tandem:sent <t> <x> <y>`, `tandem:shown <t> <x> <y>`, `tandem:status <t> <name>`;
 // spec 002: `tandem:point <t> <x> <y>`, `tandem:point-shown <t> <x> <y>`, `tandem:board <t> <strokes> <points>`;
+// NFR-2 diagnosis: `tandem:ws-open <t>`, `tandem:welcome <t>`,
+// `tandem:join <t> <msgs> <first> <last> <handleMs> <frames> <frameMs>`;
 // t = performance.timeOrigin + performance.now() in the tab, in ms.
 export function parseLine(text) {
   const [head, t, ...rest] = text.split(" ");
   const kind = head.startsWith("tandem:") ? head.slice(7) : null;
   if (!Number.isFinite(Number(t))) return null;
-  const [x, y] = rest.map(Number);
-  const two = rest.length === 2 && Number.isFinite(x) && Number.isFinite(y);
-  if (["sent", "shown", "point", "point-shown"].includes(kind) && two) return { kind, t: Number(t), x, y };
-  if (kind === "board" && two) return { kind, t: Number(t), strokes: x, points: y };
+  const nums = rest.map(Number);
+  const numeric = (n) => rest.length === n && nums.every(Number.isFinite);
+  const [x, y] = nums;
+  if (["sent", "shown", "point", "point-shown"].includes(kind) && numeric(2)) return { kind, t: Number(t), x, y };
+  if (kind === "board" && numeric(2)) return { kind, t: Number(t), strokes: x, points: y };
   if (kind === "status" && rest.length === 1) return { kind, t: Number(t), status: rest[0] };
+  if (["ws-open", "welcome"].includes(kind) && rest.length === 0) return { kind, t: Number(t) };
+  if (kind === "join" && numeric(6)) {
+    const [msgs, first, last, handle, frames, frameMs] = nums;
+    return { kind, t: Number(t), msgs, first, last, handle, frames, frameMs };
+  }
   return null;
+}
+
+/** NFR-2 diagnosis of one join: each phase in ms since the navigation start ([origin]),
+ *  the `join` totals from the frame that showed [full]; null where a line is missing. */
+export function joinBreakdown(lines, origin, full) {
+  const at = (l) => (l ? l.t - origin : null);
+  const j = lines.find((l) => l.kind === "join" && l.t >= full.t);
+  return {
+    open: at(lines.find((l) => l.kind === "ws-open")),
+    welcome: at(lines.find((l) => l.kind === "welcome")),
+    connected: at(lines.find((l) => l.kind === "status" && l.status === "connected")),
+    first: j ? j.first - origin : null,
+    last: j ? j.last - origin : null,
+    full: full.t - origin,
+    msgs: j?.msgs ?? null,
+    handle: j?.handle ?? null,
+    frames: j?.frames ?? null,
+    frameMs: j?.frameMs ?? null,
+  };
+}
+
+export function formatBreakdown(b) {
+  const f = (v) => (v === null ? "n/a" : v.toFixed(0));
+  return `open ${f(b.open)}, welcome ${f(b.welcome)}, connected ${f(b.connected)}, board msgs ${f(b.first)}..${f(b.last)} (${f(b.msgs)}), full ${f(b.full)} ms after navigation; handling ${f(b.handle)} ms, ${f(b.frames)} frames ${f(b.frameMs)} ms`;
 }
 
 /** For each shown position, the time since the latest earlier `sent` line with that position (NFR-1). */
@@ -69,7 +103,8 @@ const JOINS = 5;
 async function main(base) {
   const { chromium } = await import("playwright-core");
   // The installed desktop Chrome; fails if it isn't installed (never downloads one).
-  const browser = await chromium.launch({ channel: "chrome", headless: false });
+  const args = process.env.MEASURE_CHROME_ARGS?.split(" ").filter(Boolean) ?? [];
+  const browser = await chromium.launch({ channel: "chrome", headless: false, args });
   try {
     const url = roomLink(base);
     const { close, a, b } = await pair(browser, url);
@@ -81,6 +116,14 @@ async function main(base) {
   } finally {
     await browser.close();
   }
+}
+
+// Runs in the page: what WebGL renders with (e.g. a GPU, SwiftShader, or none).
+function webglRenderer() {
+  const gl = document.createElement("canvas").getContext("webgl2") ?? document.createElement("canvas").getContext("webgl");
+  if (!gl) return "no WebGL (CanvasKit draws on the CPU)";
+  const ext = gl.getExtension("WEBGL_debug_renderer_info");
+  return ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -249,6 +292,38 @@ async function seed(base, id) {
   return seeders;
 }
 
+// NFR-2 diagnosis: the same join over Node's WebSocket (no browser, nothing drawn), so
+// the server and network alone: ms from open to welcome and to the last board message
+// (a `start` and an `end` per stroke), and the longest gap between two board messages.
+async function rawJoin(wsUrl) {
+  const t0 = performance.now();
+  const ws = new WebSocket(wsUrl);
+  let open = null, welcome = null, last = null, msgs = 0, gap = 0;
+  const done = new Promise((resolve, reject) => {
+    ws.onopen = () => (open = performance.now() - t0);
+    ws.onmessage = (e) => {
+      const t = performance.now() - t0;
+      if (e.data.startsWith('{"type":"ping"')) ws.send('{"type":"pong"}');
+      else if (e.data.startsWith('{"type":"welcome"')) welcome = t;
+      else if (e.data.startsWith('{"type":"start"') || e.data.startsWith('{"type":"end"')) {
+        if (msgs++) gap = Math.max(gap, t - last);
+        last = t;
+        if (msgs === 2 * STROKES) resolve();
+      }
+    };
+    ws.onclose = () => reject(new Error(`closed after ${msgs} board messages`));
+  });
+  try {
+    await Promise.race([done, sleep(30_000).then(() => Promise.reject(new Error(`timeout after ${msgs} board messages`)))]);
+    return `open ${open.toFixed(0)}, welcome ${welcome.toFixed(0)}, last board msg ${last.toFixed(0)} ms (${msgs}), longest gap ${gap.toFixed(0)} ms`;
+  } catch (e) {
+    return `failed: ${e.message}`;
+  } finally {
+    ws.onclose = null;
+    ws.close(1000);
+  }
+}
+
 // Spec 002 NFR-2 and NFR-4 in one seeded room (002 D10).
 async function fullRoom(browser, base) {
   const id = roomId();
@@ -259,7 +334,9 @@ async function fullRoom(browser, base) {
     // NFR-2: a tab joining the full room, from its Connected frame to the frame showing every point.
     const times = [];
     console.log(`002 NFR-2 ${url}`);
+    const wsUrl = new URL(`/ws/${id}`, url.replace(/^http/, "ws")).href;
     for (let i = 0; i < JOINS; i++) {
+      console.log(`  raw ${i + 1} (Node, no browser): ${await rawJoin(wsUrl)}`);
       const context = await browser.newContext();
       const tab = await open(context, url);
       const s = await status(tab.lines, 30_000);
@@ -268,6 +345,12 @@ async function fullRoom(browser, base) {
       times.push(ms);
       const last = tab.lines.findLast((l) => l.kind === "board");
       console.log(`  join ${i + 1}: ${f ? `${ms.toFixed(0)} ms` : `not shown (${s?.status ?? "timeout"}; last board line ${last ? `${last.strokes} strokes, ${last.points} points` : "none"})`}`);
+      if (f) {
+        await waitFor(tab.lines, (l) => l.kind === "join" && l.t >= f.t, 2000);
+        const origin = await tab.page.evaluate(() => performance.timeOrigin);
+        console.log(`    ${formatBreakdown(joinBreakdown(tab.lines, origin, f))}`);
+      }
+      if (i === 0) console.log(`    renderer: ${await tab.page.evaluate(webglRenderer)}`);
       await context.close();
     }
     const m = median(times);

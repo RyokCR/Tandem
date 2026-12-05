@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { matchLatencies, median, parseLine, percentile, strokeMessages } from "./measure.mjs";
+import { formatBreakdown, joinBreakdown, matchLatencies, median, parseLine, percentile, strokeMessages } from "./measure.mjs";
 
 describe("parseLine", () => {
   it("reads the three tandem: kinds", () => {
@@ -11,6 +11,20 @@ describe("parseLine", () => {
     expect(parseLine("tandem:point 1000.5 50.0 300.5")).toEqual({ kind: "point", t: 1000.5, x: 50, y: 300.5 });
     expect(parseLine("tandem:point-shown 1020.0 50.0 300.5")).toEqual({ kind: "point-shown", t: 1020, x: 50, y: 300.5 });
     expect(parseLine("tandem:board 1100.0 500 250000")).toEqual({ kind: "board", t: 1100, strokes: 500, points: 250000 });
+  });
+  it("reads the NFR-2 diagnosis kinds: ws-open, welcome, join", () => {
+    expect(parseLine("tandem:ws-open 1000.5")).toEqual({ kind: "ws-open", t: 1000.5 });
+    expect(parseLine("tandem:welcome 1001.0")).toEqual({ kind: "welcome", t: 1001 });
+    expect(parseLine("tandem:join 7000.0 1000 1100.0 6900.5 812.3 120 4100.2")).toEqual({
+      kind: "join",
+      t: 7000,
+      msgs: 1000,
+      first: 1100,
+      last: 6900.5,
+      handle: 812.3,
+      frames: 120,
+      frameMs: 4100.2,
+    });
   });
   it("ignores every other console line", () => {
     for (const s of [
@@ -24,9 +38,67 @@ describe("parseLine", () => {
       "tandem:board 1 500",
       "tandem:board 1 500 x",
       "tandem:board 1 500 2 3",
+      "tandem:ws-open 1 2",
+      "tandem:welcome x",
+      "tandem:join 1 2 3",
+      "tandem:join 1 2 3 4 5 6 x",
+      "tandem:join 1 2 3 4 5 6 7 8",
     ]) {
       expect(parseLine(s)).toBeNull();
     }
+  });
+});
+
+describe("joinBreakdown", () => {
+  const origin = 1000;
+  const lines = [
+    { kind: "ws-open", t: 1400 },
+    { kind: "welcome", t: 1450 },
+    { kind: "status", t: 1500, status: "connected" },
+    { kind: "board", t: 1500, strokes: 0, points: 0 },
+    { kind: "join", t: 1501, msgs: 0, first: 0, last: 0, handle: 0, frames: 1, frameMs: 5 },
+    { kind: "board", t: 7000, strokes: 500, points: 250000 },
+    { kind: "join", t: 7001, msgs: 999, first: 1460, last: 6900, handle: 800, frames: 40, frameMs: 4000 },
+    { kind: "board", t: 7100, strokes: 500, points: 250000 },
+    { kind: "join", t: 7101, msgs: 1000, first: 1460, last: 7050, handle: 801, frames: 41, frameMs: 4050 },
+  ];
+  const full = lines[5];
+
+  it("gives each phase in ms since navigation start, from the join line of the full frame", () => {
+    expect(joinBreakdown(lines, origin, full)).toEqual({
+      open: 400,
+      welcome: 450,
+      connected: 500,
+      first: 460,
+      last: 5900,
+      full: 6000,
+      msgs: 999,
+      handle: 800,
+      frames: 40,
+      frameMs: 4000,
+    });
+  });
+  it("gives null for what is missing", () => {
+    expect(joinBreakdown([lines[2], full], origin, full)).toEqual({
+      open: null,
+      welcome: null,
+      connected: 500,
+      first: null,
+      last: null,
+      full: 6000,
+      msgs: null,
+      handle: null,
+      frames: null,
+      frameMs: null,
+    });
+  });
+  it("formats one line, n/a for what is missing", () => {
+    expect(formatBreakdown(joinBreakdown(lines, origin, full))).toBe(
+      "open 400, welcome 450, connected 500, board msgs 460..5900 (999), full 6000 ms after navigation; handling 800 ms, 40 frames 4000 ms",
+    );
+    expect(formatBreakdown(joinBreakdown([full], origin, full))).toBe(
+      "open n/a, welcome n/a, connected n/a, board msgs n/a..n/a (n/a), full 6000 ms after navigation; handling n/a ms, n/a frames n/a ms",
+    );
   });
 });
 
