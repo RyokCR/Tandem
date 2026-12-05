@@ -41,6 +41,8 @@ void main() {
         onStrokeDown: (_) {},
         onStrokeMove: (_) {},
         onStrokeUp: (_) {},
+        onSelectColor: (_) {},
+        onSelectWidth: (_) {},
         onStartNewBoard: startNewBoard,
       ),
     );
@@ -62,6 +64,8 @@ void main() {
     onStrokeDown: client.strokeDown,
     onStrokeMove: client.strokeMove,
     onStrokeUp: client.strokeUp,
+    onSelectColor: client.selectColor,
+    onSelectWidth: client.selectWidth,
     onStartNewBoard: startNewBoard,
   );
   if (!Uri.base.queryParameters.containsKey('measure')) {

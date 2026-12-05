@@ -47,6 +47,17 @@ it("palette in lib/colors.dart meets the color rules (FR-10, FR-23, NFR-3)", () 
   expect(wcagContrast(statusFg, statusBg), "status text").toBeGreaterThanOrEqual(4.5);
 });
 
+// Spec 002 plan D8: the toolbar is boardBackground; rings, the focus outline and the width lines are
+// statusForeground; the check mark on a selected color is boardBackground (white). The widget tests check
+// that those are the colors painted; this checks their contrast.
+it("stroke controls' marks and focus outline meet 3:1 (spec 002 NFR-3, D8)", () => {
+  const { board, statusFg, cursors } = readColors();
+  expect(wcagContrast(statusFg, board), "rings, focus outline, width lines on the toolbar").toBeGreaterThanOrEqual(3);
+  for (const c of cursors) {
+    expect(wcagContrast(board, c), `white check mark on ${c}`).toBeGreaterThanOrEqual(3);
+  }
+});
+
 it("generated protocol code matches protocol/messages.schema.json (run `npm run gen`)", async () => {
   const { dart, ts } = await generate();
   expect(read("lib/protocol.g.dart")).toBe(dart);

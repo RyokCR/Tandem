@@ -28,11 +28,20 @@ class Harness {
 
   /// Drawing calls: ('down' | 'move' | 'up', board position or null).
   final drawn = <(String, Offset?)>[];
+
+  /// Selections: ('color', 0..9) or ('width', 2 | 4 | 8); each also updates
+  /// [board] as RoomClient does.
+  final selected = <(String, num)>[];
   var newBoards = 0;
 
-  Future<void> pump(WidgetTester t) async {
+  /// [shortcuts]: e.g. the web's (Enter is a ButtonActivateIntent there).
+  Future<void> pump(
+    WidgetTester t, {
+    Map<ShortcutActivator, Intent>? shortcuts,
+  }) async {
     await t.pumpWidget(
       MaterialApp(
+        shortcuts: shortcuts,
         home: BoardScreen(
           state: room,
           board: board,
@@ -40,6 +49,14 @@ class Harness {
           onStrokeDown: (p) => drawn.add(('down', p)),
           onStrokeMove: (p) => drawn.add(('move', p)),
           onStrokeUp: (p) => drawn.add(('up', p)),
+          onSelectColor: (c) {
+            selected.add(('color', c));
+            board.value = withSelection(board.value, color: c);
+          },
+          onSelectWidth: (w) {
+            selected.add(('width', w));
+            board.value = withSelection(board.value, width: w);
+          },
           onStartNewBoard: () => newBoards++,
         ),
       ),
@@ -73,15 +90,66 @@ Stroke stroke(
   done: done,
 );
 
-Board boardOf(List<Stroke> strokes) => (
+Board boardOf(
+  List<Stroke> strokes, {
+  int color = 0,
+  double width = 4,
+  bool notice = false,
+}) => (
   strokes: strokes,
   drawing: null,
   lastPointMs: null,
   nextLocal: 1,
-  color: 0,
-  width: 4,
-  notice: false,
+  color: color,
+  width: width,
+  notice: notice,
 );
+
+/// The 13 controls' names, in Tab order (Definitions, NFR-3).
+const widthNames = ['Thin', 'Medium', 'Thick'];
+const widths = [2.0, 4.0, 8.0];
+const controlNames = [...strokeColorNames, ...widthNames];
+Finder control(String name) => find.bySemanticsLabel(name);
+
+/// A control's 40 px square: its centre, the selected ring around it, the
+/// focus outline at its edge (plan: Interface).
+const centre = Offset(20, 20);
+const ringRadius = 15.0;
+final outline = Rect.fromLTWH(0, 0, 40, 40).deflate(2);
+
+/// The ring: a 2 px statusForeground circle around the centre (a `circle`
+/// step would stop at a color control's swatch, drawn first).
+PaintPattern ring() => paints
+  ..something((method, args) {
+    if (method != #drawCircle) return false;
+    final paint = args[2] as Paint;
+    return args[0] == centre &&
+        args[1] == ringRadius &&
+        paint.color.toARGB32() == statusForeground.toARGB32() &&
+        paint.style == PaintingStyle.stroke &&
+        paint.strokeWidth == 2;
+  });
+
+PaintPattern focusOutline() => paints
+  ..rect(
+    rect: outline,
+    color: statusForeground,
+    style: PaintingStyle.stroke,
+    strokeWidth: 2,
+  );
+
+/// The control that has keyboard focus, by its semantics label.
+String? focusedControl(WidgetTester t) => controlNames
+    .where(
+      (n) =>
+          isSemantics(isFocused: true).matches(t.getSemantics(control(n)), {}),
+    )
+    .singleOrNull;
+
+Future<void> key(WidgetTester t, LogicalKeyboardKey k) async {
+  await t.sendKeyEvent(k);
+  await t.pump();
+}
 
 /// A `paints` step: a stroked path in [color] and [width] with round caps and
 /// joins, whose bounds and length match the polyline through [points].
@@ -511,15 +579,15 @@ void main() {
     final o = t.getTopLeft(board);
 
     final mouse = await t.createGesture(kind: PointerDeviceKind.mouse);
-    await mouse.addPointer(location: o + const Offset(10, 20));
-    await mouse.down(o + const Offset(10, 20));
-    await mouse.moveTo(o + const Offset(30, 40));
+    await mouse.addPointer(location: o + const Offset(10, 120));
+    await mouse.down(o + const Offset(10, 120));
+    await mouse.moveTo(o + const Offset(30, 140));
     await mouse.up();
     await mouse.removePointer();
     expect(h.drawn, [
-      ('down', const Offset(10, 20)),
-      ('move', const Offset(30, 40)),
-      ('up', const Offset(30, 40)),
+      ('down', const Offset(10, 120)),
+      ('move', const Offset(30, 140)),
+      ('up', const Offset(30, 140)),
     ]);
 
     h.drawn.clear();
@@ -528,9 +596,9 @@ void main() {
         kind: PointerDeviceKind.mouse,
         buttons: buttons,
       );
-      await g.addPointer(location: o + const Offset(10, 20));
-      await g.down(o + const Offset(10, 20));
-      await g.moveTo(o + const Offset(30, 40));
+      await g.addPointer(location: o + const Offset(10, 120));
+      await g.down(o + const Offset(10, 120));
+      await g.moveTo(o + const Offset(30, 140));
       await g.up();
       await g.removePointer();
     }
@@ -539,19 +607,19 @@ void main() {
     // The primary button released while the right one stays pressed.
     h.drawn.clear();
     final g = await t.createGesture(kind: PointerDeviceKind.mouse, pointer: 9);
-    await g.addPointer(location: o + const Offset(10, 20));
-    await g.down(o + const Offset(10, 20));
+    await g.addPointer(location: o + const Offset(10, 120));
+    await g.down(o + const Offset(10, 120));
     await g.updateWithCustomEvent(
       PointerMoveEvent(
         pointer: 9,
         kind: PointerDeviceKind.mouse,
         buttons: kSecondaryMouseButton,
-        position: o + const Offset(50, 60),
+        position: o + const Offset(50, 160),
       ),
     );
     expect(h.drawn, [
-      ('down', const Offset(10, 20)),
-      ('up', const Offset(50, 60)),
+      ('down', const Offset(10, 120)),
+      ('up', const Offset(50, 160)),
     ]);
   });
 
@@ -564,22 +632,22 @@ void main() {
     final statusBar = Offset(o.dx + 30, o.dy / 2);
     final window = t.view.physicalSize / t.view.devicePixelRatio;
 
-    final g = await t.startGesture(o + const Offset(10, 20));
+    final g = await t.startGesture(o + const Offset(10, 120));
     await g.moveTo(statusBar);
     await g.moveTo(o + const Offset(40, 50));
     await g.moveTo(Offset(window.width + 10, o.dy + 50));
     await g.moveTo(statusBar);
     await g.up();
-    final c = await t.startGesture(o + const Offset(10, 20));
+    final c = await t.startGesture(o + const Offset(10, 120));
     await c.cancel();
     expect(h.drawn, [
-      ('down', const Offset(10, 20)),
+      ('down', const Offset(10, 120)),
       ('move', null),
       ('move', const Offset(40, 50)),
       ('move', null),
       ('move', null),
       ('up', null),
-      ('down', const Offset(10, 20)),
+      ('down', const Offset(10, 120)),
       ('move', null),
     ]);
   });
@@ -635,5 +703,324 @@ void main() {
     expect((strokes.debugNeedsPaint, cursors.debugNeedsPaint), (true, false));
     t.binding.scheduleFrame();
     await t.pump();
+  });
+
+  testWidgets('the 13 controls show only while Connected; the notice also '
+      'when not (FR-7, FR-11, FR-24, edge cases)', (t) async {
+    final semantics = t.ensureSemantics();
+    for (final notice in [false, true]) {
+      final h = Harness(connecting, boardOf(const [], notice: notice));
+      await t.pumpWidget(const SizedBox());
+      await h.pump(t);
+      for (final s in Status.values) {
+        await h.set(t, state(s));
+        for (final n in controlNames) {
+          expect(
+            control(n),
+            s == Status.connected ? findsOneWidget : findsNothing,
+            reason: '$n, $s',
+          );
+        }
+        expect(
+          find.text(strokeLimitNotice),
+          notice ? findsOneWidget : findsNothing,
+          reason: '$s',
+        );
+      }
+    }
+    semantics.dispose();
+  });
+
+  testWidgets('each control is a button with its name and selected state, in '
+      'one exclusive group, on the white toolbar (FR-7, FR-11, NFR-3)', (
+    t,
+  ) async {
+    final semantics = t.ensureSemantics();
+    final h = Harness(state(Status.connected), boardOf(const [], color: 7));
+    await h.pump(t);
+    for (final (i, n) in controlNames.indexed) {
+      expect(
+        t.getSemantics(control(n)),
+        isSemantics(
+          label: n,
+          isButton: true,
+          hasSelectedState: true,
+          isSelected: i == 7 || n == 'Medium',
+          isInMutuallyExclusiveGroup: true,
+          isFocusable: true,
+          hasTapAction: true,
+        ),
+        reason: n,
+      );
+      expect(
+        t
+            .widget<ColoredBox>(
+              find
+                  .ancestor(of: control(n), matching: find.byType(ColoredBox))
+                  .first,
+            )
+            .color,
+        boardBackground,
+        reason: n,
+      );
+    }
+    // The toolbar: top-left with an 8 px margin, the controls edge to edge.
+    final o = t.getTopLeft(board);
+    expect(t.getTopLeft(control('red')) - o, const Offset(8, 8));
+    for (final (i, n) in controlNames.indexed) {
+      expect(
+        t.getRect(control(n)),
+        t.getTopLeft(control('red')) + Offset(40.0 * i, 0) & const Size(40, 40),
+        reason: n,
+      );
+    }
+    semantics.dispose();
+  });
+
+  testWidgets('the selected color shows a white check mark and the ring; the '
+      'selected width the ring; swatches and width lines as planned (FR-7, '
+      'FR-11, NFR-3)', (t) async {
+    final semantics = t.ensureSemantics();
+    final h = Harness(
+      state(Status.connected),
+      boardOf(const [], color: 2, width: 8),
+    );
+    await h.pump(t);
+    for (final (i, n) in strokeColorNames.indexed) {
+      expect(
+        control(n),
+        paints..circle(
+          x: centre.dx,
+          y: centre.dy,
+          radius: 12,
+          color: cursorColors[i],
+          style: PaintingStyle.fill,
+        ),
+        reason: n,
+      );
+      if (i == 2) {
+        expect(
+          control(n),
+          paints
+            ..circle(radius: 12, color: cursorColors[i])
+            ..path(
+              color: boardBackground,
+              style: PaintingStyle.stroke,
+              strokeWidth: 2,
+            )
+            ..circle(radius: ringRadius, color: statusForeground),
+        );
+        expect(control(n), ring());
+      } else {
+        expect(control(n), isNot(ring()), reason: n);
+        expect(control(n), isNot(paints..path()), reason: n);
+      }
+    }
+    for (final (i, n) in widthNames.indexed) {
+      final w = widths[i];
+      expect(
+        control(n),
+        paints..something((method, args) {
+          if (method != #drawLine) return false;
+          final paint = args[2] as Paint;
+          return args[0] == Offset(10 + w / 2, 20) &&
+              args[1] == Offset(30 - w / 2, 20) &&
+              paint.color.toARGB32() == statusForeground.toARGB32() &&
+              paint.strokeWidth == w &&
+              paint.strokeCap == StrokeCap.round;
+        }),
+        reason: n,
+      );
+      expect(control(n), n == 'Thick' ? ring() : isNot(ring()), reason: n);
+    }
+    semantics.dispose();
+  });
+
+  testWidgets('Tab reaches the 13 controls in order, the focused one shows the '
+      'outline, Enter and Space select it (NFR-3, FR-9, FR-13)', (t) async {
+    final semantics = t.ensureSemantics();
+    final h = Harness(state(Status.connected), boardOf(const [], color: 4));
+    await h.pump(t);
+    for (final n in controlNames) {
+      expect(control(n), isNot(focusOutline()), reason: n);
+    }
+    for (final n in controlNames) {
+      await key(t, LogicalKeyboardKey.tab);
+      expect(focusedControl(t), n);
+      for (final other in controlNames) {
+        expect(
+          control(other),
+          other == n ? focusOutline() : isNot(focusOutline()),
+          reason: 'focus on $n, $other',
+        );
+      }
+    }
+    expect(h.selected, isEmpty);
+
+    // Back to olive (Shift+Tab), then Enter; Thick, then Space.
+    for (var i = 0; i < 10; i++) {
+      await t.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+      await key(t, LogicalKeyboardKey.tab);
+      await t.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+    }
+    expect(focusedControl(t), 'olive');
+    await key(t, LogicalKeyboardKey.enter);
+    expect(h.selected, [('color', 2)]);
+    expect(control('olive'), ring());
+    expect(control('teal'), isNot(ring()));
+    for (var i = 0; i < 10; i++) {
+      await key(t, LogicalKeyboardKey.tab);
+    }
+    expect(focusedControl(t), 'Thick');
+    await key(t, LogicalKeyboardKey.space);
+    expect(h.selected, [('color', 2), ('width', 8.0)]);
+    expect(control('Thick'), ring());
+    expect(control('Medium'), isNot(ring()));
+    expect(h.drawn, isEmpty);
+    semantics.dispose();
+  });
+
+  testWidgets('on the web Enter (a ButtonActivateIntent) selects too '
+      '(NFR-3)', (t) async {
+    final semantics = t.ensureSemantics();
+    final h = Harness(state(Status.connected));
+    await h.pump(
+      t,
+      shortcuts: {
+        ...WidgetsApp.defaultShortcuts,
+        const SingleActivator(LogicalKeyboardKey.enter):
+            const ButtonActivateIntent(),
+      },
+    );
+    await key(t, LogicalKeyboardKey.tab);
+    await key(t, LogicalKeyboardKey.tab);
+    expect(focusedControl(t), 'orange');
+    await key(t, LogicalKeyboardKey.enter);
+    expect(h.selected, [('color', 1)]);
+    semantics.dispose();
+  });
+
+  testWidgets('pressing a control selects it and draws nothing; moving onto '
+      'one while drawing ends the stroke; the cursor is still reported over '
+      'the controls (Definitions: over the board, FR-1, FR-3)', (t) async {
+    final semantics = t.ensureSemantics();
+    final h = Harness(state(Status.connected));
+    await h.pump(t);
+    final o = t.getTopLeft(board);
+
+    final mouse = await t.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: o + const Offset(300, 300));
+    for (final n in ['blue', 'Thick']) {
+      await mouse.moveTo(t.getCenter(control(n)));
+      await mouse.down(t.getCenter(control(n)));
+      await mouse.up();
+      await t.pump();
+    }
+    expect(h.selected, [('color', 5), ('width', 8.0)]);
+    expect(control('blue'), ring());
+    expect(h.drawn.where((d) => d.$1 == 'down'), isEmpty, reason: '${h.drawn}');
+    expect(h.drawn.where((d) => d.$2 != null), isEmpty, reason: '${h.drawn}');
+    expect(h.reported, contains(t.getCenter(control('blue')) - o));
+
+    h.drawn.clear();
+    h.reported.clear();
+    final teal = t.getCenter(control('teal'));
+    await mouse.moveTo(o + const Offset(300, 300));
+    await mouse.down(o + const Offset(300, 300));
+    await mouse.moveTo(teal);
+    await mouse.moveTo(o + const Offset(300, 320));
+    await mouse.up();
+    await t.pump();
+    expect(h.drawn, [
+      ('down', const Offset(300, 300)),
+      ('move', null),
+      ('move', const Offset(300, 320)),
+      ('up', const Offset(300, 320)),
+    ]);
+    expect(h.reported, [
+      const Offset(300, 300),
+      teal - o,
+      const Offset(300, 320),
+    ]);
+    expect(h.selected, [('color', 5), ('width', 8.0)]); // no tap on teal
+    semantics.dispose();
+  });
+
+  testWidgets('the stroke-limit notice: its exact text below the toolbar, '
+      'exposed, announced once without moving focus, kept when Disconnected; '
+      'pressing on it draws nothing (FR-23, FR-24, NFR-3)', (t) async {
+    final semantics = t.ensureSemantics();
+    final h = Harness(state(Status.connected));
+    await h.pump(t);
+    await key(t, LogicalKeyboardKey.tab);
+    final focusBefore = FocusManager.instance.primaryFocus;
+    announced(t);
+    expect(find.text(strokeLimitNotice), findsNothing);
+
+    await h.draw(t, boardOf(const [], notice: true));
+    expect(find.text(strokeLimitNotice), findsOneWidget);
+    expect(find.bySemanticsLabel(strokeLimitNotice), findsOneWidget);
+    expect(announced(t), [strokeLimitNotice]);
+    expect(FocusManager.instance.primaryFocus, focusBefore);
+    final text = t.widget<Text>(find.text(strokeLimitNotice));
+    expect(text.style?.color, statusForeground);
+    expect(
+      t
+          .widget<ColoredBox>(
+            find
+                .ancestor(
+                  of: find.text(strokeLimitNotice),
+                  matching: find.byType(ColoredBox),
+                )
+                .first,
+          )
+          .color,
+      statusBackground,
+    );
+    final box = find
+        .ancestor(
+          of: find.text(strokeLimitNotice),
+          matching: find.byType(ColoredBox),
+        )
+        .first;
+    expect(t.getTopLeft(box).dx, t.getTopLeft(control('red')).dx);
+    expect(t.getTopLeft(box).dy, t.getBottomLeft(control('red')).dy + 8);
+    expect(
+      t.getTopLeft(find.text(strokeLimitNotice)) - t.getTopLeft(box),
+      const Offset(8, 8),
+    );
+
+    // Pressing on the notice draws nothing.
+    final g = await t.startGesture(t.getCenter(find.text(strokeLimitNotice)));
+    await g.up();
+    expect(h.drawn.where((d) => d.$1 == 'down'), isEmpty, reason: '${h.drawn}');
+
+    // More board changes, then Disconnected: no second announcement.
+    await h.draw(
+      t,
+      boardOf([
+        stroke(0, 1, 2, [300, 300]),
+      ], notice: true),
+    );
+    await h.draw(t, withSelection(h.board.value, color: 3));
+    expect(announced(t), isEmpty);
+    await h.set(t, state(Status.disconnected));
+    expect(announced(t), [statusText(Status.disconnected)]);
+    expect(find.text(strokeLimitNotice), findsOneWidget);
+    semantics.dispose();
+  });
+
+  testWidgets('a notice already on the board when the screen is built is '
+      'announced once (NFR-3)', (t) async {
+    final h = Harness(state(Status.connected), boardOf(const [], notice: true));
+    await h.pump(t);
+    expect(announced(t), ['Connected', strokeLimitNotice]);
+    await h.draw(
+      t,
+      boardOf([
+        stroke(0, 1, 2, [300, 300]),
+      ], notice: true),
+    );
+    expect(announced(t), isEmpty);
   });
 }

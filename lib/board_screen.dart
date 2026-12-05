@@ -19,6 +19,8 @@ class BoardScreen extends StatefulWidget {
     required this.onStrokeDown,
     required this.onStrokeMove,
     required this.onStrokeUp,
+    required this.onSelectColor,
+    required this.onSelectWidth,
     required this.onStartNewBoard,
   });
 
@@ -33,29 +35,58 @@ class BoardScreen extends StatefulWidget {
   final ValueChanged<Offset> onStrokeDown;
   final ValueChanged<Offset?> onStrokeMove;
   final ValueChanged<Offset?> onStrokeUp;
+
+  /// The stroke color (0..9) or width (2, 4, 8) chosen with a control
+  /// (RoomClient's selectColor/selectWidth, FR-9, FR-13).
+  final ValueChanged<int> onSelectColor;
+  final ValueChanged<double> onSelectWidth;
   final VoidCallback onStartNewBoard;
 
   @override
   State<BoardScreen> createState() => _BoardScreenState();
 }
 
+/// The stroke-limit notice (spec 002 Definitions, FR-23, FR-24).
+const strokeLimitNotice = 'No more strokes can be added to this board.';
+
+/// The stroke widths' names (spec 002 Definitions).
+const _widths = [(2.0, 'Thin'), (4.0, 'Medium'), (8.0, 'Thick')];
+
 class _BoardScreenState extends State<BoardScreen> {
   Status? _announced;
+  var _noticeAnnounced = false;
   Offset? _reported;
   final _cache = _StrokeCache();
+  final _toolbar = GlobalKey(), _notice = GlobalKey();
 
   @override
   void initState() {
     super.initState();
     widget.state.addListener(_announce);
-    WidgetsBinding.instance.addPostFrameCallback((_) => _announce());
+    widget.board.addListener(_announceNotice);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _announce();
+      _announceNotice();
+    });
   }
 
   @override
   void dispose() {
     widget.state.removeListener(_announce);
+    widget.board.removeListener(_announceNotice);
     _cache.clear();
     super.dispose();
+  }
+
+  /// Once, when it appears; it stays until reload, so never again (NFR-3).
+  void _announceNotice() {
+    if (!mounted || _noticeAnnounced || !widget.board.value.notice) return;
+    _noticeAnnounced = true;
+    SemanticsService.sendAnnouncement(
+      View.of(context),
+      strokeLimitNotice,
+      TextDirection.ltr,
+    );
   }
 
   /// Every status, the first one included, is announced once; focus is left
@@ -124,9 +155,23 @@ class _BoardScreenState extends State<BoardScreen> {
       // Dragging can report positions beyond the board: those are "left".
       void at(PointerEvent e) =>
           _report(bounds.contains(e.localPosition) ? e.localPosition : null);
-      // No controls yet, so nothing is excluded (spec 002 T8 adds them).
+      // The toolbar and the notice, where shown, are not over the board
+      // (Definitions); read from their render boxes.
+      final area = context.findRenderObject();
+      Rect? rectOf(GlobalKey k) {
+        final box = k.currentContext?.findRenderObject() as RenderBox?;
+        return box == null
+            ? null
+            : box.localToGlobal(Offset.zero, ancestor: area) & box.size;
+      }
+
       Offset? over(PointerEvent e) =>
-          overBoard(e.localPosition, size, const []) ? e.localPosition : null;
+          overBoard(e.localPosition, size, [
+            ?rectOf(_toolbar),
+            ?rectOf(_notice),
+          ])
+          ? e.localPosition
+          : null;
       // Mouse primary button, touch or pen contact (Definitions: drawing).
       bool primary(PointerEvent e) => e.buttons & kPrimaryButton != 0;
       return MouseRegion(
@@ -154,20 +199,44 @@ class _BoardScreenState extends State<BoardScreen> {
             _report(null);
           },
           child: Stack(
-            key: const Key('board'),
             fit: StackFit.expand,
             children: [
-              RepaintBoundary(
-                child: CustomPaint(
-                  painter: _Strokes(
-                    widget.board,
-                    _cache,
-                    MediaQuery.devicePixelRatioOf(context),
+              Stack(
+                key: const Key('board'),
+                fit: StackFit.expand,
+                children: [
+                  RepaintBoundary(
+                    child: CustomPaint(
+                      painter: _Strokes(
+                        widget.board,
+                        _cache,
+                        MediaQuery.devicePixelRatioOf(context),
+                      ),
+                    ),
+                  ),
+                  RepaintBoundary(
+                    child: CustomPaint(painter: _Cursors(room.cursors)),
+                  ),
+                ],
+              ),
+              if (room.status == Status.connected)
+                Positioned(
+                  left: 8,
+                  top: 8,
+                  child: ValueListenableBuilder(
+                    valueListenable: widget.board,
+                    builder: (_, b, _) => _controls(b),
                   ),
                 ),
-              ),
-              RepaintBoundary(
-                child: CustomPaint(painter: _Cursors(room.cursors)),
+              Positioned(
+                left: 8,
+                top: 56, // below the toolbar with an 8 px margin
+                right: 8,
+                child: ValueListenableBuilder(
+                  valueListenable: widget.board,
+                  builder: (_, b, _) =>
+                      b.notice ? _noticeBox() : const SizedBox(),
+                ),
               ),
             ],
           ),
@@ -175,6 +244,161 @@ class _BoardScreenState extends State<BoardScreen> {
       );
     },
   );
+
+  /// The toolbar: 10 color controls, then the 3 width controls, 40 px each,
+  /// edge to edge on white so strokes under it don't touch them (plan:
+  /// Interface, D8; FR-7, FR-11, NFR-3).
+  Widget _controls(Board b) => ColoredBox(
+    key: _toolbar,
+    color: boardBackground,
+    child: Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        for (final (i, name) in strokeColorNames.indexed)
+          _Control(
+            name: name,
+            selected: b.color == i,
+            onSelect: () => widget.onSelectColor(i),
+            swatch: cursorColors[i],
+          ),
+        for (final (w, name) in _widths)
+          _Control(
+            name: name,
+            selected: b.width == w,
+            onSelect: () => widget.onSelectWidth(w),
+            line: w,
+          ),
+      ],
+    ),
+  );
+
+  Widget _noticeBox() => Align(
+    alignment: Alignment.topLeft,
+    child: ColoredBox(
+      key: _notice,
+      color: statusBackground,
+      child: const Padding(
+        padding: EdgeInsets.all(8),
+        child: Text(
+          strokeLimitNotice,
+          style: TextStyle(color: statusForeground),
+        ),
+      ),
+    ),
+  );
+}
+
+/// One 40 px control: a button with its name and selected state for screen
+/// readers; Tab reaches it, Enter and Space (ActivateIntent, and Enter's
+/// ButtonActivateIntent on the web) select it (NFR-3).
+class _Control extends StatefulWidget {
+  const _Control({
+    required this.name,
+    required this.selected,
+    required this.onSelect,
+    this.swatch,
+    this.line,
+  });
+
+  final String name;
+  final bool selected;
+  final VoidCallback onSelect;
+  final Color? swatch;
+  final double? line;
+
+  @override
+  State<_Control> createState() => _ControlState();
+}
+
+class _ControlState extends State<_Control> {
+  var _focused = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final select = CallbackAction<Intent>(onInvoke: (_) => widget.onSelect());
+    return Semantics(
+      container: true,
+      button: true,
+      selected: widget.selected,
+      inMutuallyExclusiveGroup: true,
+      label: widget.name,
+      child: FocusableActionDetector(
+        actions: {ActivateIntent: select, ButtonActivateIntent: select},
+        onShowFocusHighlight: (v) => setState(() => _focused = v),
+        mouseCursor: SystemMouseCursors.click,
+        child: GestureDetector(
+          onTap: widget.onSelect,
+          child: SizedBox.square(
+            dimension: 40,
+            child: CustomPaint(
+              painter: _ControlPainter(
+                widget.swatch,
+                widget.line,
+                widget.selected,
+                _focused,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// A 24 px swatch (selected: a white check mark) or a 20 px width line;
+/// selected: a 2 px ring; focused: a 2 px square outline at the edge, white
+/// on both sides (plan: Interface, D8).
+class _ControlPainter extends CustomPainter {
+  _ControlPainter(this.swatch, this.line, this.selected, this.focused);
+
+  final Color? swatch;
+  final double? line;
+  final bool selected, focused;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final c = size.center(Offset.zero);
+    Paint stroke(Color color, double width) => Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = width
+      ..strokeCap = StrokeCap.round;
+    final swatch = this.swatch, line = this.line;
+    if (swatch != null) {
+      canvas.drawCircle(c, 12, Paint()..color = swatch);
+      if (selected) {
+        canvas.drawPath(
+          Path()
+            ..moveTo(c.dx - 5, c.dy)
+            ..lineTo(c.dx - 1.5, c.dy + 4)
+            ..lineTo(c.dx + 5, c.dy - 4),
+          stroke(boardBackground, 2)..strokeJoin = StrokeJoin.round,
+        );
+      }
+    }
+    if (line != null) {
+      // 20 px long, caps included.
+      canvas.drawLine(
+        Offset(c.dx - 10 + line / 2, c.dy),
+        Offset(c.dx + 10 - line / 2, c.dy),
+        stroke(statusForeground, line),
+      );
+    }
+    if (selected) canvas.drawCircle(c, 15, stroke(statusForeground, 2));
+    if (focused) {
+      canvas.drawRect(
+        (Offset.zero & size).deflate(2),
+        stroke(statusForeground, 2)..strokeCap = StrokeCap.butt,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(_ControlPainter old) =>
+      old.swatch != swatch ||
+      old.line != line ||
+      old.selected != selected ||
+      old.focused != focused;
 }
 
 /// The finished leading strokes as one image (D7).

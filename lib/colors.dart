@@ -22,3 +22,18 @@ const cursorColors = [
   Color(0xFF212121), // near-black
   Color(0xFF757575), // gray
 ];
+
+/// The stroke colors' names, index = color (spec 002 Definitions, FR-7,
+/// NFR-3).
+const strokeColorNames = [
+  'red',
+  'orange',
+  'olive',
+  'green',
+  'teal',
+  'blue',
+  'purple',
+  'magenta',
+  'black',
+  'gray',
+];
