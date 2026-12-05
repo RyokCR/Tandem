@@ -1,5 +1,5 @@
 # Spec 002 — Freehand strokes with colors
-Status: approved (2026-12-05; amended per Q14, NFR-2's target; previously approved 2026-11-30)
+Status: implemented (2026-12-05; validated FR by FR, verdict APPROVED; approved 2026-12-05, amended per Q14; previously approved 2026-11-30)
 
 ## Context and objective
 Spec 001 (implemented 2026-11-29) gives a shared room by link with live cursors on an empty board. This spec lets participants draw on that board: each participant draws freehand strokes in a color and width they choose, and everyone in the room sees everyone's strokes in near real time.
@@ -144,7 +144,7 @@ Resolved 2026-11-30:
 - Q3. A tab that joins or reloads sees every stroke currently on the board, kept by the server while the room exists and gone when it ends; spec 001 FR-22 unchanged (FR-19, FR-21).
 - Q4. Losing strokes when the room ends, and after an unnoticed connection loss, is accepted as a recorded, temporary exception to P4, closed by the saved-boards and reconnecting specs (Context, FR-20, FR-21).
 - Q5. Others see a stroke while it is drawn, point by point, each point within 250 ms at the 95th percentile (FR-15, NFR-1).
-- Q6. Limits confirmed: 500 points per stroke (the stroke ends there), 500 strokes per room (then the stroke-limit notice), a full room shown to a joining tab within 5 seconds, stroke messages sent at most 20 per second and accepted at 30 per second per participant, 1024 bytes per message. The plan checks them against the free-tier limits (FR-15, FR-22 to FR-27, NFR-2).
+- Q6. Limits confirmed: 500 points per stroke (the stroke ends there), 500 strokes per room (then the stroke-limit notice), a full room shown to a joining tab within 5 seconds, stroke messages sent at most 20 per second and accepted at 30 per second per participant, 1024 bytes per message. The plan checks them against the free-tier limits (FR-15, FR-22 to FR-27, NFR-2). (NFR-2 later changed to 10 seconds, Q14, 2026-12-05.)
 - Q7. Defaults confirmed by the user: a stroke ends when the pointer leaves the board, and re-entering with the button held doesn't start a new one (FR-3, FR-28); only the primary mouse button draws (FR-1); drawing only while Connected (FR-5); strokes stay visible when Disconnected (FR-6); changing color or width mid-stroke only affects the next stroke (FR-9, FR-13); a drawer's cursor keeps showing to others while drawing (Edge cases); the same stacking order on every board, the drawer's own new stroke possibly re-stacked when a simultaneous one arrives (FR-18); the notice text "No more strokes can be added to this board." (Definitions).
 - Q8. The stroke-limit notice, once shown, stays until the tab reloads or moves to another address; no dismiss control; announced once (Definitions, Edge cases).
 - Q9. A start refused in a race for the 500th stroke is a permanent exception to P4: only the refused drawer loses that one stroke, even if already finished on their board, and they see the notice (Context, FR-24, FR-26).

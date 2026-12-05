@@ -1,5 +1,5 @@
 # Plan 002 — Freehand strokes with colors
-Implements: `specs/002-freehand-strokes/spec.md` (approved 2026-11-30).
+Implements: `specs/002-freehand-strokes/spec.md` (approved 2026-11-30; re-approved 2026-12-05, amended per Q14).
 Status: approved (2026-12-05; amended per Q14; previously approved 2026-12-02)
 
 Change 2026-12-05 (during T10, decided by the user; spec change Q14): NFR-2's target is 10 s instead of 5 s. On the GPU-less reference runner the browser spends about 4.7 s drawing a full board (`toImageSync` about 6 ms per stroke without a GPU, D7), while the server delivers it in about 0.25 s. `tools/measure.mjs`'s NFR-2 threshold changes from 5000 to 10000 ms. Updated here: D4 (rejected alternative), D7 (why), Free-tier check (Join time).
