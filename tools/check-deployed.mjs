@@ -5,6 +5,8 @@
 // Not checked here: FR-25's 30 s after a dropped connection (needs a real drop: T10, and
 // room.test.ts for the alarm), and FR-16's "room the sender has not joined", which can't
 // happen by design (a socket only reaches the room it joined, plan "Removal timing").
+// Spec 002 (002 plan D12): the server's stroke FRs in a second fresh room, printed `002 FR-x`.
+// FR-17 (showing received points) is the client's: measured by measure.mjs (002 NFR-1).
 import { randomBytes } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 
@@ -206,6 +208,219 @@ async function main(base) {
     again.ws.close(1000);
     assert(again.color === 0 && again.got.length === 0, `rejoin got color ${again.color} and ${show(again.got)}`);
     return "a never-used ID started an empty room (color 0, nothing else received); after everyone left, a rejoin got the same";
+  });
+
+  await strokes(roomUrl(newRoomId()));
+}
+
+const start = (color, width, x, y) => ({ type: "start", color, width, points: [x, y] });
+const points = (...ps) => ({ type: "points", points: ps });
+
+// Spec 002. Each check waits for every intended receiver and starts with empty inboxes
+// (spec 001 T10a: a late copy must never land in the next check's inbox).
+async function strokes(url) {
+  console.log(`check-deployed 002 ${url}`);
+  const ps = [];
+  const drain = () => ps.forEach((p) => (p.got.length = 0));
+  // Each socket gets exactly `want` (waited for, then QUIET_MS of nothing more).
+  const expectGot = async (pairs) => {
+    for (const [p, want] of pairs) await p.until(() => p.got.length >= want.length, `${want.length} messages at color ${p.color}`);
+    await sleep(QUIET_MS);
+    for (const [p, want] of pairs) assert(isDeepStrictEqual(p.got, want), `color ${p.color} got ${show(p.got)}`);
+  };
+  let a, b, c, d;
+
+  await check("002 FR-15", async () => {
+    a = await join(url);
+    b = await join(url);
+    ps.push(a, b);
+    a.send(start(3, 8, 10.5, 20));
+    a.send(points(11, 21, 12.5, 22));
+    a.send(points(13, 23));
+    await expectGot([
+      [a, [{ type: "accepted", stroke: 0 }]],
+      [b, [{ type: "start", stroke: 0, color: 3, width: 8, points: [10.5, 20] }, { type: "points", stroke: 0, points: [11, 21, 12.5, 22] }, { type: "points", stroke: 0, points: [13, 23] }]],
+    ]);
+    return "a start (color 3, width 8) and 2 points messages reached the other in order as stroke 0; the drawer got only accepted(0)";
+  });
+
+  await check("002 FR-16", async () => {
+    drain();
+    a.send({ type: "end" });
+    await expectGot([[a, []], [b, [{ type: "end", stroke: 0 }]]]);
+    return "the end reached the other as end(0), nothing echoed";
+  });
+
+  await check("002 FR-18", async () => {
+    drain();
+    b.send(start(5, 2, 100, 100));
+    await b.until(() => b.got.length >= 1, "accepted");
+    a.send(start(1, 4, 200, 200));
+    await expectGot([
+      [b, [{ type: "accepted", stroke: 1 }, { type: "start", stroke: 2, color: 1, width: 4, points: [200, 200] }]],
+      [a, [{ type: "start", stroke: 1, color: 5, width: 2, points: [100, 100] }, { type: "accepted", stroke: 2 }]],
+    ]);
+    return "two drawers' starts numbered 1 and 2 in acceptance order, the same numbers on both sides";
+  });
+
+  await check("002 FR-19", async () => {
+    drain();
+    b.send(points(101, 101));
+    await a.until(() => a.got.length >= 1, "b's points");
+    c = await join(url);
+    ps.push(c);
+    a.send(points(201, 201));
+    await expectGot([
+      [
+        c,
+        [
+          { type: "start", stroke: 0, color: 3, width: 8, points: [10.5, 20, 11, 21, 12.5, 22, 13, 23] },
+          { type: "end", stroke: 0 },
+          { type: "start", stroke: 1, color: 5, width: 2, points: [100, 100, 101, 101] },
+          { type: "start", stroke: 2, color: 1, width: 4, points: [200, 200] },
+          { type: "points", stroke: 2, points: [201, 201] },
+        ],
+      ],
+      [a, [{ type: "points", stroke: 1, points: [101, 101] }]],
+      [b, [{ type: "points", stroke: 2, points: [201, 201] }]],
+    ]);
+    return "a joiner got the finished stroke with every point plus end, the two in progress as drawn so far, then the next points";
+  });
+
+  await check("002 FR-20", async () => {
+    drain();
+    b.ws.close(1000); // mid-stroke (stroke 1)
+    ps.splice(ps.indexOf(b), 1);
+    const left = [{ type: "end", stroke: 1 }, { type: "hide", color: b.color }];
+    await expectGot([[a, left], [c, left]]);
+    d = await join(url);
+    ps.push(d);
+    await expectGot([
+      [
+        d,
+        [
+          { type: "start", stroke: 0, color: 3, width: 8, points: [10.5, 20, 11, 21, 12.5, 22, 13, 23] },
+          { type: "end", stroke: 0 },
+          { type: "start", stroke: 1, color: 5, width: 2, points: [100, 100, 101, 101] },
+          { type: "end", stroke: 1 },
+          { type: "start", stroke: 2, color: 1, width: 4, points: [200, 200, 201, 201] },
+        ],
+      ],
+      [a, left],
+      [c, left],
+    ]);
+    return "a drawer's clean leave mid-stroke sent end(1) then hide to the others; a new joiner got stroke 1 finished at its last accepted point";
+  });
+
+  await check("002 FR-25", async () => {
+    drain();
+    const fromC = [
+      "not json",
+      '{"type":"start","color":10,"width":4,"points":[1,1]}',
+      '{"type":"start","color":1.5,"width":4,"points":[1,1]}',
+      '{"type":"start","color":1,"width":3,"points":[1,1]}',
+      '{"type":"start","color":1,"width":"4","points":[1,1]}',
+      '{"type":"start","color":1,"width":4,"points":[1,1,2,2]}',
+      '{"type":"start","color":1,"width":4,"points":[100000.0001,1]}',
+      '{"type":"start","color":1,"width":4,"points":[1,1],"stroke":0}',
+      '{"type":"start","color":1,"width":4,"points":[1,1]}' + " ".repeat(1000), // valid JSON, 1052 bytes
+      '{"type":"points","points":[1,1]}', // not drawing
+      '{"type":"points","stroke":2,"points":[1,1]}', // someone else's stroke
+      '{"type":"end"}', // not drawing
+    ];
+    const fromA = [
+      '{"type":"start","color":1,"width":4,"points":[1,1]}', // already drawing stroke 2
+      '{"type":"points","points":[-0.0001,5]}',
+      '{"type":"points","points":[1]}',
+      '{"type":"points","points":[]}',
+      '{"type":"points","points":"1,1"}',
+      '{"type":"points","points":[1,1],"color":2}',
+    ];
+    for (const m of fromC) c.send(m);
+    for (const m of fromA) a.send(m);
+    a.send(points(202, 202));
+    const a202 = { type: "points", stroke: 2, points: [202, 202] };
+    await expectGot([[a, []], [c, [a202]], [d, [a202]]]);
+    // 500 points accepted, the 501st discarded (a stroke of 1 + 240 + 240 + 19 points).
+    drain();
+    const many = (n) => points(...Array(2 * n).fill(1));
+    c.send(start(9, 8, 300, 300));
+    for (const n of [240, 240, 19]) c.send(many(n));
+    c.send(points(2, 2));
+    c.send({ type: "end" });
+    const want = [
+      { type: "start", stroke: 3, color: 9, width: 8, points: [300, 300] },
+      ...[240, 240, 19].map((n) => ({ type: "points", stroke: 3, points: Array(2 * n).fill(1) })),
+      { type: "end", stroke: 3 },
+    ];
+    await expectGot([[c, [{ type: "accepted", stroke: 3 }]], [a, want], [d, want]]);
+    for (const p of [a, c]) assert(!p.closed && p.ws.readyState === WebSocket.OPEN, `color ${p.color}'s connection was closed`);
+    return `${fromC.length + fromA.length + 1} invalid stroke messages (malformed, 1052 bytes, out of range, bad color or width, not the sender's stroke, the 501st point) not forwarded, nothing sent back, senders open; their valid messages forwarded`;
+  });
+
+  await check("002 FR-27", async () => {
+    drain();
+    d.send(start(0, 2, 400, 400));
+    for (let i = 1; i <= 30; i++) d.send(points(400 + i, 400));
+    const sentAt = performance.now();
+    const want = [
+      { type: "start", stroke: 4, color: 0, width: 2, points: [400, 400] },
+      ...Array.from({ length: 29 }, (_, i) => ({ type: "points", stroke: 4, points: [401 + i, 400] })),
+      { type: "end", stroke: 4 },
+      { type: "hide", color: d.color },
+    ];
+    await Promise.all([a, c].map((p) => p.until(() => p.got.length >= want.length, "29 points, end and hide")));
+    const ms = performance.now() - sentAt;
+    await d.until(() => d.closed, "the sender's connection to be closed");
+    ps.splice(ps.indexOf(d), 1);
+    await expectGot([[a, want], [c, want]]);
+    assert(isDeepStrictEqual(d.got, [{ type: "accepted", stroke: 4 }]), `sender got ${show(d.got)}`);
+    assert(ms <= 2000, `hide took ${ms.toFixed(0)} ms`);
+    return `31 stroke messages in a burst: the sender's connection was closed; the others got the start, 29 points, end(4) and hide within ${ms.toFixed(0)} ms (<= 2000)`;
+  });
+
+  await check("002 FR-26", async () => {
+    drain();
+    a.send({ type: "end" }); // stroke 2
+    await c.until(() => c.got.length >= 1, "end(2)");
+    // Strokes 5..499 as start + end from 8 more sockets, one message every 50 ms each (under FR-27's 30 a second).
+    const fillers = [];
+    for (let k = 0; k < 8; k++) fillers.push(await join(url));
+    ps.push(...fillers);
+    await Promise.all(
+      fillers.map(async (f, k) => {
+        f.mine = 0;
+        for (let i = 5 + k; i < 500; i += 8, f.mine++) {
+          f.send(start(k, 2, 10, 10 + k));
+          await sleep(50);
+          f.send({ type: "end" });
+          await sleep(50);
+        }
+      }),
+    );
+    for (const f of fillers) {
+      await f.until(() => f.got.filter((m) => m.type === "accepted").length === f.mine || f.closed, "the fillers' accepted");
+      assert(!f.closed && !f.got.some((m) => m.type === "refused"), `filler color ${f.color} closed or refused`);
+    }
+    const numbers = fillers.flatMap((f) => f.got.filter((m) => m.type === "accepted").map((m) => m.stroke));
+    assert(Math.max(...numbers) === 499 && new Set(numbers).size === 495, `fillers' strokes ${numbers.length}, max ${Math.max(...numbers)}`);
+    await sleep(QUIET_MS); // the fillers' last forwarded messages arrive everywhere
+    drain();
+    a.send(start(2, 4, 50, 50));
+    await expectGot(ps.map((p) => [p, p === a ? [{ type: "refused" }] : []]));
+    assert(!a.closed && a.ws.readyState === WebSocket.OPEN, "sender's connection was closed");
+    return `room filled to 500 strokes; a start got exactly refused, nothing reached the other ${ps.length - 1}, sender open`;
+  });
+
+  await check("002 FR-21", async () => {
+    for (const p of ps) p.ws.close(1000);
+    await Promise.all(ps.map((p) => p.until(() => p.closed, "close")));
+    await sleep(QUIET_MS); // let the room process the closes
+    const again = await join(url);
+    await sleep(QUIET_MS);
+    again.ws.close(1000);
+    assert(again.color === 0 && again.got.length === 0, `rejoin got color ${again.color} and ${show(again.got)}`);
+    return "strokes stayed while the room existed (FR-19, FR-20 joiners); after everyone left the 500-stroke room, a rejoin got only welcome";
   });
 }
 

@@ -75,6 +75,7 @@ void main() {
   // Measurement mode (plan D15, tools/measure.mjs): console lines only;
   // nothing changes on screen or on the wire.
   _logShown(client.state);
+  _logBoard(client.board);
   _run(
     screen((p) {
       if (p != null) _log('sent', '${p.dx} ${p.dy}');
@@ -107,6 +108,46 @@ void _logShown(ValueListenable<RoomState> state) {
         if (last.cursors[c] != at) _log('shown', '${at.dx} ${at.dy}');
       }
       last = now;
+    });
+  });
+}
+
+/// Spec 002 (plan D11): `point` for each own point as the board records it,
+/// i.e. in the pointer handler (NFR-1); after the first frame that shows a
+/// change, `point-shown` for each new point of another's stroke already
+/// shown in an earlier frame (so a stroke's first message, and a join's
+/// 250,000 points, log none) and `board` with the strokes and points (NFR-2).
+void _logBoard(ValueListenable<Board> board) {
+  final own = <int, int>{}; // local id -> points logged
+  var shown = <int>[]; // numbered strokes' point counts at the last frame
+  var scheduled = false;
+  void logPoints(String kind, List<double> ps, int from) {
+    for (var i = from; i < ps.length; i += 2) {
+      _log(kind, '${ps[i]} ${ps[i + 1]}');
+    }
+  }
+
+  board.addListener(() {
+    for (final s in board.value.strokes) {
+      if (s.local case final local?) {
+        logPoints('point', s.points, own[local] ?? 0);
+        own[local] = s.points.length;
+      }
+    }
+    if (scheduled) return;
+    scheduled = true;
+    SchedulerBinding.instance.addPostFrameCallback((_) {
+      scheduled = false;
+      final b = board.value;
+      final numbered = b.strokes.where((s) => s.number != null).toList();
+      for (final s in numbered) {
+        if (s.local == null && s.number! < shown.length) {
+          logPoints('point-shown', s.points, shown[s.number!]);
+        }
+      }
+      shown = [for (final s in numbered) s.points.length];
+      final points = b.strokes.fold(0, (n, s) => n + s.points.length ~/ 2);
+      _log('board', '${strokeCount(b)} $points');
     });
   });
 }
