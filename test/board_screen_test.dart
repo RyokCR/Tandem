@@ -100,9 +100,13 @@ Board boardOf(
   drawing: null,
   lastPointMs: null,
   nextLocal: 1,
+  answered: 1,
   color: color,
   width: width,
   notice: notice,
+  erasing: false,
+  eraser: 12,
+  erase: null,
 );
 
 /// The 13 controls' names, in Tab order (Definitions, NFR-3).

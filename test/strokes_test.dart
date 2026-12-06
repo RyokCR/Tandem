@@ -18,6 +18,7 @@ Message pointsMsg(int n, List<double> points) =>
 Message end(int n) => Message(type: MessageType.END, stroke: n);
 Message accepted(int n) => Message(type: MessageType.ACCEPTED, stroke: n);
 final refused = Message(type: MessageType.REFUSED);
+Message erase(List<int> ns) => Message(type: MessageType.ERASE, strokes: ns);
 
 /// What RoomClient puts on the wire (null and empty fields dropped).
 List<Map<String, dynamic>> wire(List<Message> ms) => [
@@ -59,24 +60,74 @@ Board finished(int n) {
   return b;
 }
 
-/// Test model of the Room's stroke handling (server/src/index.ts, D3): it
-/// numbers starts in arrival order, answers the drawer with `accepted`,
-/// forwards the stroke with its number to the others, and sends the board to
-/// a joiner. Each tab's messages to and from the server wait in queues that
-/// the test delivers one at a time, in the order it chooses.
+/// The tab removes [gone] from its own board, as an erase does (T4's
+/// gestures stand in; the notice is left as it is).
+Board removeLocally(Board b, List<Stroke> gone) => (
+  strokes: [
+    for (final s in b.strokes)
+      if (!gone.any((g) => identical(g, s))) s,
+  ],
+  drawing: b.drawing,
+  lastPointMs: b.lastPointMs,
+  nextLocal: b.nextLocal,
+  answered: b.answered,
+  color: b.color,
+  width: b.width,
+  notice: b.notice,
+  erasing: b.erasing,
+  eraser: b.eraser,
+  erase: b.erase,
+);
+
+/// A board with finished numbered strokes 0, 1, … through [points] (flat
+/// `[x0, y0, …]` each), all of width [w].
+Board boardWith(List<List<double>> points, {double w = 4}) {
+  var b = admittedBoard(0);
+  for (final (i, p) in points.indexed) {
+    b = applyStrokeMessage(applyStrokeMessage(b, start(i, 0, w, p)), end(i));
+  }
+  return b;
+}
+
+/// [b] with erasing selected and eraser hit distance [hit].
+Board erasingWith(Board b, [double hit = 12]) =>
+    withEraser(withEraser(b, erasing: true), hit: hit);
+
+Stroke strokeOf(List<double> points, double width) => (
+  number: 0,
+  local: null,
+  color: 0,
+  width: width,
+  points: points,
+  done: true,
+);
+
+/// Test model of the Room's stroke handling (server/src/index.ts, D3, 003
+/// D2/D3): it gives starts identities in arrival order (never reused),
+/// answers the drawer with `accepted`, forwards the stroke with its identity
+/// to the others, applies erases to finished strokes on its board (ignoring
+/// the rest) and forwards only what it removed, and sends the board to a
+/// joiner. A tab's removal of its own unanswered stroke is held until its
+/// `accepted` (FR-13, as RoomClient with the outbox). Each tab's messages to
+/// and from the server wait in queues that the test delivers one at a time,
+/// in the order it chooses.
 class Sim {
   final boards = <int, Board>{};
   final up = <int, List<Message>>{};
   final down = <int, List<Message>>{};
-  final strokes = <({int color, double width, List<double> points})>[];
+  final strokes = <int, ({int color, double width, List<double> points})>{};
+  final held = <int, Set<int>>{};
   final _done = <int>{};
   final _drawing = <int, int>{};
+  var _next = 0;
+  var erased = 0;
 
   void join(int tab) {
     boards[tab] = admittedBoard(tab);
     up[tab] = [];
+    held[tab] = {};
     down[tab] = [
-      for (final (n, s) in strokes.indexed) ...[
+      for (final MapEntry(key: n, value: s) in strokes.entries) ...[
         start(n, s.color, s.width, [...s.points]),
         if (_done.contains(n)) end(n),
       ],
@@ -89,6 +140,27 @@ class Sim {
     up[tab]!.addAll(r.send);
   }
 
+  /// The tab erases its finished strokes that [pick] chooses: removed from
+  /// its board at once; numbered ones sent in one `erase`, own unanswered
+  /// ones held (FR-7, FR-12, FR-13).
+  void eraseOn(int tab, bool Function(Stroke) pick) {
+    final gone = [
+      for (final s in boards[tab]!.strokes)
+        if (s.done && pick(s)) s,
+    ];
+    if (gone.isEmpty) return;
+    boards[tab] = removeLocally(boards[tab]!, gone);
+    final ns = [
+      for (final s in gone)
+        if (s.number != null) s.number!,
+    ];
+    if (ns.isNotEmpty) up[tab]!.add(erase(ns));
+    held[tab]!.addAll([
+      for (final s in gone)
+        if (s.number == null) s.local!,
+    ]);
+  }
+
   void serve(int tab) {
     final m = up[tab]!.removeAt(0);
     void others(Message Function() f) {
@@ -99,26 +171,42 @@ class Sim {
 
     switch (m.type) {
       case MessageType.START:
-        final n = strokes.length;
-        strokes.add((color: m.color!, width: m.width!, points: [...m.points!]));
+        final n = _next++;
+        strokes[n] = (color: m.color!, width: m.width!, points: [...m.points!]);
         _drawing[tab] = n;
         down[tab]!.add(accepted(n));
         others(() => start(n, m.color!, m.width!, [...m.points!]));
       case MessageType.POINTS:
         final n = _drawing[tab]!;
-        strokes[n].points.addAll(m.points!);
+        strokes[n]!.points.addAll(m.points!);
         others(() => pointsMsg(n, [...m.points!]));
       case MessageType.END:
         final n = _drawing.remove(tab)!;
         _done.add(n);
         others(() => end(n));
+      case MessageType.ERASE:
+        final gone = [
+          for (final n in m.strokes!)
+            if (strokes.containsKey(n) && _done.contains(n)) n,
+        ];
+        for (final n in gone) {
+          strokes.remove(n);
+        }
+        erased += gone.length;
+        if (gone.isNotEmpty) others(() => erase(gone));
       default:
         fail('unexpected ${m.type}');
     }
   }
 
-  void deliver(int tab) =>
-      boards[tab] = applyStrokeMessage(boards[tab]!, down[tab]!.removeAt(0));
+  void deliver(int tab) {
+    final m = down[tab]!.removeAt(0);
+    final local = boards[tab]!.answered;
+    boards[tab] = applyStrokeMessage(boards[tab]!, m);
+    if (m.type == MessageType.ACCEPTED && held[tab]!.remove(local)) {
+      up[tab]!.add(erase([m.stroke!]));
+    }
+  }
 
   void flush() {
     while (up.values.any((q) => q.isNotEmpty) ||
@@ -132,33 +220,42 @@ class Sim {
     }
   }
 
-  /// Every board holds the server's strokes, numbered 0..n-1 in that order,
-  /// with the same points, colors and widths (P3, FR-18).
+  /// Every board holds the server's strokes in identity order, with their
+  /// identities, points, colors and widths; every own stroke was answered
+  /// (P3, 002 FR-18, FR-14, FR-16, FR-29).
   void expectSameBoards() {
-    for (final b in boards.values) {
-      expect(b.strokes.map((s) => s.number), [
-        for (var n = 0; n < strokes.length; n++) n,
-      ]);
+    for (final MapEntry(key: tab, value: b) in boards.entries) {
+      expect(b.strokes.map((s) => s.number), strokes.keys, reason: 'tab $tab');
       expect(
         [
           for (final s in b.strokes) [s.color, s.width, s.points, s.done],
         ],
         [
-          for (final s in strokes) [s.color, s.width, s.points, true],
+          for (final s in strokes.values) [s.color, s.width, s.points, true],
         ],
+        reason: 'tab $tab',
       );
+      expect(b.answered, b.nextLocal, reason: 'tab $tab');
+      expect(held[tab], isEmpty, reason: 'tab $tab');
     }
   }
 }
 
 void main() {
   test('emptyBoard and admittedBoard: no strokes; admission selects the own '
-      'cursor color and Medium (FR-8, FR-12)', () {
+      'cursor color and Medium, drawing and the Medium eraser (FR-8, FR-12; '
+      '003 FR-2, FR-24)', () {
     for (final b in [emptyBoard, admittedBoard(7)]) {
       expect(b.strokes, isEmpty);
       expect(b.drawing, isNull);
       expect(b.notice, isFalse);
+      expect(b.answered, 0);
+      expect(b.erasing, isFalse);
+      expect(b.eraser, 12.0);
+      expect(b.erase, isNull);
     }
+    expect(eraserHits, [4.0, 12.0, 24.0]);
+    expect(defaultEraserHit, 12.0);
     final b = admittedBoard(7);
     expect(b.color, 7);
     expect(b.width, 4.0);
@@ -191,15 +288,30 @@ void main() {
       ]);
     });
 
-    test('a start with another number or missing fields changes nothing', () {
-      final b = applyStrokeMessage(admittedBoard(0), start(0, 3, 4, [1, 2]));
+    test('a start with an identity above the last is taken, gaps allowed '
+        '(FR-29, 003 D4)', () {
+      var b = applyStrokeMessage(admittedBoard(0), start(2, 3, 4, [1, 2]));
+      b = drawn(b);
+      b = applyStrokeMessage(b, start(7, 5, 8, [9, 9]));
+      expect(b.strokes.map((s) => (s.number, s.local)), [
+        (2, null),
+        (7, null),
+        (null, 0),
+      ]);
+    });
+
+    test('a start at or below the last identity, or with missing fields, '
+        'changes nothing (FR-29, 003 D4)', () {
+      var b = applyStrokeMessage(admittedBoard(0), start(2, 3, 4, [1, 2]));
+      b = applyStrokeMessage(b, start(5, 3, 4, [1, 2]));
       for (final m in [
+        start(5, 3, 4, [1, 2]),
+        start(4, 3, 4, [1, 2]),
         start(0, 3, 4, [1, 2]),
-        start(2, 3, 4, [1, 2]),
-        start(1, 3, 4, []),
-        start(1, 3, 4, [1, 2, 3]),
-        Message(type: MessageType.START, stroke: 1, color: 3, points: [1, 2]),
-        Message(type: MessageType.START, stroke: 1, width: 4, points: [1, 2]),
+        start(6, 3, 4, []),
+        start(6, 3, 4, [1, 2, 3]),
+        Message(type: MessageType.START, stroke: 6, color: 3, points: [1, 2]),
+        Message(type: MessageType.START, stroke: 6, width: 4, points: [1, 2]),
         Message(type: MessageType.START, color: 3, width: 4, points: [1, 2]),
       ]) {
         expect(identical(applyStrokeMessage(b, m), b), isTrue);
@@ -223,6 +335,41 @@ void main() {
       expect(identical(applyStrokeMessage(b, end(1)), b), isTrue);
       b = applyStrokeMessage(b, end(0));
       expect(view(b).single[5], isTrue);
+    });
+
+    test('points and end find strokes by identity, with gaps (FR-29, 003 '
+        'D4)', () {
+      var b = applyStrokeMessage(admittedBoard(0), start(2, 3, 4, [1, 2]));
+      b = applyStrokeMessage(b, start(5, 3, 4, [7, 7]));
+      for (final m in [
+        pointsMsg(0, [3, 4]),
+        pointsMsg(3, [3, 4]),
+        end(1),
+        end(4),
+      ]) {
+        expect(identical(applyStrokeMessage(b, m), b), isTrue);
+      }
+      b = applyStrokeMessage(b, pointsMsg(5, [8, 8]));
+      b = applyStrokeMessage(b, pointsMsg(2, [3, 4]));
+      b = applyStrokeMessage(b, end(2));
+      expect(view(b), [
+        [
+          2,
+          null,
+          3,
+          4.0,
+          [1.0, 2.0, 3.0, 4.0],
+          true,
+        ],
+        [
+          5,
+          null,
+          3,
+          4.0,
+          [7.0, 7.0, 8.0, 8.0],
+          false,
+        ],
+      ]);
     });
 
     test('another drawer\'s start goes under the own unanswered strokes '
@@ -249,14 +396,50 @@ void main() {
       ]);
     });
 
-    test('accepted numbers the oldest own unanswered stroke only when the '
-        'number is the next one (D3, FR-18)', () {
+    test('accepted numbers the own stroke being answered with an identity '
+        'above the last, gaps allowed (D3, FR-18, FR-28, 003 D4)', () {
       final two = drawn(drawn(admittedBoard(2)));
       final b = applyStrokeMessage(two, accepted(0));
       expect(b.strokes.map((s) => (s.number, s.local)), [(0, 0), (null, 1)]);
-      expect(identical(applyStrokeMessage(two, accepted(1)), two), isTrue);
+      expect(b.answered, 1);
+      final gap = applyStrokeMessage(b, accepted(4));
+      expect(gap.strokes.map((s) => (s.number, s.local)), [(0, 0), (4, 1)]);
+      expect(gap.answered, 2);
+      final skip = applyStrokeMessage(two, accepted(3));
+      expect(skip.strokes.map((s) => (s.number, s.local)), [(3, 0), (null, 1)]);
       final none = finished(1);
       expect(identical(applyStrokeMessage(none, accepted(1)), none), isTrue);
+      expect(identical(applyStrokeMessage(gap, accepted(5)), gap), isTrue);
+      // An identity at or below the last numbered one never numbers it.
+      final low = applyStrokeMessage(drawn(finished(3)), accepted(2));
+      expect(low.strokes.map((s) => s.number), [0, 1, 2, null]);
+      expect(low.answered, 1);
+    });
+
+    test('accepted for an own stroke already erased changes nothing on the '
+        'board but advances answered; the next accepted goes to the next own '
+        'stroke (FR-13, FR-28, 003 D4)', () {
+      var b = drawn(drawn(admittedBoard(2)));
+      b = removeLocally(b, [b.strokes.first]);
+      b = applyStrokeMessage(b, start(0, 5, 4, [9, 9]));
+      final a = applyStrokeMessage(b, accepted(1));
+      expect(a.strokes, b.strokes);
+      expect(a.answered, 1);
+      final c = applyStrokeMessage(a, accepted(2));
+      expect(c.strokes.map((s) => (s.number, s.local)), [(0, null), (2, 1)]);
+      expect(c.answered, 2);
+    });
+
+    test('refused for an own stroke already erased shows the notice and '
+        'advances answered (FR-13, 002 FR-24)', () {
+      var b = drawn(drawn(admittedBoard(2)));
+      b = removeLocally(b, [b.strokes.first]);
+      final r = applyStrokeMessage(b, refused);
+      expect(r.notice, isTrue);
+      expect(r.strokes, b.strokes);
+      expect(r.answered, 1);
+      final c = applyStrokeMessage(r, accepted(0));
+      expect(c.strokes.map((s) => (s.number, s.local)), [(0, 1)]);
     });
 
     test('accepted while the own stroke is in progress: it keeps growing '
@@ -289,6 +472,7 @@ void main() {
       expect(b.notice, isTrue);
       expect(b.strokes.map((s) => (s.number, s.local)), [(0, null), (null, 1)]);
       expect(b.drawing, 1);
+      expect(b.answered, 1);
       // Refusing the stroke in progress ends it there: the held button draws
       // nothing more (FR-28).
       b = applyStrokeMessage(b, refused);
@@ -303,6 +487,66 @@ void main() {
     test('refused with no own unanswered stroke changes nothing', () {
       final b = finished(1);
       expect(identical(applyStrokeMessage(b, refused), b), isTrue);
+      final a = applyStrokeMessage(drawn(b), accepted(1));
+      expect(identical(applyStrokeMessage(a, refused), a), isTrue);
+    });
+
+    test('erase removes the named strokes by identity and keeps the order of '
+        'the rest; unknown names are ignored (FR-14, FR-16, FR-29)', () {
+      var b = finished(4);
+      b = applyStrokeMessage(b, start(6, 3, 4, [5, 5]));
+      b = applyStrokeMessage(b, end(6));
+      b = drawn(b);
+      final e = applyStrokeMessage(b, erase([6, 1, 9]));
+      expect(e.strokes.map((s) => (s.number, s.local)), [
+        (0, null),
+        (2, null),
+        (3, null),
+        (null, 0),
+      ]);
+      expect(e.notice, isFalse);
+      // Later messages for the remaining ones still find them by identity.
+      final p = applyStrokeMessage(
+        applyStrokeMessage(e, start(7, 1, 4, [1, 1])),
+        accepted(8),
+      );
+      expect(p.strokes.map((s) => s.number), [0, 2, 3, 7, 8]);
+      for (final m in [
+        erase([1, 6]),
+        erase([5]),
+        erase([]),
+        Message(type: MessageType.ERASE),
+      ]) {
+        expect(identical(applyStrokeMessage(e, m), e), isTrue);
+      }
+    });
+
+    test('erase hides the notice only when the board is left below 500 '
+        'strokes (FR-18, FR-19)', () {
+      Board noticed(Board b) => pressStroke(b, const Offset(1, 1), 0).board;
+      final full = noticed(finished(500));
+      expect(full.notice, isTrue);
+      final hidden = applyStrokeMessage(full, erase([0]));
+      expect(strokeCount(hidden), 499);
+      expect(hidden.notice, isFalse);
+      // 501 on the board (a stroke in progress from someone else).
+      final over = noticed(
+        applyStrokeMessage(finished(500), start(500, 0, 4, [1, 1])),
+      );
+      expect(over.notice, isTrue);
+      final still = applyStrokeMessage(over, erase([3]));
+      expect(strokeCount(still), 500);
+      expect(still.notice, isTrue);
+      expect(applyStrokeMessage(still, erase([4, 5])).notice, isFalse);
+      // A refused stroke's notice with fewer than 500 on the board stays until
+      // an erase removes something (FR-19, Q18).
+      final refusedNotice = applyStrokeMessage(drawn(finished(3)), refused);
+      expect(refusedNotice.notice, isTrue);
+      expect(
+        identical(applyStrokeMessage(refusedNotice, erase([7])), refusedNotice),
+        isTrue,
+      );
+      expect(applyStrokeMessage(refusedNotice, erase([1])).notice, isFalse);
     });
 
     test('other message types change nothing', () {
@@ -533,24 +777,51 @@ void main() {
     });
   });
 
-  test('withSelection changes only the selection given (FR-9, FR-13)', () {
+  test('withSelection changes only the selection given and selects drawing '
+      '(FR-9, FR-13; 003 FR-4, FR-25)', () {
     final b = (
       strokes: pressed(admittedBoard(1)).strokes,
       drawing: 0,
       lastPointMs: 7,
       nextLocal: 1,
+      answered: 0,
       color: 1,
       width: 4.0,
       notice: true,
+      erasing: true,
+      eraser: 24.0,
+      erase: null,
     );
     final c = withSelection(b, color: 9);
     expect((c.color, c.width), (9, 4.0));
+    expect(c.erasing, isFalse);
     final w = withSelection(c, width: 8);
     expect((w.color, w.width), (9, 8.0));
     expect(
-      (w.strokes, w.drawing, w.lastPointMs, w.nextLocal, w.notice),
-      (b.strokes, 0, 7, 1, true),
+      (w.strokes, w.drawing, w.lastPointMs, w.nextLocal, w.answered, w.notice),
+      (b.strokes, 0, 7, 1, 0, true),
     );
+    expect((w.erasing, w.eraser), (false, 24.0));
+    // The color or width already selected still selects drawing (FR-4).
+    final same = withSelection(withEraser(w, erasing: true), color: 9);
+    expect((same.erasing, same.color, same.width), (false, 9, 8.0));
+  });
+
+  test('withEraser toggles the tool and sets the eraser size, kept across '
+      'tools; an erase in progress keeps its own size (FR-3, FR-4, FR-25)', () {
+    final b = withEraser(admittedBoard(1), erasing: true);
+    expect((b.erasing, b.eraser), (true, 12.0));
+    final large = withEraser(b, hit: 24);
+    expect((large.erasing, large.eraser), (true, 24.0));
+    final drawing = withEraser(large, erasing: false);
+    expect((drawing.erasing, drawing.eraser), (false, 24.0));
+    expect(withEraser(drawing, erasing: true).eraser, 24.0);
+    final held = pressBoard(large, const Offset(5, 5), 0).board;
+    final small = withEraser(held, hit: 4);
+    expect(small.eraser, 4.0);
+    expect(small.erase, (at: const Offset(5, 5), hit: 24.0));
+    expect((small.color, small.width), (1, 4.0));
+    expect(small.strokes, isEmpty);
   });
 
   test('endOwnStroke ends the own stroke in progress and keeps every stroke '
@@ -628,104 +899,678 @@ void main() {
     expect(overBoard(const Offset(20, 20), size, []), isTrue);
   });
 
-  group('P3 order test: drawers, an observer and a joiner end with the same '
-      'board (P3, P9, FR-17 to FR-19)', () {
-    test('own strokes answered after and before another drawer\'s start', () {
-      final sim = Sim()
-        ..join(0)
-        ..join(1)
-        ..join(2);
-      List<int?> numbers(int tab) => [
-        for (final s in sim.boards[tab]!.strokes) s.number,
-      ];
-      // A (tab 0) and B (tab 1) press; B's start reaches the server first.
-      sim.draw(0, (b) => pressStroke(b, const Offset(10, 10), 0));
-      sim.draw(1, (b) => pressStroke(b, const Offset(20, 20), 0));
-      sim.serve(1);
-      sim.serve(0);
-      sim.deliver(0); // B's start(0) before A's accepted(1): A's on top
-      expect(numbers(0), [0, null]);
-      sim.deliver(0); // accepted(1)
-      expect(numbers(0), [0, 1]);
-      sim.draw(0, (b) => moveStroke(b, const Offset(11, 12), 16));
-      sim.draw(0, (b) => releaseStroke(b, const Offset(13, 14), 20));
-      // A draws again and is answered before B's next start.
-      sim.draw(0, (b) => pressStroke(b, const Offset(30, 30), 100));
-      while (sim.up[0]!.isNotEmpty) {
-        sim.serve(0);
-      }
-      while (sim.down[0]!.isNotEmpty) {
-        sim.deliver(0);
-      }
-      sim.draw(1, (b) => releaseStroke(b, null, 110));
-      sim.serve(1); // B's end
-      sim.draw(1, (b) => pressStroke(b, const Offset(40, 40), 120));
-      sim.serve(1); // B's second stroke is 3
-      sim.deliver(0);
-      sim.deliver(0);
-      expect(numbers(0), [0, 1, 2, 3]);
-      // A joiner arrives while A's stroke 2 and B's stroke 3 are in progress.
-      sim.join(3);
-      sim.draw(0, (b) => moveStroke(b, const Offset(31, 32), 140));
-      sim.draw(1, (b) => moveStroke(b, const Offset(41, 42), 140));
-      sim.draw(0, (b) => releaseStroke(b, null, 150));
-      sim.draw(1, (b) => releaseStroke(b, const Offset(43, 44), 150));
-      sim.flush();
-      expect(sim.strokes, hasLength(4));
-      sim.expectSameBoards();
+  group('board gestures (003)', () {
+    List<int?> numbers(Board b) => [for (final s in b.strokes) s.number];
+    List<int?> removed(BoardStep r) => [for (final s in r.removed) s.number];
+
+    test('with drawing selected, press, move and release draw as spec 002 '
+        '(FR-5)', () {
+      final b = admittedBoard(3);
+      final p = pressBoard(b, const Offset(1, 1), 0);
+      final s = pressStroke(b, const Offset(1, 1), 0);
+      expect(view(p.board), view(s.board));
+      expect(p.board.drawing, s.board.drawing);
+      expect(wire(p.send), wire(s.send));
+      expect(p.removed, isEmpty);
+      final m = moveBoard(p.board, const Offset(2, 2), 16);
+      expect(wire(m.send), [
+        pointsWire([2, 2]),
+      ]);
+      final r = releaseBoard(m.board, null, 20);
+      expect(wire(r.send), [endWire]);
+      expect(r.board.drawing, isNull);
+      expect(r.removed, isEmpty);
     });
 
-    test('random interleavings of drawing, serving and delivering', () {
-      for (var seed = 0; seed < 300; seed++) {
-        final random = Random(seed);
+    test('a press while erasing removes every finished stroke it touches, '
+        'stacked ones too, own unanswered ones too, never one in progress; '
+        'it starts no stroke and sends nothing (FR-7, FR-10)', () {
+      var b = boardWith([
+        [50, 50],
+        [0, 0, 100, 100],
+        [300, 300],
+        [50, 0, 50, 100],
+      ]);
+      b = applyStrokeMessage(b, start(4, 0, 4, [50, 50])); // in progress
+      b = drawn(b); // own, unanswered, at (1, 1)
+      b = releaseStroke(
+        pressStroke(b, const Offset(50, 52), 0).board,
+        null,
+        0,
+      ).board; // own, unanswered, at (50, 52)
+      final r = pressBoard(erasingWith(b), const Offset(50, 50), 0);
+      expect(removed(r), [0, 1, 3, null]);
+      expect(r.removed.last.local, 1);
+      expect(numbers(r.board), [2, 4, null]);
+      expect(r.board.strokes.last.local, 0);
+      expect(r.send, isEmpty);
+      expect(r.board.drawing, isNull);
+      expect(r.board.nextLocal, 2);
+      expect(r.board.erase, (at: const Offset(50, 50), hit: 12.0));
+    });
+
+    test('a press with nothing in reach removes nothing; the erase is in '
+        'progress (edge case)', () {
+      final b = erasingWith(
+        boardWith([
+          [100, 100],
+        ]),
+      );
+      final r = pressBoard(b, const Offset(10, 10), 0);
+      expect(r.removed, isEmpty);
+      expect(r.send, isEmpty);
+      expect(r.board.strokes, b.strokes);
+      expect(r.board.erase, (at: const Offset(10, 10), hit: 12.0));
+    });
+
+    test('a press while erasing in a full room erases and never shows the '
+        'notice (FR-5)', () {
+      final full = erasingWith(
+        boardWith([
+          for (var i = 0; i < 500; i++) [i * 100.0, 0],
+        ]),
+      );
+      final none = pressBoard(full, const Offset(50, 50), 0);
+      expect(none.board.notice, isFalse);
+      expect(none.send, isEmpty);
+      final one = pressBoard(full, const Offset(200, 0), 0);
+      expect(removed(one), [2]);
+      expect(strokeCount(one.board), 499);
+      expect(one.board.notice, isFalse);
+    });
+
+    test('a drag joins positions with straight lines: a fast move erases '
+        'both strokes it passes, removed in board order (FR-8, eraser '
+        'path)', () {
+      final b = erasingWith(
+        boardWith([
+          [300, 100],
+          [100, 100],
+          [200, 300],
+        ]),
+      );
+      final p = pressBoard(b, const Offset(0, 100), 0);
+      expect(p.removed, isEmpty);
+      final m = moveBoard(p.board, const Offset(400, 100), 5);
+      expect(removed(m), [0, 1]);
+      expect(numbers(m.board), [2]);
+      expect(m.board.erase!.at, const Offset(400, 100));
+      expect(m.send, isEmpty);
+      // The next part starts where the last one ended.
+      final back = moveBoard(m.board, const Offset(200, 300), 10);
+      expect(removed(back), [2]);
+      expect(back.board.strokes, isEmpty);
+    });
+
+    for (final hit in eraserHits) {
+      for (final w in [2.0, 8.0]) {
+        test('eraser $hit, stroke width $w: touched at exactly hit + width/2, '
+            'not 0.1 beyond (FR-26)', () {
+          final reach = hit + w / 2;
+          final b = erasingWith(
+            boardWith([
+              [100, 100],
+              [100, 300, 300, 300],
+            ], w: w),
+            hit,
+          );
+          final at = pressBoard(b, Offset(100 + reach, 100), 0);
+          expect(removed(at), [0]);
+          final beyond = pressBoard(b, Offset(100 + reach + 0.1, 100), 0);
+          expect(beyond.removed, isEmpty);
+          final seg = pressBoard(b, Offset(200, 300 - reach), 0);
+          expect(removed(seg), [1]);
+          final segBeyond = pressBoard(b, Offset(200, 300 - reach - 0.1), 0);
+          expect(segBeyond.removed, isEmpty);
+        });
+      }
+    }
+
+    test('an erase keeps the size it started with; the new size applies to '
+        'the next erase (FR-25)', () {
+      final b = boardWith([
+        [100, 100],
+        [100, 300],
+      ]);
+      var r = pressBoard(erasingWith(b), const Offset(0, 0), 0);
+      final small = withEraser(r.board, hit: 4);
+      r = moveBoard(small, const Offset(100 + 14, 100), 5);
+      expect(removed(r), [0]);
+      r = releaseBoard(r.board, null, 10);
+      expect(r.board.erase, isNull);
+      final next = pressBoard(r.board, const Offset(100 + 14, 300), 20);
+      expect(next.removed, isEmpty);
+      expect(next.board.erase!.hit, 4.0);
+      expect(removed(pressBoard(r.board, const Offset(100 + 6, 300), 20)), [1]);
+    });
+
+    test('moving off the board ends the erase; moving back with the button '
+        'held, and releasing, erase nothing until a new press (FR-9)', () {
+      final b = erasingWith(
+        boardWith([
+          [100, 100],
+        ]),
+      );
+      final p = pressBoard(b, const Offset(0, 0), 0);
+      final off = moveBoard(p.board, null, 5);
+      expect(off.board.erase, isNull);
+      expect(off.removed, isEmpty);
+      expect(off.board.strokes, b.strokes);
+      final back = moveBoard(off.board, const Offset(100, 100), 10);
+      expect(identical(back.board, off.board), isTrue);
+      expect(back.removed, isEmpty);
+      final up = releaseBoard(off.board, const Offset(100, 100), 15);
+      expect(identical(up.board, off.board), isTrue);
+      expect(removed(pressBoard(up.board, const Offset(100, 100), 20)), [0]);
+    });
+
+    test('the release position adds nothing to the eraser path; release '
+        'ends the erase (FR-9, eraser path)', () {
+      final b = erasingWith(
+        boardWith([
+          [100, 100],
+        ]),
+      );
+      final p = pressBoard(b, const Offset(0, 0), 0);
+      final r = releaseBoard(p.board, const Offset(100, 100), 5);
+      expect(r.removed, isEmpty);
+      expect(r.send, isEmpty);
+      expect(r.board.strokes, b.strokes);
+      expect(r.board.erase, isNull);
+    });
+
+    test('a stroke that finishes under a part of the path already passed '
+        'stays until the eraser passes over it again (FR-8, FR-10, Q14)', () {
+      var b = erasingWith(
+        applyStrokeMessage(admittedBoard(0), start(0, 0, 4, [100, 100])),
+      );
+      var r = pressBoard(b, const Offset(100, 100), 0);
+      expect(r.removed, isEmpty);
+      r = moveBoard(r.board, const Offset(500, 500), 5);
+      expect(r.removed, isEmpty);
+      b = applyStrokeMessage(r.board, end(0));
+      r = moveBoard(b, const Offset(600, 600), 10);
+      expect(r.removed, isEmpty);
+      r = moveBoard(r.board, const Offset(100, 100), 15);
+      expect(removed(r), [0]);
+    });
+
+    test('a tool change mid-stroke continues the stroke; the next press '
+        'erases (FR-6)', () {
+      final b = boardWith([
+        [300, 300],
+      ]);
+      var r = pressBoard(b, const Offset(1, 1), 0);
+      final switched = withEraser(r.board, erasing: true);
+      r = moveBoard(switched, const Offset(300, 300), 16);
+      expect(wire(r.send), [
+        pointsWire([300, 300]),
+      ]);
+      expect(r.removed, isEmpty);
+      r = releaseBoard(r.board, null, 20);
+      expect(wire(r.send), [endWire]);
+      r = pressBoard(r.board, const Offset(300, 300), 30);
+      expect(r.send, isEmpty);
+      expect(removed(r), [0, null]);
+    });
+
+    test('a tool change mid-erase continues the erase; the next press draws '
+        '(FR-4, FR-6)', () {
+      final b = erasingWith(
+        boardWith([
+          [100, 100],
+          [200, 100],
+        ]),
+      );
+      for (final change in [
+        (Board b) => withSelection(b, color: 3),
+        (Board b) => withEraser(b, erasing: false),
+      ]) {
+        var r = pressBoard(b, const Offset(0, 100), 0);
+        final switched = change(r.board);
+        expect(switched.erasing, isFalse);
+        r = moveBoard(switched, const Offset(100, 100), 5);
+        expect(removed(r), [0]);
+        expect(r.send, isEmpty);
+        r = releaseBoard(r.board, const Offset(200, 100), 10);
+        expect(numbers(r.board), [1]);
+        r = pressBoard(r.board, const Offset(200, 100), 20);
+        expect(r.removed, isEmpty);
+        expect(r.send.single.type, MessageType.START);
+      }
+    });
+
+    test('a second press during a stroke or an erase is ignored (FR-6)', () {
+      final b = boardWith([
+        [100, 100],
+      ]);
+      final drawing = pressBoard(b, const Offset(1, 1), 0).board;
+      final d2 = pressBoard(
+        withEraser(drawing, erasing: true),
+        const Offset(100, 100),
+        5,
+      );
+      expect(d2.removed, isEmpty);
+      expect(d2.send, isEmpty);
+      expect(d2.board.erase, isNull);
+      final erasing = pressBoard(erasingWith(b), const Offset(0, 0), 0).board;
+      final e2 = pressBoard(erasing, const Offset(100, 100), 5);
+      expect(identical(e2.board, erasing), isTrue);
+      expect(e2.removed, isEmpty);
+      final e3 = pressBoard(
+        withEraser(erasing, erasing: false),
+        const Offset(5, 5),
+        5,
+      );
+      expect(e3.send, isEmpty);
+      expect(e3.board.drawing, isNull);
+    });
+
+    test('a move or release with nothing in progress does nothing', () {
+      final b = erasingWith(
+        boardWith([
+          [100, 100],
+        ]),
+      );
+      for (final r in [
+        moveBoard(b, const Offset(100, 100), 0),
+        releaseBoard(b, const Offset(100, 100), 0),
+      ]) {
+        expect(identical(r.board, b), isTrue);
+        expect(r.send, isEmpty);
+        expect(r.removed, isEmpty);
+      }
+    });
+
+    test('an own erase hides the notice only when it leaves the board below '
+        '500 strokes; an erase that removes nothing keeps it (FR-19)', () {
+      var b = boardWith([
+        for (var i = 0; i < 500; i++) [i * 100.0, 0],
+      ]);
+      b = applyStrokeMessage(b, start(500, 0, 4, [5, 5000])); // in progress
+      b = pressBoard(b, const Offset(1, 1), 0).board;
+      expect(b.notice, isTrue);
+      b = withEraser(b, erasing: true);
+      var r = pressBoard(b, const Offset(0, 0), 0);
+      expect(removed(r), [0]);
+      expect(strokeCount(r.board), 500);
+      expect(r.board.notice, isTrue);
+      r = moveBoard(r.board, const Offset(0, 50), 5);
+      expect(r.board.notice, isTrue);
+      r = moveBoard(r.board, const Offset(100, 10), 10);
+      expect(removed(r), [1]);
+      expect(r.board.notice, isFalse);
+      // A refused stroke's notice with fewer than 500 on the board (Q18).
+      final refusedNotice = erasingWith(
+        applyStrokeMessage(
+          drawn(
+            boardWith([
+              [100, 100],
+            ]),
+          ),
+          refused,
+        ),
+      );
+      expect(refusedNotice.notice, isTrue);
+      expect(
+        pressBoard(refusedNotice, const Offset(0, 300), 0).board.notice,
+        isTrue,
+      );
+      expect(
+        pressBoard(refusedNotice, const Offset(100, 100), 0).board.notice,
+        isFalse,
+      );
+    });
+
+    test('starting a stroke hides the notice (FR-31); a press that starts '
+        'none keeps it (002 FR-23)', () {
+      final b = applyStrokeMessage(drawn(finished(3)), refused);
+      expect(b.notice, isTrue);
+      final r = pressStroke(b, const Offset(5, 5), 0);
+      expect(r.send.single.type, MessageType.START);
+      expect(r.board.notice, isFalse);
+      expect(pressBoard(b, const Offset(5, 5), 0).board.notice, isFalse);
+      final full = pressStroke(finished(500), const Offset(1, 1), 0).board;
+      expect(pressStroke(full, const Offset(1, 1), 0).board.notice, isTrue);
+    });
+
+    test('endErase ends the erase in progress and keeps every stroke '
+        '(FR-9)', () {
+      final b = erasingWith(
+        boardWith([
+          [100, 100],
+        ]),
+      );
+      final p = pressBoard(b, Offset.zero, 0).board;
+      final e = endErase(p);
+      expect(e.erase, isNull);
+      expect(e.strokes, b.strokes);
+      expect(e.erasing, isTrue);
+      expect(identical(endErase(e), e), isTrue);
+      expect(moveBoard(e, const Offset(100, 100), 5).removed, isEmpty);
+    });
+
+    test('erasingGesture: the current or next gesture erases (Definitions: '
+        'over the board for erasing)', () {
+      final b = admittedBoard(0);
+      expect(erasingGesture(b), isFalse);
+      expect(erasingGesture(withEraser(b, erasing: true)), isTrue);
+      final drawing = pressBoard(b, Offset.zero, 0).board;
+      expect(erasingGesture(withEraser(drawing, erasing: true)), isFalse);
+      final erasing = pressBoard(erasingWith(b), Offset.zero, 0).board;
+      expect(erasingGesture(withEraser(erasing, erasing: false)), isTrue);
+    });
+  });
+
+  group('touches (Definitions: touches, FR-26)', () {
+    test('a one-point stroke: by a point and by a segment, inclusive', () {
+      final s = strokeOf([0, 0], 4); // reach 12 + 2
+      expect(touches(const Offset(14, 0), const Offset(14, 0), 12, s), isTrue);
+      expect(
+        touches(const Offset(14.1, 0), const Offset(14.1, 0), 12, s),
+        isFalse,
+      );
+      expect(
+        touches(const Offset(14, -50), const Offset(14, 50), 12, s),
+        isTrue,
+      );
+      expect(
+        touches(const Offset(-50, 14.1), const Offset(50, 14.1), 12, s),
+        isFalse,
+      );
+      expect(touches(const Offset(-50, 0), const Offset(50, 0), 4, s), isTrue);
+    });
+
+    test('parallel segments, and past a round end', () {
+      final s = strokeOf([0, 0, 100, 0], 4);
+      expect(
+        touches(const Offset(0, 14), const Offset(100, 14), 12, s),
+        isTrue,
+      );
+      expect(
+        touches(const Offset(0, 14.1), const Offset(100, 14.1), 12, s),
+        isFalse,
+      );
+      expect(
+        touches(const Offset(114, 0), const Offset(200, 0), 12, s),
+        isTrue,
+      );
+      expect(
+        touches(const Offset(114.1, 0), const Offset(200, 0), 12, s),
+        isFalse,
+      );
+      expect(
+        touches(const Offset(-14, 0), const Offset(-14, 0), 12, s),
+        isTrue,
+      );
+    });
+
+    test('crossing segments far from every end point', () {
+      final s = strokeOf([0, 0, 1000, 0], 2);
+      expect(
+        touches(const Offset(500, -500), const Offset(500, 500), 4, s),
+        isTrue,
+      );
+      expect(
+        touches(const Offset(-500, 500), const Offset(1500, -500), 4, s),
+        isTrue,
+      );
+      expect(
+        touches(const Offset(500, 6), const Offset(500, 500), 4, s),
+        isFalse,
+      );
+    });
+
+    test('degenerate: an eraser point on a segment, a stroke of repeated '
+        'points', () {
+      final s = strokeOf([0, 0, 100, 0], 4);
+      expect(
+        touches(const Offset(50, 14), const Offset(50, 14), 12, s),
+        isTrue,
+      );
+      expect(
+        touches(const Offset(50, 14.1), const Offset(50, 14.1), 12, s),
+        isFalse,
+      );
+      final dot = strokeOf([5, 5, 5, 5, 5, 5], 8); // reach 4 + 4
+      expect(touches(const Offset(13, 5), const Offset(13, 5), 4, dot), isTrue);
+      expect(
+        touches(const Offset(13.1, 5), const Offset(13.1, 5), 4, dot),
+        isFalse,
+      );
+    });
+
+    test('any segment of a stroke counts', () {
+      final s = strokeOf([0, 0, 100, 0, 100, 100, 0, 100], 4);
+      expect(
+        touches(const Offset(114, 50), const Offset(114, 50), 12, s),
+        isTrue,
+      );
+      expect(
+        touches(const Offset(114.1, 50), const Offset(114.1, 50), 12, s),
+        isFalse,
+      );
+      expect(
+        touches(const Offset(50, 86), const Offset(50, 86), 12, s),
+        isTrue,
+      );
+      expect(
+        touches(const Offset(50, 50), const Offset(50, 50), 12, s),
+        isFalse,
+      );
+      expect(
+        touches(const Offset(-200, 114), const Offset(300, 114), 12, s),
+        isTrue,
+      );
+    });
+  });
+
+  test('strokeBounds: the points\' box inflated by half the width (D7)', () {
+    expect(
+      strokeBounds(strokeOf([10, 20, 30, 5, 15, 40], 4)),
+      const Rect.fromLTRB(8, 3, 32, 42),
+    );
+    expect(strokeBounds(strokeOf([5, 5], 8)), const Rect.fromLTRB(1, 1, 9, 9));
+  });
+
+  test('planCache: append, removal, both, unchanged; null on a mismatch '
+      '(D7)', () {
+    // As [removed, kept] so the lists compare by content.
+    List<Object>? p(List<int> c, List<int> pre) {
+      final r = planCache(c, pre);
+      return r == null ? null : [r.removed, r.kept];
+    }
+
+    expect(p([], [0, 1]), [<int>[], 0]);
+    expect(p([0, 1], [0, 1, 2, 3]), [<int>[], 2]);
+    expect(p([0, 1], [0, 1]), [<int>[], 2]);
+    expect(p([0, 1, 2, 3], [0, 2, 3]), [
+      [1],
+      3,
+    ]);
+    expect(p([0, 1, 2], [0, 2, 5, 6]), [
+      [1],
+      2,
+    ]);
+    expect(p([0, 1], []), [
+      [0, 1],
+      0,
+    ]);
+    expect(p([0, 2], [0, 1, 2]), isNull);
+    expect(p([2, 0], [0, 2]), isNull);
+  });
+
+  group(
+    'P3 order test: drawers who also erase, an observer and a joiner end '
+    'with the same board (P3, P9, 002 FR-17 to FR-19, FR-14, FR-16, FR-29)',
+    () {
+      test('own strokes answered after and before another drawer\'s start', () {
         final sim = Sim()
           ..join(0)
           ..join(1)
           ..join(2);
-        final joinAt = random.nextInt(80);
-        var now = 0;
-        Offset? pos() => random.nextInt(8) == 0
-            ? null
-            : Offset(random.nextDouble() * 1000, random.nextDouble() * 600);
-        for (var step = 0; step < 80; step++) {
-          if (step == joinAt) sim.join(3);
-          now += random.nextInt(30);
-          final tab = random.nextInt(2);
-          switch (random.nextInt(4)) {
-            case 0:
-              final width = [2.0, 4.0, 8.0][random.nextInt(3)];
-              if (sim.boards[tab]!.drawing == null) {
-                sim.draw(
-                  tab,
-                  (b) => pressStroke(
-                    withSelection(b, width: width),
-                    pos() ?? Offset.zero,
-                    now,
-                  ),
-                );
-              } else if (random.nextInt(4) == 0) {
-                sim.draw(tab, (b) => releaseStroke(b, pos(), now));
-              } else {
-                sim.draw(tab, (b) => moveStroke(b, pos(), now));
-              }
-            case 1:
-              if (sim.up[tab]!.isNotEmpty) sim.serve(tab);
-            default:
-              final ready = [
-                for (final t in sim.down.keys)
-                  if (sim.down[t]!.isNotEmpty) t,
-              ];
-              if (ready.isNotEmpty) {
-                sim.deliver(ready[random.nextInt(ready.length)]);
-              }
+        List<int?> numbers(int tab) => [
+          for (final s in sim.boards[tab]!.strokes) s.number,
+        ];
+        // A (tab 0) and B (tab 1) press; B's start reaches the server first.
+        sim.draw(0, (b) => pressStroke(b, const Offset(10, 10), 0));
+        sim.draw(1, (b) => pressStroke(b, const Offset(20, 20), 0));
+        sim.serve(1);
+        sim.serve(0);
+        sim.deliver(0); // B's start(0) before A's accepted(1): A's on top
+        expect(numbers(0), [0, null]);
+        sim.deliver(0); // accepted(1)
+        expect(numbers(0), [0, 1]);
+        sim.draw(0, (b) => moveStroke(b, const Offset(11, 12), 16));
+        sim.draw(0, (b) => releaseStroke(b, const Offset(13, 14), 20));
+        // A draws again and is answered before B's next start.
+        sim.draw(0, (b) => pressStroke(b, const Offset(30, 30), 100));
+        while (sim.up[0]!.isNotEmpty) {
+          sim.serve(0);
+        }
+        while (sim.down[0]!.isNotEmpty) {
+          sim.deliver(0);
+        }
+        sim.draw(1, (b) => releaseStroke(b, null, 110));
+        sim.serve(1); // B's end
+        sim.draw(1, (b) => pressStroke(b, const Offset(40, 40), 120));
+        sim.serve(1); // B's second stroke is 3
+        sim.deliver(0);
+        sim.deliver(0);
+        expect(numbers(0), [0, 1, 2, 3]);
+        // A joiner arrives while A's stroke 2 and B's stroke 3 are in progress.
+        sim.join(3);
+        sim.draw(0, (b) => moveStroke(b, const Offset(31, 32), 140));
+        sim.draw(1, (b) => moveStroke(b, const Offset(41, 42), 140));
+        sim.draw(0, (b) => releaseStroke(b, null, 150));
+        sim.draw(1, (b) => releaseStroke(b, const Offset(43, 44), 150));
+        sim.flush();
+        expect(sim.strokes, hasLength(4));
+        sim.expectSameBoards();
+      });
+
+      test('erases: an own stroke before its answer, the same stroke by two, '
+          'another\'s stroke while a joiner arrives', () {
+        final sim = Sim()
+          ..join(0)
+          ..join(1)
+          ..join(2);
+        // A (tab 0) draws two strokes and erases the first before any answer.
+        sim.draw(0, (b) => pressStroke(b, const Offset(10, 10), 0));
+        sim.draw(0, (b) => releaseStroke(b, const Offset(12, 12), 10));
+        sim.draw(0, (b) => pressStroke(b, const Offset(20, 20), 20));
+        sim.draw(0, (b) => releaseStroke(b, null, 30));
+        sim.eraseOn(0, (s) => s.local == 0);
+        expect(sim.boards[0]!.strokes.map((s) => s.local), [1]);
+        expect(sim.up[0]!.where((m) => m.type == MessageType.ERASE), isEmpty);
+        // B (tab 1) draws one; everything reaches the server and B, not A.
+        sim.draw(1, (b) => pressStroke(b, const Offset(30, 30), 0));
+        sim.draw(1, (b) => releaseStroke(b, null, 10));
+        while (sim.up.values.any((q) => q.isNotEmpty)) {
+          for (final t in [0, 1]) {
+            if (sim.up[t]!.isNotEmpty) sim.serve(t);
           }
         }
-        for (final tab in [0, 1]) {
-          sim.draw(tab, (b) => releaseStroke(b, null, now));
+        while (sim.down[1]!.isNotEmpty) {
+          sim.deliver(1);
         }
+        // The server gave A's strokes 0 and 2 and B's 1; B has them all.
+        expect(sim.boards[1]!.strokes.map((s) => s.number), [0, 1, 2]);
+        // B erases A's stroke 0 and its own 1 in one message.
+        sim.eraseOn(1, (s) => s.number != 2);
+        sim.serve(1);
+        expect(sim.strokes.keys, [2]);
+        expect(sim.erased, 2);
+        // A's first answer releases its held removal of its own stroke 0.
+        for (var i = 0; i < 3; i++) {
+          sim.deliver(0); // accepted(0), start(1), end(1)
+        }
+        expect(sim.boards[0]!.answered, 1);
+        expect(sim.up[0]!.single.strokes, [0]);
+        sim.serve(0); // A's erase of 0: already erased by B, ignored
+        expect(sim.erased, 2);
+        sim.join(3);
         sim.flush();
+        expect(sim.strokes.keys, [2]);
         sim.expectSameBoards();
-      }
-    });
-  });
+      });
+
+      test(
+        'random interleavings of drawing, erasing, serving and delivering',
+        () {
+          var erasedTotal = 0;
+          for (var seed = 0; seed < 300; seed++) {
+            final random = Random(seed);
+            final sim = Sim()
+              ..join(0)
+              ..join(1)
+              ..join(2);
+            final joinAt = random.nextInt(80);
+            var now = 0;
+            Offset? pos() => random.nextInt(8) == 0
+                ? null
+                : Offset(random.nextDouble() * 1000, random.nextDouble() * 600);
+            for (var step = 0; step < 80; step++) {
+              if (step == joinAt) sim.join(3);
+              now += random.nextInt(30);
+              final tab = random.nextInt(2);
+              switch (random.nextInt(5)) {
+                case 0:
+                  final width = [2.0, 4.0, 8.0][random.nextInt(3)];
+                  if (sim.boards[tab]!.drawing == null) {
+                    sim.draw(
+                      tab,
+                      (b) => pressStroke(
+                        withSelection(b, width: width),
+                        pos() ?? Offset.zero,
+                        now,
+                      ),
+                    );
+                  } else if (random.nextInt(4) == 0) {
+                    sim.draw(tab, (b) => releaseStroke(b, pos(), now));
+                  } else {
+                    sim.draw(tab, (b) => moveStroke(b, pos(), now));
+                  }
+                case 1:
+                  if (sim.up[tab]!.isNotEmpty) sim.serve(tab);
+                case 2:
+                  // Erase 1–3 of this tab's finished strokes (own or another's,
+                  // answered or not); sometimes the other drawer erases the same
+                  // numbered ones at once.
+                  final done = [
+                    for (final s in sim.boards[tab]!.strokes)
+                      if (s.done) s,
+                  ]..shuffle(random);
+                  final pick = done.take(1 + random.nextInt(3)).toList();
+                  sim.eraseOn(tab, (s) => pick.any((p) => identical(p, s)));
+                  if (random.nextBool()) {
+                    final ns = {for (final p in pick) p.number};
+                    sim.eraseOn(
+                      1 - tab,
+                      (s) => s.number != null && ns.contains(s.number),
+                    );
+                  }
+                default:
+                  final ready = [
+                    for (final t in sim.down.keys)
+                      if (sim.down[t]!.isNotEmpty) t,
+                  ];
+                  if (ready.isNotEmpty) {
+                    sim.deliver(ready[random.nextInt(ready.length)]);
+                  }
+              }
+            }
+            for (final tab in [0, 1]) {
+              sim.draw(tab, (b) => releaseStroke(b, null, now));
+            }
+            sim.flush();
+            sim.expectSameBoards();
+            erasedTotal += sim.erased;
+          }
+          // The interleavings did erase (not a vacuous pass).
+          expect(erasedTotal, greaterThan(300));
+        },
+      );
+    },
+  );
 }

@@ -250,9 +250,9 @@ const cursorFrom = (c: { color: number }, x: number, y: number) => ({ type: "cur
 const seedStrokes = (id: string, n: number) =>
   runInDurableObject(stubFor(id), (room) => {
     for (let i = 0; i < n; i++) {
-      const stroke = room.strokes.length;
+      const stroke = room.nextStroke++;
       const json = JSON.stringify({ type: "start", stroke, color: 0, width: 2, points: [0, 0] });
-      room.strokes.push({ color: 0, width: 2, points: null, json });
+      room.strokes.set(stroke, { color: 0, width: 2, points: null, json });
     }
   });
 
@@ -567,5 +567,220 @@ describe("Stroke message rate (spec 002 FR-27)", () => {
     b.send({ type: "hide" });
     expect((await a.count(3))[2]).toEqual({ type: "hide", color: b.color });
     expect(a.isClosed).toBe(false);
+  });
+});
+
+// Spec 003 (T2)
+const erase = (...strokes: unknown[]) => ({ type: "erase", strokes });
+const MAX_ID = Number.MAX_SAFE_INTEGER;
+const finished = (stroke: number, x: number, color = 0, width = 4) => [
+  { type: "start", stroke, color, width, points: [x, x] },
+  { type: "end", stroke },
+];
+
+describe("Erasing (spec 003 FR-14 to FR-17, FR-29)", () => {
+  it("removes finished strokes, forwards exactly the removed identities to the others and nothing to the eraser; a joiner never sees them", async () => {
+    const id = newId();
+    const a = await join(id);
+    const b = await join(id);
+    const c = await join(id);
+    for (const x of [1, 2, 3]) {
+      a.send(start(x, x));
+      a.send(END);
+    }
+    await b.count(7);
+    await c.count(7);
+    b.send(erase(1, 0)); // anyone can erase anyone's stroke
+    expect((await a.count(5))[4]).toEqual({ type: "erase", strokes: [1, 0] });
+    expect((await c.count(8))[7]).toEqual({ type: "erase", strokes: [1, 0] });
+    a.send({ type: "cursor", x: 1, y: 1 });
+    expect((await b.count(8))[7]).toEqual(cursorFrom(a, 1, 1)); // nothing came back to b before it
+
+    // Stroke 2 keeps its identity; a new stroke gets 3 (never reused).
+    const d = await join(id);
+    expect(await d.count(3)).toEqual([{ type: "welcome", color: d.color }, ...finished(2, 3)]);
+    a.send(start(4, 4));
+    expect((await a.count(6))[5]).toEqual({ type: "accepted", stroke: 3 });
+    expect((await d.count(4))[3]).toEqual({ type: "start", stroke: 3, color: 0, width: 4, points: [4, 4] });
+    await sleep(100);
+    expect(b.received).toHaveLength(9);
+    expect(b.isClosed).toBe(false);
+  });
+
+  it("ignores identities never given, already erased or in progress, applies the rest, sends nothing back and keeps the sender connected (FR-17)", async () => {
+    const id = newId();
+    const a = await join(id);
+    const b = await join(id);
+    const c = await join(id);
+    a.send(start(1, 1));
+    a.send(END);
+    await b.count(3);
+    b.send(start(2, 2)); // stroke 1, in progress
+    await b.count(4);
+    a.send(erase(5, 1, 0, MAX_ID));
+    expect((await c.count(5))[4]).toEqual({ type: "erase", strokes: [0] });
+    a.send(erase(0)); // already erased
+    a.send(erase(1)); // in progress
+    a.send(erase(7, 2)); // never given
+    a.send({ type: "cursor", x: 1, y: 1 });
+    expect((await c.count(6))[5]).toEqual(cursorFrom(a, 1, 1));
+    expect((await b.count(6)).slice(4)).toEqual([{ type: "erase", strokes: [0] }, cursorFrom(a, 1, 1)]);
+    b.send(pts(3, 3));
+    b.send(END);
+    await c.count(8);
+    const d = await join(id);
+    expect(await d.count(3)).toEqual([
+      { type: "welcome", color: d.color },
+      { type: "start", stroke: 1, color: 0, width: 4, points: [2, 2, 3, 3] },
+      { type: "end", stroke: 1 },
+    ]);
+    expect(await a.count(5)).toEqual([
+      { type: "welcome", color: a.color },
+      { type: "accepted", stroke: 0 },
+      { type: "start", stroke: 1, color: 0, width: 4, points: [2, 2] },
+      { type: "points", stroke: 1, points: [3, 3] },
+      { type: "end", stroke: 1 },
+    ]);
+    await sleep(100);
+    expect(a.received).toHaveLength(5);
+    expect(a.isClosed).toBe(false);
+  });
+
+  it("two participants erase the same stroke: it is forwarded once, the second removal is ignored", async () => {
+    const id = newId();
+    const a = await join(id);
+    const b = await join(id);
+    const c = await join(id);
+    c.send(start(1, 1));
+    c.send(END);
+    await a.count(3);
+    await b.count(3);
+    a.send(erase(0));
+    b.send(erase(0));
+    expect((await c.count(3))[2]).toEqual({ type: "erase", strokes: [0] });
+    await sleep(100);
+    c.send({ type: "cursor", x: 1, y: 1 });
+    await a.count(4);
+    await b.count(4);
+    const erases = [...a.received, ...b.received, ...c.received].filter((m) => m.type === "erase");
+    expect(erases).toEqual([
+      { type: "erase", strokes: [0] },
+      { type: "erase", strokes: [0] },
+    ]); // c's, plus one of a or b from the other
+  });
+
+  it("a repeated erase after new strokes removes nothing (FR-29)", async () => {
+    const id = newId();
+    const a = await join(id);
+    const b = await join(id);
+    a.send(start(1, 1));
+    a.send(END);
+    a.send(erase(0));
+    a.send(start(2, 2));
+    a.send(END);
+    a.send(erase(0));
+    a.send({ type: "cursor", x: 1, y: 1 });
+    expect(await b.count(7)).toEqual([
+      { type: "welcome", color: b.color },
+      ...finished(0, 1),
+      { type: "erase", strokes: [0] },
+      ...finished(1, 2),
+      cursorFrom(a, 1, 1),
+    ]);
+    const c = await join(id);
+    expect(await c.count(3)).toEqual([{ type: "welcome", color: c.color }, ...finished(1, 2)]);
+  });
+});
+
+describe("Erasing in a full room (spec 003 FR-18, FR-28, FR-29)", () => {
+  it("at 500 strokes a start is refused; after one erase a start is accepted with identity 500", async () => {
+    const id = newId();
+    const a = await join(id);
+    const b = await join(id);
+    await seedStrokes(id, 500);
+    a.send(start(1, 1));
+    expect((await a.count(2))[1]).toEqual({ type: "refused" });
+    a.send(erase(500)); // the refused start got no identity
+    a.send(erase(7));
+    a.send(start(2, 2));
+    expect((await a.count(3))[2]).toEqual({ type: "accepted", stroke: 500 });
+    expect((await b.count(3)).slice(1)).toEqual([
+      { type: "erase", strokes: [7] },
+      { type: "start", stroke: 500, color: 0, width: 4, points: [2, 2] },
+    ]);
+    expect(await runInDurableObject(stubFor(id), (room) => room.strokes.size)).toBe(500);
+  });
+});
+
+describe("Untrusted and flooding erase messages (spec 003 FR-20, FR-21, FR-22)", () => {
+  it("discards each malformed erase without applying or counting it, and keeps the sender connected", async () => {
+    const id = newId();
+    const a = await join(id);
+    const b = await join(id);
+    await seedStrokes(id, 1);
+    for (const bad of [
+      erase(),
+      erase(...Array.from({ length: 11 }, (_, i) => i)),
+      erase(0, 0),
+      erase(-1),
+      erase(1.5),
+      erase("0"),
+      erase(MAX_ID + 1),
+      erase(null),
+      { type: "erase", strokes: [0], stroke: 0 },
+      { type: "erase" },
+      { type: "erase", strokes: 0 },
+      JSON.stringify(erase(0)).slice(0, -1).padEnd(1024) + "}", // 1025 bytes
+    ])
+      a.send(bad);
+    for (let i = 0; i < 29; i++) a.send(erase(999)); // ignored names still count (FR-21)
+    a.send(erase(0)); // the 30th counted message: accepted
+    a.send({ type: "cursor", x: 1, y: 1 });
+    expect((await b.count(3)).slice(1)).toEqual([{ type: "erase", strokes: [0] }, cursorFrom(a, 1, 1)]);
+    expect(a.isClosed).toBe(false);
+    expect(a.received).toHaveLength(1);
+  });
+
+  it("erase messages count toward FR-27 with stroke messages: the 31st within 1 s ends the connection and is not applied", async () => {
+    const id = newId();
+    const a = await join(id);
+    const b = await join(id);
+    await seedStrokes(id, 1);
+    a.send(start(1, 1));
+    a.send(END);
+    for (let i = 0; i < 28; i++) a.send(erase(999));
+    a.send(erase(0)); // the 31st
+    await a.closed();
+    expect(await b.count(4)).toEqual([{ type: "welcome", color: b.color }, ...finished(1, 1), { type: "hide", color: a.color }]);
+    const c = await join(id);
+    expect(await c.count(5)).toEqual([
+      { type: "welcome", color: c.color },
+      { type: "start", stroke: 0, color: 0, width: 2, points: [0, 0] },
+      { type: "end", stroke: 0 },
+      ...finished(1, 1),
+    ]);
+    await sleep(100);
+    expect(b.received).toHaveLength(4);
+  });
+});
+
+describe("Stroke identities when the room ends (spec 003 FR-29)", () => {
+  it("after everyone leaves, identities start at 0 again", async () => {
+    const id = newId();
+    const a = await join(id);
+    a.send(start(1, 1));
+    a.send(END);
+    a.send(start(2, 2));
+    a.send(END);
+    a.send(erase(0));
+    await a.count(3);
+    a.ws.close(1000);
+    await vi.waitFor(() => runInDurableObject(stubFor(id), (room) => expect(room.participants.size).toBe(0)));
+    const d = await join(id);
+    d.send(start(3, 3));
+    expect(await d.count(2)).toEqual([
+      { type: "welcome", color: 0 },
+      { type: "accepted", stroke: 0 },
+    ]);
   });
 });
