@@ -1,3 +1,4 @@
+import 'dart:math';
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
@@ -21,6 +22,8 @@ class BoardScreen extends StatefulWidget {
     required this.onStrokeUp,
     required this.onSelectColor,
     required this.onSelectWidth,
+    required this.onToggleEraser,
+    required this.onSelectEraserSize,
     required this.onStartNewBoard,
   });
 
@@ -40,6 +43,11 @@ class BoardScreen extends StatefulWidget {
   /// (RoomClient's selectColor/selectWidth, FR-9, FR-13).
   final ValueChanged<int> onSelectColor;
   final ValueChanged<double> onSelectWidth;
+
+  /// The eraser control and the eraser size controls, by hit distance
+  /// (RoomClient's toggleEraser/selectEraserSize; 003 FR-3, FR-4, FR-25).
+  final VoidCallback onToggleEraser;
+  final ValueChanged<double> onSelectEraserSize;
   final VoidCallback onStartNewBoard;
 
   @override
@@ -52,12 +60,15 @@ const strokeLimitNotice = 'No more strokes can be added to this board.';
 /// The stroke widths' names (spec 002 Definitions).
 const _widths = [(2.0, 'Thin'), (4.0, 'Medium'), (8.0, 'Thick')];
 
+/// The eraser sizes' names, as [eraserHits] (003 Definitions, NFR-2).
+const _sizeNames = ['Small', 'Medium', 'Large'];
+
 class _BoardScreenState extends State<BoardScreen> {
   Status? _announced;
-  var _noticeAnnounced = false;
+  var _noticeShown = false;
   Offset? _reported;
   final _cache = _StrokeCache();
-  final _toolbar = GlobalKey(), _notice = GlobalKey();
+  final _toolbar = GlobalKey(), _sizes = GlobalKey(), _notice = GlobalKey();
 
   @override
   void initState() {
@@ -78,10 +89,12 @@ class _BoardScreenState extends State<BoardScreen> {
     super.dispose();
   }
 
-  /// Once, when it appears; it stays until reload, so never again (NFR-3).
+  /// Each time it goes from hidden to shown (NFR-3; 003 FR-19).
   void _announceNotice() {
-    if (!mounted || _noticeAnnounced || !widget.board.value.notice) return;
-    _noticeAnnounced = true;
+    final shown = widget.board.value.notice;
+    if (!mounted || shown == _noticeShown) return;
+    _noticeShown = shown;
+    if (!shown) return;
     SemanticsService.sendAnnouncement(
       View.of(context),
       strokeLimitNotice,
@@ -155,8 +168,9 @@ class _BoardScreenState extends State<BoardScreen> {
       // Dragging can report positions beyond the board: those are "left".
       void at(PointerEvent e) =>
           _report(bounds.contains(e.localPosition) ? e.localPosition : null);
-      // The toolbar and the notice, where shown, are not over the board
-      // (Definitions); read from their render boxes.
+      // The toolbar rows and the notice, where shown, are not over the board
+      // (Definitions), except the notice for an erase (003 Q20); read from
+      // their render boxes.
       final area = context.findRenderObject();
       Rect? rectOf(GlobalKey k) {
         final box = k.currentContext?.findRenderObject() as RenderBox?;
@@ -168,7 +182,8 @@ class _BoardScreenState extends State<BoardScreen> {
       Offset? over(PointerEvent e) =>
           overBoard(e.localPosition, size, [
             ?rectOf(_toolbar),
-            ?rectOf(_notice),
+            ?rectOf(_sizes),
+            if (!erasingGesture(widget.board.value)) ?rectOf(_notice),
           ])
           ? e.localPosition
           : null;
@@ -245,31 +260,62 @@ class _BoardScreenState extends State<BoardScreen> {
     },
   );
 
-  /// The toolbar: 10 color controls, then the 3 width controls, 40 px each,
-  /// edge to edge on white so strokes under it don't touch them (plan:
-  /// Interface, D8; FR-7, FR-11, NFR-3).
-  Widget _controls(Board b) => ColoredBox(
-    key: _toolbar,
-    color: boardBackground,
-    child: Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        for (final (i, name) in strokeColorNames.indexed)
-          _Control(
-            name: name,
-            selected: b.color == i,
-            onSelect: () => widget.onSelectColor(i),
-            swatch: cursorColors[i],
+  /// The toolbar: 10 color controls, the 3 width controls and the eraser
+  /// control, 40 px each, edge to edge on white so strokes under it don't
+  /// touch them; while erasing, the 3 eraser size controls, 64 px each, in a
+  /// second white row beside it, top-aligned (plan: Interface, D8; FR-7,
+  /// FR-11, NFR-3; 003 FR-1, FR-23, FR-27, NFR-2).
+  Widget _controls(Board b) => Row(
+    mainAxisSize: MainAxisSize.min,
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      ColoredBox(
+        key: _toolbar,
+        color: boardBackground,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (final (i, name) in strokeColorNames.indexed)
+              _Control(
+                name: name,
+                selected: b.color == i,
+                onSelect: () => widget.onSelectColor(i),
+                swatch: cursorColors[i],
+              ),
+            for (final (w, name) in _widths)
+              _Control(
+                name: name,
+                selected: b.width == w,
+                onSelect: () => widget.onSelectWidth(w),
+                line: w,
+              ),
+            _Control(
+              name: 'Eraser',
+              selected: b.erasing,
+              onSelect: widget.onToggleEraser,
+              glyph: true,
+            ),
+          ],
+        ),
+      ),
+      if (b.erasing)
+        ColoredBox(
+          key: _sizes,
+          color: boardBackground,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (final (i, hit) in eraserHits.indexed)
+                _Control(
+                  name: '${_sizeNames[i]} eraser',
+                  selected: b.eraser == hit,
+                  onSelect: () => widget.onSelectEraserSize(hit),
+                  dot: hit * 2,
+                ),
+            ],
           ),
-        for (final (w, name) in _widths)
-          _Control(
-            name: name,
-            selected: b.width == w,
-            onSelect: () => widget.onSelectWidth(w),
-            line: w,
-          ),
-      ],
-    ),
+        ),
+    ],
   );
 
   Widget _noticeBox() => Align(
@@ -288,9 +334,11 @@ class _BoardScreenState extends State<BoardScreen> {
   );
 }
 
-/// One 40 px control: a button with its name and selected state for screen
-/// readers; Tab reaches it, Enter and Space (ActivateIntent, and Enter's
-/// ButtonActivateIntent on the web) select it (NFR-3).
+/// One 40 px control (64 px for an eraser size [dot]): a button with its
+/// name and selected state for screen readers, in the toolbar's exclusive
+/// group except the eraser control ([glyph], a toggle); Tab reaches it, Enter
+/// and Space (ActivateIntent, and Enter's ButtonActivateIntent on the web)
+/// select it (NFR-3; 003 NFR-2).
 class _Control extends StatefulWidget {
   const _Control({
     required this.name,
@@ -298,6 +346,8 @@ class _Control extends StatefulWidget {
     required this.onSelect,
     this.swatch,
     this.line,
+    this.glyph = false,
+    this.dot,
   });
 
   final String name;
@@ -305,6 +355,8 @@ class _Control extends StatefulWidget {
   final VoidCallback onSelect;
   final Color? swatch;
   final double? line;
+  final bool glyph;
+  final double? dot;
 
   @override
   State<_Control> createState() => _ControlState();
@@ -320,7 +372,7 @@ class _ControlState extends State<_Control> {
       container: true,
       button: true,
       selected: widget.selected,
-      inMutuallyExclusiveGroup: true,
+      inMutuallyExclusiveGroup: !widget.glyph,
       label: widget.name,
       child: FocusableActionDetector(
         actions: {ActivateIntent: select, ButtonActivateIntent: select},
@@ -329,11 +381,13 @@ class _ControlState extends State<_Control> {
         child: GestureDetector(
           onTap: widget.onSelect,
           child: SizedBox.square(
-            dimension: 40,
+            dimension: widget.dot == null ? 40 : 64,
             child: CustomPaint(
               painter: _ControlPainter(
                 widget.swatch,
                 widget.line,
+                widget.glyph,
+                widget.dot,
                 widget.selected,
                 _focused,
               ),
@@ -345,15 +399,24 @@ class _ControlState extends State<_Control> {
   }
 }
 
-/// A 24 px swatch (selected: a white check mark) or a 20 px width line;
-/// selected: a 2 px ring; focused: a 2 px square outline at the edge, white
-/// on both sides (plan: Interface, D8).
+/// A 24 px swatch (selected: a white check mark), a 20 px width line, the
+/// eraser glyph (an outlined 18×10 rectangle turned 45°, its lower third
+/// filled) or an eraser size dot; selected: a 2 px ring, radius 15, or 2 px
+/// clear of a larger dot; focused: a 2 px square outline 1–3 px inside the
+/// edge (plan: Interface, D8; 003 Interface).
 class _ControlPainter extends CustomPainter {
-  _ControlPainter(this.swatch, this.line, this.selected, this.focused);
+  _ControlPainter(
+    this.swatch,
+    this.line,
+    this.glyph,
+    this.dot,
+    this.selected,
+    this.focused,
+  );
 
   final Color? swatch;
-  final double? line;
-  final bool selected, focused;
+  final double? line, dot;
+  final bool glyph, selected, focused;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -384,7 +447,32 @@ class _ControlPainter extends CustomPainter {
         stroke(statusForeground, line),
       );
     }
-    if (selected) canvas.drawCircle(c, 15, stroke(statusForeground, 2));
+    if (glyph) {
+      canvas
+        ..save()
+        ..translate(c.dx, c.dy)
+        ..rotate(-pi / 4)
+        ..drawRect(
+          Rect.fromCenter(center: Offset.zero, width: 18, height: 10),
+          stroke(statusForeground, 2)..strokeCap = StrokeCap.butt,
+        )
+        ..drawRect(
+          const Rect.fromLTRB(-9, -5, -3, 5),
+          Paint()..color = statusForeground,
+        )
+        ..restore();
+    }
+    final dot = this.dot;
+    if (dot != null) {
+      canvas.drawCircle(c, dot / 2, Paint()..color = statusForeground);
+    }
+    if (selected) {
+      canvas.drawCircle(
+        c,
+        max(15, (dot ?? 0) / 2 + 3),
+        stroke(statusForeground, 2),
+      );
+    }
     if (focused) {
       canvas.drawRect(
         (Offset.zero & size).deflate(2),
@@ -397,27 +485,32 @@ class _ControlPainter extends CustomPainter {
   bool shouldRepaint(_ControlPainter old) =>
       old.swatch != swatch ||
       old.line != line ||
+      old.glyph != glyph ||
+      old.dot != dot ||
       old.selected != selected ||
       old.focused != focused;
 }
 
-/// The finished leading strokes as one image (D7).
+/// The finished leading strokes as one image, and each cached stroke's
+/// bounds (+1 px) by identity in paint order, kept until its area is cleared
+/// (003 D7).
 class _StrokeCache {
   ui.Image? image;
-  int count = 0;
+  final bounds = <int, Rect>{};
   Size? size;
   double? dpr;
 
   void clear() {
     image?.dispose();
     image = null;
-    count = 0;
+    bounds.clear();
   }
 }
 
 /// Every stroke in board order (FR-4, FR-10, FR-14, FR-18). The finished
-/// leading strokes come from [cache], extended as more of them finish; the
-/// rest are painted as paths (D7, NFR-4).
+/// leading strokes come from [cache], extended as more of them finish; an
+/// erased one is cleared from it by area, redrawing only the cached strokes
+/// that overlap that area; the rest are painted as paths (D7, NFR-4; 003 D7).
 class _Strokes extends CustomPainter {
   _Strokes(this.board, this.cache, this.dpr) : super(repaint: board);
 
@@ -429,19 +522,57 @@ class _Strokes extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     final strokes = board.value.strokes;
     final k = finishedPrefix(board.value);
+    final prefix = strokes.sublist(0, k);
     canvas.clipRect(Offset.zero & size);
-    if (size != cache.size || dpr != cache.dpr || k < cache.count) {
+    if (size != cache.size || dpr != cache.dpr) {
       cache
         ..clear()
         ..size = size
         ..dpr = dpr;
     }
-    if (k > cache.count) {
+    var plan = planCache(cache.bounds.keys.toList(), [
+      for (final s in prefix) s.number!,
+    ]);
+    if (plan == null) {
+      cache.clear();
+      plan = (removed: const <int>[], kept: 0);
+    }
+    if (plan.removed.isNotEmpty || k > plan.kept) {
       final recorder = ui.PictureRecorder();
-      final c = Canvas(recorder)..scale(dpr);
-      _image(c);
-      for (final s in strokes.sublist(cache.count, k)) {
+      final c = Canvas(recorder);
+      final old = cache.image;
+      if (old != null) c.drawImage(old, Offset.zero, Paint());
+      if (plan.removed.isNotEmpty) {
+        final r = plan.removed
+            .map((id) => cache.bounds.remove(id)!)
+            .reduce((a, b) => a.expandToInclude(b));
+        // Whole device pixels, so no anti-aliased seam is left.
+        final device = Rect.fromLTRB(
+          (r.left * dpr).floorToDouble(),
+          (r.top * dpr).floorToDouble(),
+          (r.right * dpr).ceilToDouble(),
+          (r.bottom * dpr).ceilToDouble(),
+        );
+        final area = Rect.fromLTRB(
+          device.left / dpr,
+          device.top / dpr,
+          device.right / dpr,
+          device.bottom / dpr,
+        );
+        c
+          ..save()
+          ..clipRect(device, doAntiAlias: false)
+          ..drawRect(device, Paint()..blendMode = BlendMode.clear)
+          ..scale(dpr);
+        for (final s in prefix.take(plan.kept)) {
+          if (cache.bounds[s.number]!.overlaps(area)) _stroke(c, s);
+        }
+        c.restore();
+      }
+      c.scale(dpr);
+      for (final s in prefix.skip(plan.kept)) {
         _stroke(c, s);
+        cache.bounds[s.number!] = strokeBounds(s).inflate(1);
       }
       final picture = recorder.endRecording();
       final image = picture.toImageSync(
@@ -449,10 +580,8 @@ class _Strokes extends CustomPainter {
         (size.height * dpr).ceil(),
       );
       picture.dispose();
-      cache.image?.dispose();
-      cache
-        ..image = image
-        ..count = k;
+      old?.dispose();
+      cache.image = image;
     }
     _image(canvas);
     for (final s in strokes.skip(k)) {

@@ -45,6 +45,8 @@ void main() {
         onStrokeUp: (_) {},
         onSelectColor: (_) {},
         onSelectWidth: (_) {},
+        onToggleEraser: () {},
+        onSelectEraserSize: (_) {},
         onStartNewBoard: startNewBoard,
       ),
     );
@@ -72,6 +74,8 @@ void main() {
     onStrokeUp: client.strokeUp,
     onSelectColor: client.selectColor,
     onSelectWidth: client.selectWidth,
+    onToggleEraser: client.toggleEraser,
+    onSelectEraserSize: client.selectEraserSize,
     onStartNewBoard: startNewBoard,
   );
   if (!measure) {
