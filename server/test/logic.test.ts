@@ -4,6 +4,8 @@ import {
   allowUpdate,
   isStale,
   isValidRoomId,
+  MAX_ERASE_STROKES,
+  MAX_STROKE_ID,
   MAX_STROKE_POINTS,
   MAX_STROKES,
   parseClientMessage,
@@ -154,6 +156,49 @@ describe("parseClientMessage, stroke messages (spec 002 FR-25)", () => {
     ["end, extra key points", '{"type":"end","points":[]}'],
     ["server-only type accepted", '{"type":"accepted","stroke":0}'],
     ["server-only type refused", '{"type":"refused"}'],
+  ])("rejects %s", (_, raw) => expect(parseClientMessage(raw)).toBeNull());
+});
+
+describe("parseClientMessage, erase messages (spec 003 FR-20, FR-29)", () => {
+  it("limits match the spec's numbers", () => {
+    expect(MAX_ERASE_STROKES).toBe(10);
+    expect(MAX_STROKE_ID).toBe(9007199254740991);
+  });
+
+  it.each([
+    ['{"type":"erase","strokes":[3]}', { type: "erase", strokes: [3] }],
+    ['{"type":"erase","strokes":[0,1,2,3,4,5,6,7,8,9]}', { type: "erase", strokes: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] }],
+    ['{"type":"erase","strokes":[0]}', { type: "erase", strokes: [0] }],
+    ['{"type":"erase","strokes":[9007199254740991]}', { type: "erase", strokes: [9007199254740991] }],
+    ['{"type":"erase","strokes":[1.0]}', { type: "erase", strokes: [1] }],
+    ['{"strokes":[7,2],"type":"erase"}', { type: "erase", strokes: [7, 2] }],
+  ])("accepts %s", (raw, expected) => expect(parseClientMessage(raw)).toEqual(expected));
+
+  it("accepts an erase of exactly 1024 bytes", () => {
+    const raw = '{"type":"erase","strokes":[1]}'.padEnd(1024, " ");
+    expect(parseClientMessage(raw)).toEqual({ type: "erase", strokes: [1] });
+  });
+
+  const erase = (ids: string) => `{"type":"erase","strokes":${ids}}`;
+  it.each([
+    ["0 identities", erase("[]")],
+    ["11 identities", erase("[0,1,2,3,4,5,6,7,8,9,10]")],
+    ["a duplicate", erase("[4,5,4]")],
+    ["-1", erase("[-1]")],
+    ["1.5", erase("[1.5]")],
+    ['"1"', erase('["1"]')],
+    ["9007199254740992", erase("[9007199254740992]")],
+    ["null identity", erase("[null]")],
+    ["strokes null", erase("null")],
+    ["not finite (1e999)", erase("[1e999]")],
+    ["nested array", erase("[[1]]")],
+    ["extra key stroke", '{"type":"erase","strokes":[1],"stroke":1}'],
+    ["extra key points", '{"type":"erase","strokes":[1],"points":[1,2]}'],
+    ["missing strokes", '{"type":"erase"}'],
+    ["strokes not an array (number)", erase("1")],
+    ["strokes not an array (object)", erase('{"0":1}')],
+    ["1025 bytes", erase("[1]").padEnd(1025, " ")],
+    ["strokes on another type", '{"type":"end","strokes":[1]}'],
   ])("rejects %s", (_, raw) => expect(parseClientMessage(raw)).toBeNull());
 });
 

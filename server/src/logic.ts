@@ -13,6 +13,9 @@ export const STALE_MS = 15_000; // FR-15, FR-25
 export const MAX_STROKE_POINTS = 500; // FR-22, FR-25
 export const MAX_STROKES = 500; // FR-26
 export const STROKE_WIDTHS = [2, 4, 8]; // Definitions: stroke width, FR-25
+// Spec 003. MAX_ERASE_STROKES is also written in Dart.
+export const MAX_ERASE_STROKES = 10; // FR-12, FR-20
+export const MAX_STROKE_ID = Number.MAX_SAFE_INTEGER; // FR-29: identities 0..MAX_STROKE_ID
 
 export type StrokeMessage =
   | { type: "start"; color: number; width: number; points: number[] }
@@ -22,6 +25,7 @@ export type ClientMessage =
   | { type: "cursor"; x: number; y: number }
   | { type: "hide" }
   | { type: "pong" }
+  | { type: "erase"; strokes: number[] }
   | StrokeMessage;
 
 const isPosition = (v: unknown): v is number =>
@@ -59,6 +63,14 @@ export function parseClientMessage(raw: string | ArrayBuffer): ClientMessage | n
   if (m.type === "points") {
     if (keys !== "points,type" || !isPoints(m.points)) return null;
     return { type: "points", points: m.points };
+  }
+  if (m.type === "erase") {
+    // Spec 003 FR-20: 1..10 distinct well-formed identities (1.0 counts as 1).
+    const ids = m.strokes;
+    if (keys !== "strokes,type" || !Array.isArray(ids)) return null;
+    if (ids.length < 1 || ids.length > MAX_ERASE_STROKES || new Set(ids).size !== ids.length) return null;
+    if (!ids.every((n) => Number.isInteger(n) && n >= 0 && n <= MAX_STROKE_ID)) return null;
+    return { type: "erase", strokes: ids };
   }
   return null;
 }

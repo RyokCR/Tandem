@@ -67,6 +67,7 @@ export class Room extends DurableObject<Env> {
       p.lastSeenMs = now;
       return;
     }
+    if (m.type === "erase") return; // spec 003: handled in T2; discarded until then
     if (m.type !== "cursor" && m.type !== "hide") {
       const drawingPoints = p.drawing === null ? null : this.strokes[p.drawing].points!.length / 2;
       const d = strokeDecision({ drawingPoints, strokes: this.strokes.length }, m);
