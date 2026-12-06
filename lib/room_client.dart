@@ -73,10 +73,7 @@ class RoomClient {
     if (_state.value.status != Status.connected) return;
     final step = f(_board.value, _nowMs());
     _board.value = step.board;
-    _outbox = (
-      queue: [..._outbox.queue, ...step.send],
-      lastSentMs: _outbox.lastSentMs,
-    );
+    _outbox = queueStroke(_outbox, step.send, step.board.drawing);
     _pump();
   }
 
