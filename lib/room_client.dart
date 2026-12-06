@@ -52,11 +52,11 @@ class RoomClient {
   Timer? _strokeWake;
 
   /// A primary press / move / release at a board position; null when the
-  /// pointer is not over the board. Ignored unless Connected (FR-1 to FR-3,
-  /// FR-5).
-  void strokeDown(Offset pos) => _draw((b, now) => pressStroke(b, pos, now));
-  void strokeMove(Offset? pos) => _draw((b, now) => moveStroke(b, pos, now));
-  void strokeUp(Offset? pos) => _draw((b, now) => releaseStroke(b, pos, now));
+  /// pointer is not over the board. Draws or erases by the tool; ignored
+  /// unless Connected (FR-1 to FR-3, FR-5; 003 FR-7 to FR-9, FR-11).
+  void strokeDown(Offset pos) => _draw((b, now) => pressBoard(b, pos, now));
+  void strokeMove(Offset? pos) => _draw((b, now) => moveBoard(b, pos, now));
+  void strokeUp(Offset? pos) => _draw((b, now) => releaseBoard(b, pos, now));
 
   /// Changes the selection for the next strokes; ignored unless Connected
   /// (FR-9, FR-13).
@@ -65,23 +65,35 @@ class RoomClient {
   void selectWidth(double width) =>
       _select(withSelection(_board.value, width: width));
 
+  /// The eraser control and the eraser size controls; ignored unless
+  /// Connected (003 FR-3, FR-4, FR-25).
+  void toggleEraser() =>
+      _select(withEraser(_board.value, erasing: !_board.value.erasing));
+  void selectEraserSize(double hit) =>
+      _select(withEraser(_board.value, hit: hit));
+
   void _select(Board b) {
     if (_state.value.status == Status.connected) _board.value = b;
   }
 
-  void _draw(StrokeStep Function(Board, int) f) {
+  void _draw(BoardStep Function(Board, int) f) {
     if (_state.value.status != Status.connected) return;
     final step = f(_board.value, _nowMs());
     _board.value = step.board;
-    _outbox = queueStroke(_outbox, step.send, step.board.drawing);
+    _outbox = queueRemovals(
+      queueStroke(_outbox, step.send, step.board.drawing),
+      step.removed,
+    );
     _pump();
   }
 
   /// Sends what the outbox allows now and wakes when it allows more (FR-15,
-  /// FR-16).
+  /// FR-16); an own start unanswered for 5 s with its removal held ends the
+  /// connection (003 FR-32).
   void _pump() {
     final now = _nowMs();
     final r = nextStrokeSend(_outbox, now);
+    if (r.expired) return _lost();
     _outbox = r.outbox;
     if (r.send != null) _send(r.send!);
     _strokeWake?.cancel();
@@ -109,7 +121,17 @@ class RoomClient {
     final was = _state.value.status;
     _state.value = applyServerMessage(_state.value, m);
     if (was == Status.connected) {
+      final local = _board.value.answered;
       _board.value = applyStrokeMessage(_board.value, m); // FR-17, FR-24
+      if (_board.value.answered != local) {
+        // accepted/refused for own stroke [local] (003 FR-13, D4).
+        _outbox = answerStart(
+          _outbox,
+          local,
+          m.type == MessageType.ACCEPTED ? m.stroke : null,
+        );
+        _pump();
+      }
     } else if (_state.value.status == Status.connected) {
       _board.value = admittedBoard(m.color!); // FR-8, FR-12
     }
@@ -139,9 +161,10 @@ class RoomClient {
     _shutdown();
   }
 
-  /// Also ends the own stroke and drops unsent stroke messages (FR-3, FR-6).
+  /// Also ends the own stroke or erase and drops unsent stroke and erase
+  /// messages (FR-3, FR-6; 003 FR-9, FR-22).
   void _shutdown() {
-    _board.value = endOwnStroke(_board.value);
+    _board.value = endErase(endOwnStroke(_board.value));
     _outbox = emptyOutbox;
     _strokeWake?.cancel();
     _deadline?.cancel();

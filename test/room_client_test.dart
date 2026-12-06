@@ -607,4 +607,243 @@ void main() {
       });
     }
   });
+
+  group('erasing (spec 003)', () {
+    String sErase(List<int> ns) => jsonEncode({'type': 'erase', 'strokes': ns});
+
+    /// Two finished server strokes: 0 at (10, 10), 1 at (100, 100).
+    Harness twoStrokes(FakeAsync async) {
+      final h = Harness(async)..receive(welcome);
+      h.receive(sStart(0, 4, 2, [10, 10]));
+      h.receive(sEnd(0));
+      h.receive(sStart(1, 5, 2, [100, 100]));
+      h.receive(sEnd(1));
+      return h;
+    }
+
+    test('admission selects drawing and Medium; the eraser control toggles, '
+        'the size controls select (FR-2, FR-3, FR-4, FR-24)', () {
+      fakeAsync((async) {
+        final h = Harness(async)..receive(welcome);
+        expect((h.board.erasing, h.board.eraser), (false, 12.0));
+        h.client.toggleEraser();
+        expect(h.board.erasing, isTrue);
+        h.client.selectEraserSize(24);
+        expect((h.board.erasing, h.board.eraser), (true, 24.0));
+        h.client.toggleEraser();
+        expect((h.board.erasing, h.board.eraser), (false, 24.0));
+        h.client.toggleEraser();
+        h.client.selectColor(3);
+        expect((h.board.erasing, h.board.color), (false, 3));
+        expect(h.sent, isEmpty);
+      });
+    });
+
+    test('eraser calls and erase presses do nothing unless Connected (FR-11, '
+        'FR-9)', () {
+      fakeAsync((async) {
+        final connecting = Harness(async);
+        connecting.client.toggleEraser();
+        connecting.client.selectEraserSize(4);
+        expect(
+          (connecting.board.erasing, connecting.board.eraser),
+          (false, 12.0),
+        );
+
+        // Lost with erasing selected: a press erases nothing.
+        final lost = twoStrokes(async)..client.toggleEraser();
+        lost.controller.foreign.sink.addError('reset');
+        async.flushMicrotasks();
+        lost.client.toggleEraser();
+        lost.client.selectEraserSize(4);
+        expect((lost.board.erasing, lost.board.eraser), (true, 12.0));
+        lost.client.strokeDown(const Offset(10, 10));
+        lost.client.strokeMove(const Offset(100, 100));
+        lost.elapseMs(1000);
+        expect(lost.board.strokes, hasLength(2));
+        expect(lost.board.erase, isNull);
+        expect(lost.sent, isEmpty);
+      });
+    });
+
+    test('an erase press removes the stroke at once and the wire gets exactly '
+        '{"strokes":[n],"type":"erase"}; a press on empty area sends nothing '
+        '(FR-7, FR-8, FR-12, FR-14)', () {
+      fakeAsync((async) {
+        final h = twoStrokes(async)..client.toggleEraser();
+        h.client.strokeDown(const Offset(50, 50)); // touches nothing
+        h.client.strokeUp(const Offset(50, 50));
+        h.elapseMs(1000);
+        expect(h.board.strokes, hasLength(2));
+        expect(h.sent, isEmpty);
+
+        h.client.strokeDown(const Offset(11, 11));
+        expect(view(h.board), [
+          [
+            1,
+            null,
+            5,
+            2.0,
+            [100.0, 100.0],
+            true,
+          ],
+        ]);
+        async.flushMicrotasks();
+        expect(h.sent, [(1000, '{"strokes":[0],"type":"erase"}')]);
+        h.elapseMs(10);
+        h.client.strokeMove(const Offset(100, 101));
+        expect(h.board.strokes, isEmpty);
+        h.client.strokeUp(const Offset(100, 101));
+        expect(h.board.erase, isNull);
+        h.elapseMs(1000);
+        expect(h.sent.last, (1050, '{"strokes":[1],"type":"erase"}'));
+        expect(h.sent, hasLength(2));
+      });
+    });
+
+    test('an own stroke erased before accepted: erase only after accepted, a '
+        'stroke started meanwhile after it (FR-13, FR-30)', () {
+      fakeAsync((async) {
+        final h = Harness(async)..receive(welcome);
+        h.client.strokeDown(const Offset(1, 1)); // start at t = 0
+        h.client.strokeUp(null); // end at t = 50
+        h.client.toggleEraser();
+        h.client.strokeDown(const Offset(1, 1));
+        h.client.strokeUp(null);
+        expect(h.board.strokes, isEmpty);
+        h.client.toggleEraser();
+        h.client.strokeDown(const Offset(30, 30)); // held behind the removal
+        h.client.strokeUp(null);
+        h.elapseMs(3000);
+        expect(h.sentMessages, [
+          '{"color":2,"points":[1.0,1.0],"type":"start","width":4.0}',
+          '{"type":"end"}',
+        ]);
+        h.receive(sAccepted(7));
+        h.elapseMs(1000);
+        expect(h.sent.sublist(2), [
+          (3000, '{"strokes":[7],"type":"erase"}'),
+          (3050, '{"color":2,"points":[30.0,30.0],"type":"start","width":4.0}'),
+          (3100, '{"type":"end"}'),
+        ]);
+        expect(h.board.answered, 1);
+        expect(h.board.strokes.single.local, 1);
+        h.receive(sAccepted(8));
+        expect(h.board.strokes.single.number, 8);
+        h.elapseMs(10000); // every start answered: no FR-32 expiry
+        expect(h.status, Status.connected);
+      });
+    });
+
+    test('accepted before the own stroke end is sent: the erase goes after the '
+        'end (FR-13)', () {
+      fakeAsync((async) {
+        final h = Harness(async)..receive(welcome);
+        h.client.strokeDown(const Offset(1, 1)); // start at t = 0
+        h.elapseMs(10);
+        h.client.strokeUp(null); // end waits until t = 50
+        h.client.toggleEraser();
+        h.client.strokeDown(const Offset(1, 1));
+        h.client.strokeUp(null);
+        h.receive(sAccepted(0));
+        h.elapseMs(1000);
+        expect(h.sent, [
+          (0, '{"color":2,"points":[1.0,1.0],"type":"start","width":4.0}'),
+          (50, '{"type":"end"}'),
+          (100, '{"strokes":[0],"type":"erase"}'),
+        ]);
+      });
+    });
+
+    test('refused for an erased own stroke: no erase, the notice shows, the '
+        'held stroke goes at once (FR-13, FR-30)', () {
+      fakeAsync((async) {
+        final h = Harness(async)..receive(welcome);
+        h.client.strokeDown(const Offset(1, 1));
+        h.client.strokeUp(null);
+        h.client.toggleEraser();
+        h.client.strokeDown(const Offset(1, 1));
+        h.client.strokeUp(null);
+        h.client.toggleEraser();
+        h.client.strokeDown(const Offset(30, 30));
+        h.client.strokeUp(null);
+        h.elapseMs(1000);
+        h.receive(sRefused);
+        expect(h.board.notice, isTrue);
+        h.elapseMs(1000);
+        expect(h.sent.sublist(2), [
+          (1000, '{"color":2,"points":[30.0,30.0],"type":"start","width":4.0}'),
+          (1050, '{"type":"end"}'),
+        ]);
+        expect(h.sentMessages.where((m) => m.contains('erase')), isEmpty);
+      });
+    });
+
+    test('no answer 5 s after the start of an erased own stroke -> '
+        'Disconnected at once, cursors hidden, closed, the held stroke never '
+        'sent (FR-32, FR-22)', () {
+      fakeAsync((async) {
+        final h = Harness(async)..receive(welcome);
+        h.receive(cursor(4, 10, 20));
+        h.client.strokeDown(const Offset(1, 1)); // start at t = 0
+        h.client.strokeUp(null);
+        h.client.toggleEraser();
+        h.client.strokeDown(const Offset(1, 1));
+        h.client.strokeUp(null);
+        h.client.toggleEraser();
+        h.client.strokeDown(const Offset(30, 30));
+        h.elapseMs(2000);
+        h.receive(ping); // the watchdog is not what ends it
+        h.elapseMs(2999);
+        h.client.strokeMove(const Offset(31, 31));
+        expect(h.status, Status.connected);
+        h.elapseMs(1);
+        h.expectState(Status.disconnected, {});
+        expect(h.closed, isTrue);
+        expect(h.board.drawing, isNull);
+        expect(h.board.strokes.single.local, 1); // kept on the own board
+        h.elapseMs(60000);
+        expect(h.sentMessages, [
+          '{"color":2,"points":[1.0,1.0],"type":"start","width":4.0}',
+          '{"type":"end"}',
+          '{"type":"pong"}',
+        ]);
+      });
+    });
+
+    test('a server erase removes the strokes from the board (FR-14)', () {
+      fakeAsync((async) {
+        final h = twoStrokes(async);
+        h.receive(sErase([0, 9]));
+        expect(view(h.board), [
+          [
+            1,
+            null,
+            5,
+            2.0,
+            [100.0, 100.0],
+            true,
+          ],
+        ]);
+      });
+    });
+
+    test('loss mid-erase ends it, keeps every removal on the own board and '
+        'sends nothing more (FR-9, FR-22)', () {
+      fakeAsync((async) {
+        final h = twoStrokes(async)..client.toggleEraser();
+        h.client.strokeDown(const Offset(10, 10)); // erase [0] at t = 0
+        h.elapseMs(10);
+        h.client.strokeMove(const Offset(100, 100)); // erase [1] waits
+        h.elapseMs(10);
+        h.controller.foreign.sink.addError('reset');
+        async.flushMicrotasks();
+        expect(h.status, Status.disconnected);
+        expect(h.board.strokes, isEmpty);
+        expect(h.board.erase, isNull);
+        h.elapseMs(60000);
+        expect(h.sentMessages, ['{"strokes":[0],"type":"erase"}']);
+      });
+    });
+  });
 }
