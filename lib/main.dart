@@ -65,12 +65,16 @@ void main() {
     Duration(milliseconds: 10000 - nowMs()),
     nowMs,
   );
-  BoardScreen screen(ValueChanged<Offset?> onPointer) => BoardScreen(
+  BoardScreen screen(
+    ValueChanged<Offset?> onPointer, {
+    ValueChanged<Offset>? onStrokeDown,
+    ValueChanged<Offset?>? onStrokeMove,
+  }) => BoardScreen(
     state: client.state,
     board: client.board,
     onPointer: onPointer,
-    onStrokeDown: client.strokeDown,
-    onStrokeMove: client.strokeMove,
+    onStrokeDown: onStrokeDown ?? client.strokeDown,
+    onStrokeMove: onStrokeMove ?? client.strokeMove,
     onStrokeUp: client.strokeUp,
     onSelectColor: client.selectColor,
     onSelectWidth: client.selectWidth,
@@ -87,11 +91,31 @@ void main() {
   _logShown(client.state);
   _logBoard(client.board);
   _run(
-    screen((p) {
-      if (p != null) _log('sent', '${p.dx} ${p.dy}');
-      client.pointer(p);
-    }),
+    screen(
+      (p) {
+        if (p != null) _log('sent', '${p.dx} ${p.dy}');
+        client.pointer(p);
+      },
+      onStrokeDown: (p) => _logRemoved(client.board, () => client.strokeDown(p)),
+      onStrokeMove: (p) => _logRemoved(client.board, () => client.strokeMove(p)),
+    ),
   );
+}
+
+/// Spec 003 (plan D9): `erase` for each stroke the gesture just removed, with
+/// its identity, logged in the pointer handler. An own stroke the server has
+/// not numbered yet has no identity and is not logged.
+void _logRemoved(ValueListenable<Board> board, VoidCallback gesture) {
+  final before = board.value.strokes;
+  gesture();
+  final kept = {
+    for (final s in board.value.strokes)
+      s.local != null ? 'l${s.local}' : 'n${s.number}',
+  };
+  for (final s in before) {
+    final key = s.local != null ? 'l${s.local}' : 'n${s.number}';
+    if (s.number != null && !kept.contains(key)) _log('erase', '${s.number}');
+  }
 }
 
 /// The machine's clock, comparable across tabs (NFR-1), in ms.
@@ -165,9 +189,11 @@ void _logShown(ValueListenable<RoomState> state) {
 /// change, `point-shown` for each new point of another's stroke already
 /// shown in an earlier frame (so a stroke's first message, and a join's
 /// 250,000 points, log none) and `board` with the strokes and points (NFR-2).
+/// Spec 003 (plan D9): `erased-shown` for each identity the previous frame
+/// showed and this one does not (NFR-1, NFR-4); point counts keyed by identity.
 void _logBoard(ValueListenable<Board> board) {
   final own = <int, int>{}; // local id -> points logged
-  var shown = <int>[]; // numbered strokes' point counts at the last frame
+  var shown = <int, int>{}; // identity -> points at the last frame
   var scheduled = false;
   void logPoints(String kind, List<double> ps, int from) {
     for (var i = from; i < ps.length; i += 2) {
@@ -188,12 +214,16 @@ void _logBoard(ValueListenable<Board> board) {
       scheduled = false;
       final b = board.value;
       final numbered = b.strokes.where((s) => s.number != null).toList();
+      final ids = {for (final s in numbered) s.number!};
+      for (final id in shown.keys) {
+        if (!ids.contains(id)) _log('erased-shown', '$id');
+      }
       for (final s in numbered) {
-        if (s.local == null && s.number! < shown.length) {
-          logPoints('point-shown', s.points, shown[s.number!]);
+        if (s.local == null && shown.containsKey(s.number)) {
+          logPoints('point-shown', s.points, shown[s.number]!);
         }
       }
-      shown = [for (final s in numbered) s.points.length];
+      shown = {for (final s in numbered) s.number!: s.points.length};
       final points = b.strokes.fold(0, (n, s) => n + s.points.length ~/ 2);
       _log('board', '${strokeCount(b)} $points');
       final frameStart =

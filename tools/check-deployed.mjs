@@ -7,6 +7,7 @@
 // happen by design (a socket only reaches the room it joined, plan "Removal timing").
 // Spec 002 (002 plan D12): the server's stroke FRs in a second fresh room, printed `002 FR-x`.
 // FR-17 (showing received points) is the client's: measured by measure.mjs (002 NFR-1).
+// Spec 003 (003 plan D10): the server's erase FRs in fresh rooms, printed `003 FR-x`.
 import { randomBytes } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 
@@ -211,6 +212,7 @@ async function main(base) {
   });
 
   await strokes(roomUrl(newRoomId()));
+  await erases(roomUrl);
 }
 
 const start = (color, width, x, y) => ({ type: "start", color, width, points: [x, y] });
@@ -421,6 +423,211 @@ async function strokes(url) {
     again.ws.close(1000);
     assert(again.color === 0 && again.got.length === 0, `rejoin got color ${again.color} and ${show(again.got)}`);
     return "strokes stayed while the room existed (FR-19, FR-20 joiners); after everyone left the 500-stroke room, a rejoin got only welcome";
+  });
+}
+
+// Spec 003 (003 plan D10). Fresh rooms; each check waits for every intended
+// receiver and starts with empty inboxes (as the spec 001 and 002 checks do).
+async function erases(roomUrl) {
+  const room = () => roomUrl(newRoomId());
+  const drain = (ps) => ps.forEach((p) => (p.got.length = 0));
+  const others = (p, ps) => ps.filter((q) => q !== p && q.ws.readyState === WebSocket.OPEN);
+  const expectGot = async (pairs) => {
+    for (const [p, want] of pairs) await p.until(() => p.got.length >= want.length, `${want.length} messages at color ${p.color}`);
+    await sleep(QUIET_MS);
+    for (const [p, want] of pairs) assert(isDeepStrictEqual(p.got, want), `color ${p.color} got ${show(p.got)}`);
+  };
+  const closeAll = async (ps) => {
+    for (const p of ps) p.ws.close(1000);
+    await Promise.all(ps.map((p) => p.until(() => p.closed, "close")));
+  };
+
+  await check("003 FR-14", async () => {
+    const url = room();
+    const a = await join(url);
+    const b = await join(url);
+    a.send(start(3, 4, 100, 100));
+    a.send({ type: "end" });
+    await expectGot([
+      [a, [{ type: "accepted", stroke: 0 }]],
+      [b, [{ type: "start", stroke: 0, color: 3, width: 4, points: [100, 100] }, { type: "end", stroke: 0 }]],
+    ]);
+    drain([a, b]);
+    b.send({ type: "erase", strokes: [0] });
+    await expectGot([[a, [{ type: "erase", strokes: [0] }]], [b, []]]);
+    const c = await join(url);
+    await expectGot([[c, []]]);
+    await closeAll([a, b, c]);
+    return "an erase of a finished stroke reached the other tab as erase [0], nothing went back to the eraser, and a new joiner did not get the stroke";
+  });
+
+  await check("003 FR-15", async () => {
+    const url = room();
+    const a = await join(url);
+    const b = await join(url);
+    a.send(start(5, 2, 110, 110));
+    a.send({ type: "end" });
+    await b.until(() => b.got.length >= 2, "start and end");
+    await a.until(() => a.got.length >= 1, "accepted");
+    drain([a, b]);
+    b.send({ type: "erase", strokes: [0] });
+    await a.until(() => a.got.length >= 1, "erase");
+    const c = await join(url);
+    await sleep(QUIET_MS);
+    assert(isDeepStrictEqual(c.got, []), `a new joiner got ${show(c.got)}`);
+    const d = await join(url); // the "reload" is a fresh join
+    await sleep(QUIET_MS);
+    assert(isDeepStrictEqual(d.got, []), `a reloading joiner got ${show(d.got)}`);
+    await closeAll([a, b, c, d]);
+    return "after an erase, neither a new joiner nor a reloading one got the erased stroke back";
+  });
+
+  await check("003 FR-17", async () => {
+    const url = room();
+    const a = await join(url);
+    const b = await join(url);
+    a.send(start(1, 4, 10, 10)); // stroke 0, finished
+    a.send({ type: "end" });
+    b.send(start(5, 2, 200, 200)); // stroke 1, in progress
+    await b.until(() => b.got.some((m) => m.type === "accepted" && m.stroke === 1), "b's accepted");
+    await a.until(() => a.got.some((m) => m.type === "start" && m.stroke === 1), "b's start");
+    drain([a, b]);
+    b.send({ type: "erase", strokes: [0, 1, 500, 9007199254740991] }); // present, in progress, never given
+    await expectGot([[a, [{ type: "erase", strokes: [0] }]], [b, []]]);
+    assert(!b.closed && b.ws.readyState === WebSocket.OPEN, "the eraser's connection was closed");
+    const c = await join(url);
+    await expectGot([[c, [{ type: "start", stroke: 1, color: 5, width: 2, points: [200, 200] }]]]);
+    await closeAll([a, b, c]);
+    return "an erase naming a present, an in-progress and two never-given strokes removed and forwarded only the present one, sent nothing back, kept the eraser open and left the in-progress stroke for a joiner";
+  });
+
+  await check("003 FR-20", async () => {
+    const url = room();
+    const a = await join(url);
+    const b = await join(url);
+    const bad = [
+      "not json",
+      "[]",
+      '{"type":"erase"}',
+      '{"type":"erase","strokes":[]}',
+      '{"type":"erase","strokes":[0,0]}',
+      '{"type":"erase","strokes":[-1]}',
+      '{"type":"erase","strokes":[1.5]}',
+      '{"type":"erase","strokes":["1"]}',
+      '{"type":"erase","strokes":[9007199254740992]}',
+      '{"type":"erase","strokes":[null]}',
+      '{"type":"erase","strokes":[0],"stroke":0}',
+      '{"type":"erase","strokes":[0,1,2,3,4,5,6,7,8,9,10]}',
+      '{"type":"erase","strokes":0}',
+      '{"type":"erase","strokes":[0]}' + " ".repeat(1100), // valid JSON, over 1024 bytes
+    ];
+    for (const m of bad) a.send(m);
+    a.ws.send(new Uint8Array([123, 125]));
+    await sleep(QUIET_MS);
+    assert(isDeepStrictEqual(b.got, []), `the other got ${show(b.got)}`);
+    assert(isDeepStrictEqual(a.got, []), `the sender got ${show(a.got)}`);
+    assert(!a.closed && a.ws.readyState === WebSocket.OPEN, "the sender's connection was closed");
+    a.send(start(2, 2, 50, 50));
+    a.send({ type: "end" });
+    await expectGot([
+      [a, [{ type: "accepted", stroke: 0 }]],
+      [b, [{ type: "start", stroke: 0, color: 2, width: 2, points: [50, 50] }, { type: "end", stroke: 0 }]],
+    ]);
+    drain([a, b]);
+    a.send({ type: "erase", strokes: [0] });
+    await expectGot([[a, []], [b, [{ type: "erase", strokes: [0] }]]]);
+    await closeAll([a, b]);
+    return `${bad.length + 1} invalid erase messages (malformed, empty, duplicate, out of range, extra keys, 11 identities, over 1024 bytes, binary) were discarded with nothing sent back and the sender open; its next valid erase reached the other`;
+  });
+
+  await check("003 FR-21", async () => {
+    const url = room();
+    const a = await join(url);
+    const b = await join(url);
+    a.send(start(4, 8, 300, 300));
+    a.send({ type: "end" });
+    await expectGot([
+      [a, [{ type: "accepted", stroke: 0 }]],
+      [b, [{ type: "start", stroke: 0, color: 4, width: 8, points: [300, 300] }, { type: "end", stroke: 0 }]],
+    ]);
+    drain([a, b]);
+    await sleep(1100); // the rate window slides past the start and end
+    for (let i = 0; i < 30; i++) a.send({ type: "erase", strokes: [1000 + i] }); // accepted, remove nothing
+    await sleep(200);
+    a.send({ type: "erase", strokes: [0] }); // the 31st within 1 s: rejected, not applied
+    await a.until(() => a.closed, "the sender's connection to be closed");
+    await sleep(QUIET_MS);
+    const want = [{ type: "hide", color: a.color }];
+    assert(isDeepStrictEqual(b.got, want), `the other got ${show(b.got)}, expected only ${show(want)} (no erase)`);
+    const c = await join(url);
+    await expectGot([[c, [{ type: "start", stroke: 0, color: 4, width: 8, points: [300, 300] }, { type: "end", stroke: 0 }]]]);
+    await closeAll([b, c]);
+    return "30 erase messages that removed nothing counted toward FR-27; the 31st (naming stroke 0) was rejected, not applied, the others kept the stroke and the sender's connection was closed";
+  });
+
+  await check("003 FR-29", async () => {
+    const url = room();
+    const a = await join(url);
+    const b = await join(url);
+    a.send(start(1, 4, 10, 10));
+    a.send({ type: "end" });
+    await a.until(() => a.got.some((m) => m.type === "accepted" && m.stroke === 0), "accepted 0");
+    drain([a, b]);
+    b.send({ type: "erase", strokes: [0] });
+    await a.until(() => a.got.length >= 1, "erase 0");
+    drain([a, b]);
+    a.send(start(1, 4, 20, 20));
+    a.send({ type: "end" });
+    await a.until(() => a.got.some((m) => m.type === "accepted"), "accepted of the next stroke");
+    const next = a.got.find((m) => m.type === "accepted").stroke;
+    assert(next === 1, `the next stroke got identity ${next}, expected 1 (0 was erased and must not be reused)`);
+    drain([a, b]);
+    b.send({ type: "erase", strokes: [0] }); // already erased: removes nothing, never another stroke
+    await sleep(QUIET_MS);
+    assert(isDeepStrictEqual(a.got, []), `the repeated erase was applied: ${show(a.got)}`);
+    assert(!b.closed && b.ws.readyState === WebSocket.OPEN, "the eraser's connection was closed");
+    const c = await join(url);
+    await expectGot([[c, [{ type: "start", stroke: 1, color: 1, width: 4, points: [20, 20] }, { type: "end", stroke: 1 }]]]);
+    await closeAll([a, b, c]);
+    return "stroke 0 was erased; the next accepted stroke got the never-reused identity 1, and a repeated erase naming 0 removed nothing and left the eraser's connection open";
+  });
+
+  await check("003 FR-18", async () => {
+    const url = room();
+    const a = await join(url);
+    const b = await join(url);
+    const fillers = [];
+    for (let k = 0; k < 8; k++) fillers.push(await join(url));
+    const ps = [a, b, ...fillers];
+    await Promise.all(
+      fillers.map(async (f, k) => {
+        f.mine = 0;
+        for (let i = k; i < 500; i += 8, f.mine++) {
+          f.send(start(k, 2, 10, 10 + k));
+          await sleep(50);
+          f.send({ type: "end" });
+          await sleep(50);
+        }
+      }),
+    );
+    for (const f of fillers) {
+      await f.until(() => f.got.filter((m) => m.type === "accepted").length === f.mine || f.closed, "the fillers' accepted");
+      assert(!f.closed && !f.got.some((m) => m.type === "refused"), `filler color ${f.color} closed or refused`);
+    }
+    await sleep(QUIET_MS); // the last forwarded messages arrive everywhere
+    drain(ps);
+    a.send(start(1, 4, 1, 1));
+    await expectGot([[a, [{ type: "refused" }]], ...others(a, ps).map((p) => [p, []])]);
+    drain(ps);
+    b.send({ type: "erase", strokes: [0] });
+    const gone = [{ type: "erase", strokes: [0] }];
+    await expectGot([...others(b, ps).map((p) => [p, gone]), [b, []]]);
+    drain(ps);
+    a.send(start(1, 4, 2, 2));
+    const started = { type: "start", stroke: 500, color: 1, width: 4, points: [2, 2] };
+    await expectGot([[a, [{ type: "accepted", stroke: 500 }]], ...others(a, ps).map((p) => [p, [started]])]);
+    await closeAll(ps);
+    return "a room filled to 500 one-point strokes refused a start; erasing one sent erase [0] to the others and freed a place, so the next start was accepted with the never-reused identity 500";
   });
 }
 

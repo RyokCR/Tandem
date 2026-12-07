@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { JOIN_MAX_MS, formatBreakdown, joinBreakdown, matchLatencies, median, parseLine, percentile, strokeMessages } from "./measure.mjs";
+import { JOIN_MAX_MS, formatBreakdown, gridCenter, gridStrokeMessages, joinBreakdown, matchByStroke, matchLatencies, median, parseLine, percentile, strokeMessages } from "./measure.mjs";
 
 describe("parseLine", () => {
   it("reads the three tandem: kinds", () => {
@@ -11,6 +11,10 @@ describe("parseLine", () => {
     expect(parseLine("tandem:point 1000.5 50.0 300.5")).toEqual({ kind: "point", t: 1000.5, x: 50, y: 300.5 });
     expect(parseLine("tandem:point-shown 1020.0 50.0 300.5")).toEqual({ kind: "point-shown", t: 1020, x: 50, y: 300.5 });
     expect(parseLine("tandem:board 1100.0 500 250000")).toEqual({ kind: "board", t: 1100, strokes: 500, points: 250000 });
+  });
+  it("reads the spec 003 kinds: erase, erased-shown", () => {
+    expect(parseLine("tandem:erase 1000.5 7")).toEqual({ kind: "erase", t: 1000.5, identity: 7 });
+    expect(parseLine("tandem:erased-shown 1020.0 9007199254740991")).toEqual({ kind: "erased-shown", t: 1020, identity: 9007199254740991 });
   });
   it("reads the NFR-2 diagnosis kinds: ws-open, welcome, join", () => {
     expect(parseLine("tandem:ws-open 1000.5")).toEqual({ kind: "ws-open", t: 1000.5 });
@@ -43,6 +47,14 @@ describe("parseLine", () => {
       "tandem:join 1 2 3",
       "tandem:join 1 2 3 4 5 6 x",
       "tandem:join 1 2 3 4 5 6 7 8",
+      "tandem:erase 1",
+      "tandem:erase 1 2 3",
+      "tandem:erase 1 x",
+      "tandem:erase 1 1.5",
+      "tandem:erase 1 -1",
+      "tandem:erased-shown 1",
+      "tandem:erased-shown 1 2 3",
+      "tandem:erased-shown x 2",
     ]) {
       expect(parseLine(s)).toBeNull();
     }
@@ -190,6 +202,140 @@ describe("strokeMessages", () => {
   it("is the same for the same stroke and differs between strokes", () => {
     expect(strokeMessages(5, 500)).toEqual(strokeMessages(5, 500));
     expect(strokeMessages(5, 500)).not.toEqual(strokeMessages(6, 500));
+  });
+});
+
+describe("matchByStroke", () => {
+  const erase = (t, identity) => ({ kind: "erase", t, identity });
+  const shown = (t, identity) => ({ kind: "erased-shown", t, identity });
+
+  it("gives each erase line the time to the first erased-shown line with the same identity at or after it", () => {
+    expect(
+      matchByStroke(
+        [erase(0, 3), erase(10, 4), erase(20, 5)],
+        [shown(30, 5), shown(40, 3), shown(50, 4), shown(60, 3)],
+      ),
+    ).toEqual([40, 40, 10]); // id 3: shown(40), not the later shown(60); id 4: 50 - 10
+  });
+  it("skips erase lines whose identity is never shown at or after them", () => {
+    expect(matchByStroke([erase(50, 1), erase(10, 2)], [shown(20, 2), shown(5, 1)])).toEqual([10]);
+  });
+  it("without an erase line, gives nothing", () => {
+    expect(matchByStroke([], [shown(10, 0)])).toEqual([]);
+  });
+});
+
+describe("gridCenter", () => {
+  it("gives the centre of stroke i's cell in a 25 x 20 grid of 48 x 32 cells from (20, 20)", () => {
+    expect(gridCenter(0)).toEqual({ x: 44, y: 36 });
+    expect(gridCenter(24)).toEqual({ x: 1196, y: 36 });
+    expect(gridCenter(25)).toEqual({ x: 44, y: 68 });
+    expect(gridCenter(499)).toEqual({ x: 1196, y: 644 });
+  });
+});
+
+describe("gridStrokeMessages", () => {
+  const parsed = (i) => gridStrokeMessages(i).map((m) => JSON.parse(m));
+  const points = (i) => parsed(i).flatMap((m) => m.points ?? []);
+  const pairs = (i) => {
+    const ps = points(i);
+    return Array.from({ length: ps.length / 2 }, (_, j) => [ps[2 * j], ps[2 * j + 1]]);
+  };
+
+  it("is one start with the first point, points messages of at most 10 points, one end, 500 points", () => {
+    for (const i of [0, 7, 499]) {
+      const ms = parsed(i);
+      expect(ms.length).toBe(52); // 1 + ceil(999 / 20) + 1
+      expect(Object.keys(ms[0]).sort()).toEqual(["color", "points", "type", "width"]);
+      expect(ms[0].type).toBe("start");
+      expect(ms[0].points.length).toBe(2);
+      expect(Number.isInteger(ms[0].color) && ms[0].color >= 0 && ms[0].color <= 9).toBe(true);
+      expect([2, 4, 8]).toContain(ms[0].width);
+      expect(ms.at(-1)).toEqual({ type: "end" });
+      for (const m of ms.slice(1, -1)) {
+        expect(Object.keys(m).sort()).toEqual(["points", "type"]);
+        expect(m.type).toBe("points");
+        expect(m.points.length % 2).toBe(0);
+        expect(m.points.length).toBeGreaterThan(0);
+        expect(m.points.length).toBeLessThanOrEqual(20);
+      }
+      expect(ms.flatMap((m) => m.points ?? []).length).toBe(1000);
+    }
+  });
+
+  it("draws a one-decimal 32 x 16 px spiral inside each cell, with no repeated point and no turn sharper than 45 degrees", () => {
+    const bad = [];
+    let maxTurn = 0;
+    for (let i = 0; i < 500 && bad.length === 0; i++) {
+      const c = gridCenter(i);
+      const ps = pairs(i);
+      if (ps.length !== 500) bad.push(`stroke ${i}: ${ps.length} points`);
+      for (let j = 0; j < ps.length && bad.length === 0; j++) {
+        const [x, y] = ps[j];
+        if (Math.round(x * 10) / 10 !== x || Math.round(y * 10) / 10 !== y) bad.push(`stroke ${i} point ${j}: not one decimal`);
+        if (x < c.x - 16 || x > c.x + 16 || y < c.y - 8 || y > c.y + 8) bad.push(`stroke ${i} point ${j}: outside its 32 x 16 box`);
+        if (j > 0 && x === ps[j - 1][0] && y === ps[j - 1][1]) bad.push(`stroke ${i} point ${j}: repeated`);
+        if (j > 1) {
+          const a1 = Math.atan2(ps[j - 1][1] - ps[j - 2][1], ps[j - 1][0] - ps[j - 2][0]);
+          const a2 = Math.atan2(ps[j][1] - ps[j - 1][1], ps[j][0] - ps[j - 1][0]);
+          let turn = Math.abs(a2 - a1);
+          if (turn > Math.PI) turn = 2 * Math.PI - turn;
+          maxTurn = Math.max(maxTurn, turn);
+        }
+      }
+    }
+    expect(bad).toEqual([]);
+    expect(maxTurn).toBeLessThanOrEqual(Math.PI / 4);
+  });
+
+  it("keeps every message within 1024 bytes and uses the colors 0..9 and the widths 2, 4, 8", () => {
+    for (let i = 0; i < 500; i += 37) {
+      for (const m of gridStrokeMessages(i)) expect(new TextEncoder().encode(m).length).toBeLessThanOrEqual(1024);
+    }
+    const starts = Array.from({ length: 500 }, (_, i) => parsed(i)[0]);
+    expect([...new Set(starts.map((m) => m.color))].sort((x, y) => x - y)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    expect([...new Set(starts.map((m) => m.width))].sort((x, y) => x - y)).toEqual([2, 4, 8]);
+  });
+
+  it("leaves every other target's box more than 16 px from each centre, its own stroke within 12 + width / 2 of it, and every stroke's bounds inside its cell", () => {
+    const boxes = [];
+    for (let i = 0; i < 500; i++) {
+      let l = Infinity, t = Infinity, r = -Infinity, b = -Infinity;
+      for (const [x, y] of pairs(i)) {
+        l = Math.min(l, x);
+        t = Math.min(t, y);
+        r = Math.max(r, x);
+        b = Math.max(b, y);
+      }
+      boxes.push({ l, t, r, b });
+    }
+    const fromBox = (p, b) => Math.hypot(Math.max(b.l - p.x, 0, p.x - b.r), Math.max(b.t - p.y, 0, p.y - b.b));
+    const bad = [];
+    let minClearance = Infinity;
+    for (let i = 0; i < 500 && bad.length === 0; i++) {
+      const c = gridCenter(i);
+      const width = [2, 4, 8][i % 3];
+      // Its own stroke is reachable by a Medium (12) press at the centre.
+      const own = Math.min(...pairs(i).map(([x, y]) => Math.hypot(x - c.x, y - c.y)));
+      if (own > 12 + width / 2) bad.push(`stroke ${i}: own stroke ${own.toFixed(1)} px from the centre`);
+      // Its bounds (+ width / 2) stay inside its 48 x 32 px cell (D7).
+      if (boxes[i].l - width / 2 < c.x - 24 || boxes[i].r + width / 2 > c.x + 24) bad.push(`stroke ${i}: bounds cross its cell horizontally`);
+      if (boxes[i].t - width / 2 < c.y - 16 || boxes[i].b + width / 2 > c.y + 16) bad.push(`stroke ${i}: bounds cross its cell vertically`);
+      // No other stroke's points come within a Medium's reach (12 + width / 2 <= 16).
+      for (let j = 0; j < 500; j++) {
+        if (j === i) continue;
+        const d = fromBox(c, boxes[j]);
+        minClearance = Math.min(minClearance, d);
+        if (d <= 16) bad.push(`stroke ${i}: stroke ${j} is ${d.toFixed(1)} px from the centre`);
+      }
+    }
+    expect(bad).toEqual([]);
+    expect(minClearance).toBeGreaterThan(16);
+  });
+
+  it("is the same for the same stroke and differs between strokes", () => {
+    expect(gridStrokeMessages(5)).toEqual(gridStrokeMessages(5));
+    expect(gridStrokeMessages(5)).not.toEqual(gridStrokeMessages(6));
   });
 });
 

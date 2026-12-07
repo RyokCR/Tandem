@@ -1,7 +1,8 @@
-// Spec 001 NFR-1 and NFR-2 (001 plan D15) and spec 002 NFR-1, NFR-2 and NFR-4
-// (002 plan D10, D11): drives the installed Chrome with playwright-core
-// (downloads no browsers) against a base URL, reading the app's `?measure`
-// console lines; seeds the full room over raw WebSockets. Exit 1 on any FAIL.
+// Spec 001 NFR-1 and NFR-2 (001 plan D15), spec 002 NFR-1, NFR-2 and NFR-4
+// (002 plan D10, D11) and spec 003 NFR-1 and NFR-4 (003 plan D9, D11): drives
+// the installed Chrome with playwright-core (downloads no browsers) against a
+// base URL, reading the app's `?measure` console lines; seeds the full rooms
+// over raw WebSockets. Exit 1 on any FAIL.
 //   node tools/measure.mjs http://localhost:8787
 // MEASURE_CHROME_ARGS (space-separated, e.g. "--disable-gpu") adds Chrome flags,
 // to reproduce the runner's rendering locally (spec 002 T10 diagnosis).
@@ -10,6 +11,7 @@ import { pathToFileURL } from "node:url";
 
 // `tandem:sent <t> <x> <y>`, `tandem:shown <t> <x> <y>`, `tandem:status <t> <name>`;
 // spec 002: `tandem:point <t> <x> <y>`, `tandem:point-shown <t> <x> <y>`, `tandem:board <t> <strokes> <points>`;
+// spec 003: `tandem:erase <t> <identity>`, `tandem:erased-shown <t> <identity>`;
 // NFR-2 diagnosis: `tandem:ws-open <t>`, `tandem:welcome <t>`,
 // `tandem:join <t> <msgs> <first> <last> <handleMs> <frames> <frameMs>`;
 // t = performance.timeOrigin + performance.now() in the tab, in ms.
@@ -21,6 +23,9 @@ export function parseLine(text) {
   const numeric = (n) => rest.length === n && nums.every(Number.isFinite);
   const [x, y] = nums;
   if (["sent", "shown", "point", "point-shown"].includes(kind) && numeric(2)) return { kind, t: Number(t), x, y };
+  if (["erase", "erased-shown"].includes(kind) && rest.length === 1 && Number.isSafeInteger(nums[0]) && nums[0] >= 0) {
+    return { kind, t: Number(t), identity: nums[0] };
+  }
   if (kind === "board" && numeric(2)) return { kind, t: Number(t), strokes: x, points: y };
   if (kind === "status" && rest.length === 1) return { kind, t: Number(t), status: rest[0] };
   if (["ws-open", "welcome"].includes(kind) && rest.length === 0) return { kind, t: Number(t) };
@@ -66,6 +71,17 @@ export function matchLatencies(sent, shown) {
   return out; // ponytail: O(shown × sent), fine for a few hundred lines
 }
 
+/** For each `erase` line, the time to the first `erased-shown` line with the same
+ *  identity at or after it (003 NFR-1, NFR-4, D9); identities never shown are skipped. */
+export function matchByStroke(from, to) {
+  const out = [];
+  for (const f of from) {
+    const m = to.find((s) => s.t >= f.t && s.identity === f.identity);
+    if (m) out.push(m.t - f.t);
+  }
+  return out; // ponytail: O(from × to), fine for a few hundred lines
+}
+
 /** Nearest-rank percentile. */
 export function percentile(values, p) {
   const v = [...values].sort((a, b) => a - b);
@@ -78,6 +94,42 @@ const round1 = (v) => Math.round(v * 10) / 10; // the client's 0.1 px points (00
 export function strokeMessages(i, pointsPerStroke) {
   const ps = [];
   for (let j = 0; j < pointsPerStroke; j++) ps.push(round1(20 + ((i * 37 + j * 2.3) % 1200)), round1(20 + ((i * 13 + j * 1.7) % 600)));
+  const out = [JSON.stringify({ type: "start", color: i % 10, width: [2, 4, 8][i % 3], points: ps.slice(0, 2) })];
+  for (let k = 2; k < ps.length; k += 20) out.push(JSON.stringify({ type: "points", points: ps.slice(k, k + 20) }));
+  out.push('{"type":"end"}');
+  return out;
+}
+
+const GRID_COLUMNS = 25;
+const GRID_LEFT = 20;
+const GRID_TOP = 20;
+const GRID_CELL_W = 48;
+const GRID_CELL_H = 32;
+
+/** Centre of seeded grid stroke `i`'s cell: 25 x 20 cells of 48 x 32 px from
+ *  board position (20, 20) (003 D9, D11). */
+export function gridCenter(i) {
+  return {
+    x: GRID_LEFT + (i % GRID_COLUMNS) * GRID_CELL_W + GRID_CELL_W / 2,
+    y: GRID_TOP + Math.floor(i / GRID_COLUMNS) * GRID_CELL_H + GRID_CELL_H / 2,
+  };
+}
+
+/** Client messages of seeded grid stroke `i` (003 D9, D11): a 500-point
+ *  elliptical spiral of 5 laps inside its 32 x 16 px box, so a Medium press at
+ *  `gridCenter(i)` removes only this stroke. Same shape as 002's seeding:
+ *  `start` with the first point, `points` of at most 10 points, `end`. */
+export function gridStrokeMessages(i) {
+  const { x: cx, y: cy } = gridCenter(i);
+  const ps = [];
+  for (let j = 0; j < STROKE_POINTS; j++) {
+    const s = j / (STROKE_POINTS - 1);
+    const theta = (2 * Math.PI * j) / 100;
+    ps.push(
+      round1(cx + (16 - 8 * s) * Math.cos(theta)),
+      round1(cy + (8 - 4 * s) * Math.sin(theta)),
+    );
+  }
   const out = [JSON.stringify({ type: "start", color: i % 10, width: [2, 4, 8][i % 3], points: ps.slice(0, 2) })];
   for (let k = 2; k < ps.length; k += 20) out.push(JSON.stringify({ type: "points", points: ps.slice(k, k + 20) }));
   out.push('{"type":"end"}');
@@ -114,6 +166,7 @@ async function main(base) {
     await loads(browser, base);
     await strokeLatency(browser, base);
     await fullRoom(browser, base);
+    await eraseRun(browser, base);
   } finally {
     await browser.close();
   }
@@ -257,9 +310,11 @@ async function seeder(wsUrl) {
   return s;
 }
 
-// Fills a new room with STROKES strokes of STROKE_POINTS points over SEEDERS sockets,
-// each sending at most one message every SEED_GAP_MS (never bunched: the gap follows each send).
-async function seed(base, id) {
+// Fills a new room with STROKES strokes over SEEDERS sockets, each stroke's
+// messages from [generator] (002's `strokeMessages` or 003's `gridStrokeMessages`),
+// each socket sending at most one message every SEED_GAP_MS (never bunched: the
+// gap follows each send). [label] is 002 or 003 in the log line.
+async function seed(base, id, label, generator) {
   const ws = new URL(base);
   ws.protocol = ws.protocol === "https:" ? "wss:" : "ws:";
   const wsUrl = new URL(`/ws/${id}`, ws).href;
@@ -269,7 +324,7 @@ async function seed(base, id) {
   await Promise.all(
     seeders.map(async (s, k) => {
       const mine = [];
-      for (let i = k; i < STROKES; i += SEEDERS) mine.push(...strokeMessages(i, STROKE_POINTS));
+      for (let i = k; i < STROKES; i += SEEDERS) mine.push(...generator(i));
       for (const m of mine) {
         if (s.closed) break;
         s.ws.send(m);
@@ -289,7 +344,7 @@ async function seed(base, id) {
     if (Date.now() > end) throw new Error(`002 seeding: accepted ${seeders.map((s) => `${s.accepted}/${s.strokes}`).join(" ")}`);
   }
   const messages = seeders.reduce((n, s) => n + s.sent, 0);
-  console.log(`002 seeding ${wsUrl}: ${STROKES} strokes of ${STROKE_POINTS} points, ${messages} messages over ${SEEDERS} sockets in ${((performance.now() - t0) / 1000).toFixed(1)} s`);
+  console.log(`${label} seeding ${wsUrl}: ${STROKES} strokes of ${STROKE_POINTS} points, ${messages} messages over ${SEEDERS} sockets in ${((performance.now() - t0) / 1000).toFixed(1)} s`);
   return seeders;
 }
 
@@ -329,7 +384,7 @@ async function rawJoin(wsUrl) {
 async function fullRoom(browser, base) {
   const id = roomId();
   const url = roomLink(base, id);
-  const seeders = await seed(base, id);
+  const seeders = await seed(base, id, "002", (i) => strokeMessages(i, STROKE_POINTS));
   try {
     for (const s of seeders.slice(1)) s.ws.close(1000); // one stays, so the room exists
     // NFR-2: a tab joining the full room, from its Connected frame to the frame showing every point.
@@ -367,6 +422,104 @@ async function fullRoom(browser, base) {
     await close();
   } finally {
     for (const s of seeders) s.ws.close();
+  }
+}
+
+const ERASE_PRESSES = 120; // 003 NFR-1, NFR-4: over at least 100 erased strokes (Q19)
+const ERASE_GAP_MS = 150; // at least 100 ms between presses (NFR-1), plus log time
+// The eraser control's centre in board coordinates: the 14th 40 px control of
+// the toolbar at its 8 px inset (003 D8, Interface; T8).
+const ERASER_CONTROL = { x: 8 + 13 * 40 + 20, y: 8 + 20 };
+
+function eraseLatency(label, url, what, from, to, limit) {
+  const ms = matchByStroke(from, to);
+  const p95 = ms.length ? percentile(ms, 95) : Infinity;
+  const ok = ms.length >= 100 && p95 <= limit;
+  console.log(`${label} ${url}`);
+  console.log(`  ${what} matched: ${ms.length} (erase ${from.length}, erased-shown ${to.length})`);
+  if (ms.length) console.log(`  p50 ${percentile(ms, 50).toFixed(1)} ms, p95 ${p95.toFixed(1)} ms, max ${Math.max(...ms).toFixed(1)} ms`);
+  console.log(`  ${ok ? "PASS" : "FAIL"} (target: p95 <= ${limit} ms over >= 100 ${what})`);
+  if (!ok) process.exitCode = 1;
+}
+
+// Spec 003 NFR-1 and NFR-4 (plan D9, D11, Q2(a)): a second 500 x 500 room whose
+// strokes are separate grid cells. Joining the full grid room took 9.0 s here
+// against 002's 1.5 s median (D11's twice-002 limit) on 2026-12-06, so by Q2's
+// answer the two tabs (their own windows) join the empty room first, as T7's
+// probe did, and receive the strokes as they are seeded; the seeders leave,
+// then a Medium press at 120 cell centres in grid rows 3-7, at least 150 ms
+// apart. Each press must log exactly one `erase`; NFR-1 is the other tab's
+// `erased-shown`, NFR-4 the erasing tab's.
+async function eraseRun(browser, base) {
+  const id = roomId();
+  const url = roomLink(base, id);
+  const contexts = [await browser.newContext(), await browser.newContext()];
+  let seeders = []; // the room's seeders; closed in the finally too on an early return
+  const fail = (msg) => {
+    console.log(`FAIL 003: ${msg}`);
+    process.exitCode = 1;
+  };
+  try {
+    const tabs = [];
+    for (const name of ["A", "B"]) {
+      const tab = await open(contexts[tabs.length], url);
+      tabs.push(tab);
+      const s = await status(tab.lines, 30_000);
+      if (s?.status !== "connected") {
+        fail(`tab ${name} ${s?.status ?? "timeout"} while joining the empty grid room`);
+        return;
+      }
+    }
+    seeders = await seed(base, id, "003", gridStrokeMessages);
+    for (const s of seeders) s.ws.close(1000);
+    await sleep(1500); // the seeders' leaves reach both tabs; only A and B remain
+    for (const [name, tab] of [["A", tabs[0]], ["B", tabs[1]]]) {
+      const f = await full(tab.lines, 30_000);
+      if (!f) {
+        const last = tab.lines.findLast((l) => l.kind === "board");
+        fail(
+          `tab ${name} did not show the seeded grid board within 30 s ` +
+            `(last board line ${last ? `${last.strokes} strokes, ${last.points} points` : "none"})`,
+        );
+        return;
+      }
+    }
+    const [a, b] = tabs;
+    await a.page.bringToFront();
+
+    // The board's offset from the window, from a known screen position's `sent` line.
+    const before = a.lines.length;
+    await a.page.mouse.move(300, 300);
+    const sent = await waitFor(a.lines, (l, i) => i >= before && l.kind === "sent", 5000);
+    if (!sent) {
+      fail("no sent line after moving the mouse over the board, so the board offset is unknown");
+      return;
+    }
+    const ox = 300 - sent.x;
+    const oy = 300 - sent.y;
+
+    await a.page.mouse.click(ERASER_CONTROL.x + ox, ERASER_CONTROL.y + oy); // selects the eraser
+    await sleep(200);
+    const erases = () => a.lines.filter((l) => l.kind === "erase");
+    const targets = Array.from({ length: ERASE_PRESSES }, (_, k) => 3 * GRID_COLUMNS + k); // rows 3-7
+    for (const i of targets) {
+      const c = gridCenter(i);
+      const n = erases().length;
+      await a.page.mouse.click(c.x + ox, c.y + oy);
+      await sleep(ERASE_GAP_MS);
+      const got = erases().length - n;
+      if (got !== 1) {
+        fail(`the press on grid stroke ${i} (row ${Math.floor(i / GRID_COLUMNS)}) logged ${got} erase lines, expected exactly 1`);
+        return;
+      }
+    }
+    await sleep(1500); // trailing erased-shown lines
+    const from = erases();
+    eraseLatency("003 NFR-1", url, "removals", from, b.lines.filter((l) => l.kind === "erased-shown"), 250);
+    eraseLatency("003 NFR-4", url, "own-board removals", from, a.lines.filter((l) => l.kind === "erased-shown"), 100);
+  } finally {
+    for (const s of seeders) s.ws.close();
+    await Promise.all(contexts.map((c) => c.close()));
   }
 }
 
