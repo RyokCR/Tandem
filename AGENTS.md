@@ -4,7 +4,7 @@ A collaborative whiteboard: users share a canvas, draw on it, and see each other
 
 ## Status
 
-Spec 001 (walking skeleton: shared room with live cursors) implemented, validated and deployed at https://tandem.ryokwr.workers.dev. Spec 002 (freehand strokes with colors) implemented, validated, deployed and merged to `main`. Spec 003 (eraser) in progress on branch `spec/003-eraser`: T1–T8 done, T9 next. The SDD tooling is shared by Claude Code and OpenCode: the procedure lives in `.claude/skills/`, Claude Code's entry points stay in `.claude/`, and OpenCode's agents and commands live in `.opencode/`.
+Spec 001 (walking skeleton: shared room with live cursors) implemented, validated and deployed at https://tandem.ryokwr.workers.dev. Spec 002 (freehand strokes with colors) implemented, validated, deployed and merged to `main`. Spec 003 (eraser) implemented on branch `spec/003-eraser`: T1–T10 done, deployed as the live build `4cfcc2ce-…`; awaiting FR-by-FR validation, not yet merged to `main`. The SDD tooling is shared by Claude Code and OpenCode: the procedure lives in `.claude/skills/`, Claude Code's entry points stay in `.claude/`, and OpenCode's agents and commands live in `.opencode/`.
 
 ## How we work
 
