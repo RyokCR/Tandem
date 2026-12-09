@@ -1,5 +1,5 @@
 # Tasks 003 — Eraser
-From spec.md (approved 2026-12-05) and plan.md (approved 2026-12-06, with tasks.md; Q1 answered (a) by the user 2026-12-06: large erases on a crowded board accepted as a known limit, see `MEMORY.md`). Status: T1–T10 done 2026-12-07; next is FR-by-FR validation, then the user merges to `main`
+From spec.md (approved 2026-12-05) and plan.md (approved 2026-12-06, with tasks.md; Q1 answered (a) by the user 2026-12-06: large erases on a crowded board accepted as a known limit, see `MEMORY.md`). Status: done (T1–T10); validated 2026-12-09, APPROVED; the user merges to `main`
 Common check after every task: `flutter analyze`, `flutter test` and `npm test` must all pass, run from the repo root (on this Windows machine: `npm.cmd test`; set `$env:NODE_OPTIONS = "--network-family-autoselection-attempt-timeout=2000"` before any npm/npx command that uses the network, see `MEMORY.md`).
 
 Steps marked **[USER]** need the user (commits, pushes, workflow runs, manual browser checks). The implementer prepares everything else, then stops and asks. Never commit or push without the user's explicit yes for that action. No new file and no new dependency in any task (plan: Files).

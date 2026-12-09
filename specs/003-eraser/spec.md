@@ -1,5 +1,5 @@
 # Spec 003 — Eraser
-Status: approved (2026-12-05)
+Status: implemented (2026-12-09; validated FR by FR, verdict APPROVED; approved 2026-12-05)
 
 ## Context and objective
 Spec 002 (implemented 2026-12-05) lets participants draw freehand strokes that everyone in the room sees. Nothing can remove a stroke yet, so a mistake stays on the board and a room that reaches 500 strokes stays full until it ends. This spec adds an eraser that removes whole strokes: a participant picks the eraser and one of three eraser sizes, presses and drags over strokes, and every stroke the eraser touches disappears from every board in the room. Anyone can erase anyone's finished strokes, and erasing frees room for new strokes.
