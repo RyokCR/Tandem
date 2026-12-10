@@ -9,9 +9,9 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 type Client = Awaited<ReturnType<typeof connect>>;
 
-// A test-side WebSocket that records every message it receives.
-async function connect(roomId: string) {
-  const res = await exports.default.fetch(`http://example.com/ws/${roomId}`, {
+// A test-side WebSocket that records every message it receives. `query`: spec 004's join query.
+async function connect(roomId: string, query = "") {
+  const res = await exports.default.fetch(`http://example.com/ws/${roomId}${query}`, {
     headers: { Upgrade: "websocket" },
   });
   expect(res.status).toBe(101);
@@ -45,8 +45,8 @@ async function connect(roomId: string) {
 }
 
 // Joins and waits for the welcome; returns the client and its color.
-async function join(roomId: string): Promise<Client & { color: number }> {
-  const c = await connect(roomId);
+async function join(roomId: string, query = ""): Promise<Client & { color: number }> {
+  const c = await connect(roomId, query);
   const [welcome] = await c.count(1);
   expect(welcome.type).toBe("welcome");
   return Object.assign(c, { color: welcome.color! });
@@ -782,5 +782,242 @@ describe("Stroke identities when the room ends (spec 003 FR-29)", () => {
       { type: "welcome", color: 0 },
       { type: "accepted", stroke: 0 },
     ]);
+  });
+});
+
+// Spec 004 (T2): keyed joins. A tab key has the room ID format (plan D1).
+const as = (tab: string, conn: number, seen = 0) => `?tab=${tab}&conn=${conn}&seen=${seen}`;
+const READY = { type: "ready" };
+const welcomeOf = (c: Client) => c.received[0];
+
+describe("Keyed joins (spec 004 FR-17, FR-22; plan D1, D3, D5)", () => {
+  it("a keyed welcome carries the room life and the board ends with ready; a keyless join gets neither", async () => {
+    const id = newId();
+    const k = newId();
+    const a = await join(id, as(k, 0));
+    const life = welcomeOf(a).life!;
+    expect(welcomeOf(a)).toEqual({ type: "welcome", color: 0, life });
+    expect(Number.isSafeInteger(life) && life >= 0).toBe(true);
+    a.send(start(1, 1));
+    a.send(END);
+    expect(await a.count(3)).toEqual([welcomeOf(a), READY, { type: "accepted", stroke: 0 }]);
+
+    const b = await join(id);
+    const c = await join(id, as(newId(), 0));
+    expect(await c.count(4)).toEqual([{ type: "welcome", color: 2, life }, ...finished(0, 1), READY]);
+    await sleep(100);
+    expect(b.received).toEqual([{ type: "welcome", color: 1 }, ...finished(0, 1)]);
+  });
+
+  it("conn 1 removes conn 0 before its welcome: the others get end and hide, conn 0 is closed and ignored, conn 1 gets the board and ready with the cut", async () => {
+    const id = newId();
+    const k = newId();
+    const a0 = await join(id, as(k, 0));
+    const b = await join(id);
+    a0.send(start(1, 1));
+    a0.send(pts(2, 2));
+    await b.count(3);
+    const a1 = await join(id, as(k, 1, 1));
+    try {
+      a0.send(pts(9, 9)); // arrives, if at all, after the removal: never applied
+      a0.send(END);
+    } catch {
+      // already closed on this side
+    }
+    await a0.closed();
+    expect(await a1.count(4)).toEqual([
+      { type: "welcome", color: a0.color, life: welcomeOf(a0).life },
+      { type: "start", stroke: 0, color: 0, width: 4, points: [1, 1, 2, 2] },
+      { type: "end", stroke: 0 },
+      { type: "ready", stroke: 0, count: 2 },
+    ]);
+    expect((await b.count(5)).slice(3)).toEqual([
+      { type: "end", stroke: 0 },
+      { type: "hide", color: a0.color },
+    ]);
+    a1.send({ type: "cursor", x: 1, y: 1 });
+    expect((await b.count(6))[5]).toEqual(cursorFrom(a1, 1, 1));
+    await sleep(100);
+    expect(b.received).toHaveLength(6);
+    expect(a1.received).toHaveLength(4);
+    const c = await join(id);
+    expect(await c.count(3)).toEqual([
+      { type: "welcome", color: c.color },
+      { type: "start", stroke: 0, color: 0, width: 4, points: [1, 1, 2, 2] },
+      { type: "end", stroke: 0 },
+    ]);
+  });
+
+  it("the tab's own earlier connection does not count toward the 10; with 10 others the room stays full and keeps everyone (FR-4, FR-5)", async () => {
+    const id = newId();
+    const k = newId();
+    const a0 = await join(id, as(k, 0));
+    const others: Client[] = [];
+    for (let i = 0; i < 9; i++) others.push(await join(id));
+    const a1 = await join(id, as(k, 1));
+    expect(a1.color).toBe(a0.color);
+    await a0.closed();
+    for (const o of others) expect((await o.count(2))[1]).toEqual({ type: "hide", color: a0.color });
+
+    // a1 is live and not earlier than any of these: each sees 10 others.
+    for (const q of [as(k, 0), as(newId(), 2), ""]) {
+      const x = await connect(id, q);
+      expect(await x.count(1), q).toEqual([{ type: "full" }]);
+      await x.closed();
+    }
+    a1.send({ type: "cursor", x: 1, y: 1 });
+    for (const o of others) expect((await o.count(3))[2]).toEqual(cursorFrom(a1, 1, 1));
+    await sleep(100);
+    expect(a1.isClosed).toBe(false);
+    for (const o of others) expect(o.received).toHaveLength(3);
+  });
+
+  it("a late join (conn 0 after conn 1), the same conn again, another key or no key remove nobody (P10)", async () => {
+    const id = newId();
+    const k = newId();
+    const a1 = await join(id, as(k, 1));
+    const b = await join(id, as(newId(), 5));
+    const c = await join(id);
+    const same = await join(id, as(k, 1)); // not earlier than conn 1: equal
+    const late = await join(id, as(k, 0)); // admitted after conn 1: neither is earlier than it
+    const all = [a1, b, c, same, late];
+    expect(all.map((x) => x.color)).toEqual([0, 1, 2, 3, 4]);
+    a1.send({ type: "cursor", x: 1, y: 1 });
+    for (const x of [b, late, same]) expect((await x.count(3))[2]).toEqual(cursorFrom(a1, 1, 1));
+    expect((await c.count(2))[1]).toEqual(cursorFrom(a1, 1, 1));
+    await sleep(100);
+    for (const x of all) {
+      expect(x.isClosed).toBe(false);
+      expect(x.received.filter((m) => m.type === "hide")).toEqual([]);
+    }
+  });
+
+  it("a lone tab's readmission keeps the board and the room life; after everyone leaves a new life starts, identities from 0, nothing replayed", async () => {
+    const id = newId();
+    const k = newId();
+    const a0 = await join(id, as(k, 0));
+    a0.send(start(1, 1));
+    a0.send(END);
+    await a0.count(3); // welcome, ready, accepted(0)
+    const life = welcomeOf(a0).life;
+    const a1 = await join(id, as(k, 1, 1));
+    expect(await a1.count(4)).toEqual([{ type: "welcome", color: 0, life }, ...finished(0, 1), READY]);
+    await a0.closed();
+
+    a1.ws.close(1000);
+    await vi.waitFor(() => runInDurableObject(stubFor(id), (room) => expect(room.participants.size).toBe(0)));
+    const a2 = await join(id, as(k, 2, 0)); // seen 0: an old log would replay accepted(0)
+    a2.send(start(2, 2));
+    const got = await a2.count(3);
+    expect(got).toEqual([{ type: "welcome", color: 0, life: got[0].life }, READY, { type: "accepted", stroke: 0 }]);
+    expect(Number.isSafeInteger(got[0].life)).toBe(true);
+    expect(got[0].life).not.toBe(life);
+  });
+
+  it("replays the answers to the tab's starts from seen, right after welcome and before the board (FR-13)", async () => {
+    const id = newId();
+    const k = newId();
+    const a0 = await join(id, as(k, 0));
+    a0.send(start(1, 1));
+    a0.send(END);
+    a0.send(start(2, 2));
+    a0.send(END);
+    await a0.count(4); // welcome, ready, accepted(0), accepted(1)
+    await seedStrokes(id, 498);
+    a0.send(start(3, 3));
+    expect((await a0.count(5))[4]).toEqual({ type: "refused" });
+    await runInDurableObject(stubFor(id), (room) => {
+      for (let s = 2; s < 500; s++) room.strokes.delete(s);
+    });
+    a0.send(start(4, 4)); // left in progress: conn 1's join cuts it
+    expect((await a0.count(6))[5]).toEqual({ type: "accepted", stroke: 500 });
+
+    const board = [...finished(0, 1), ...finished(1, 2), ...finished(500, 4)];
+    const cut = { type: "ready", stroke: 500, count: 1 };
+    const welcome = { type: "welcome", color: 0, life: welcomeOf(a0).life };
+    const a1 = await join(id, as(k, 1, 0));
+    expect(await a1.count(12)).toEqual([
+      welcome,
+      { type: "accepted", stroke: 0 },
+      { type: "accepted", stroke: 1 },
+      { type: "refused" },
+      { type: "accepted", stroke: 500 },
+      ...board,
+      cut,
+    ]);
+    const a2 = await join(id, as(k, 2, 2));
+    expect(await a2.count(10)).toEqual([welcome, { type: "refused" }, { type: "accepted", stroke: 500 }, ...board, cut]);
+    const a3 = await join(id, as(k, 3, 9)); // beyond the end
+    expect(await a3.count(8)).toEqual([welcome, ...board, cut]);
+    await sleep(100);
+    expect([a1, a2, a3].map((x) => x.received.length)).toEqual([12, 10, 8]);
+  });
+
+  it("records the cut when a stale connection is removed by the alarm, and ready names it (FR-14)", async () => {
+    const id = newId();
+    const stub = stubFor(id);
+    const k = newId();
+    const a0 = await join(id, as(k, 0));
+    const b = await join(id);
+    a0.send(start(1, 1));
+    a0.send(pts(2, 2, 3, 3));
+    await b.count(3);
+    await runInDurableObject(stub, (room) => {
+      for (const p of room.participants.values()) if (p.color === a0.color) p.lastSeenMs = Date.now() - 16_000;
+    });
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    await a0.closed();
+    const a1 = await join(id, as(k, 1, 1));
+    expect(await a1.count(4)).toEqual([
+      { type: "welcome", color: a0.color, life: welcomeOf(a0).life },
+      { type: "start", stroke: 0, color: 0, width: 4, points: [1, 1, 2, 2, 3, 3] },
+      { type: "end", stroke: 0 },
+      { type: "ready", stroke: 0, count: 3 },
+    ]);
+  });
+
+  it("keeps a tab's last 1000 answers and the logs of at most 100 tabs with no live connection (plan D4, Q1)", async () => {
+    const id = newId();
+    const stub = stubFor(id);
+    const k = newId();
+    const a = await join(id, as(k, 0));
+    await runInDurableObject(stub, (room) => {
+      room.tabs.set(k, { first: 0, answers: Array(1000).fill(null), cut: null });
+    });
+    a.send(start(1, 1));
+    await a.count(3);
+    expect(await runInDurableObject(stub, (room) => room.tabs.get(k))).toEqual({
+      first: 1,
+      answers: [...Array(999).fill(null), 0],
+      cut: null,
+    });
+
+    // 101 departed tabs' logs, newer than a's: a new tab's join drops only the oldest one with no live connection.
+    const departed = Array.from({ length: 101 }, () => newId());
+    await runInDurableObject(stub, (room) => {
+      for (const t of departed) room.tabs.set(t, { first: 0, answers: [], cut: null });
+    });
+    const kb = newId();
+    await join(id, as(kb, 0));
+    expect(await runInDurableObject(stub, (room) => [...room.tabs.keys()])).toEqual([k, ...departed.slice(1), kb]);
+  });
+
+  it("answers 400 to a malformed join query and leaves the room untouched", async () => {
+    const id = newId();
+    const k = newId();
+    for (const q of [
+      `?tab=${k}`,
+      `?tab=${k}&conn=0`,
+      `?tab=${k}&conn=0&seen=0&x=1`,
+      `?tab=${k.slice(1)}&conn=0&seen=0`,
+      `?tab=${k}&conn=01&seen=0`,
+      `?tab=${k}&conn=0&seen=-1`,
+      "?x",
+    ]) {
+      const res = await exports.default.fetch(`http://example.com/ws/${id}${q}`, { headers: { Upgrade: "websocket" } });
+      expect(res.status, q).toBe(400);
+      expect(await res.text()).toBe("Invalid join");
+    }
+    expect((await join(id, as(k, 0))).color).toBe(0);
   });
 });

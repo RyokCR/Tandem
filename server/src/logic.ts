@@ -106,3 +106,44 @@ export function allowUpdate(window: number[], nowMs: number): number[] | null {
 
 // FR-15, FR-25
 export const isStale = (lastSeenMs: number, nowMs: number): boolean => nowMs - lastSeenMs > STALE_MS;
+
+// Spec 004 plan D1: the join query. Keyless ("") is a 001–003 join.
+export type Join = { tab: string; conn: number; seen: number } | { tab: null };
+
+// Decimal 0..MAX_SAFE_INTEGER, no sign, no leading zero except "0" itself.
+const isCount = (s: string | undefined): s is string =>
+  s !== undefined && /^(0|[1-9][0-9]*)$/.test(s) && Number(s) <= Number.MAX_SAFE_INTEGER;
+
+// FR-22, P10: exactly tab, conn and seen once each, undecoded; null for anything else.
+export function parseJoin(search: string): Join | null {
+  if (search === "") return { tab: null };
+  if (!search.startsWith("?")) return null;
+  const q = new Map<string, string>();
+  for (const pair of search.slice(1).split("&")) {
+    const [k, v = "", ...rest] = pair.split("=");
+    if (rest.length > 0 || q.has(k)) return null;
+    q.set(k, v);
+  }
+  const tab = q.get("tab"), conn = q.get("conn"), seen = q.get("seen");
+  if (q.size !== 3 || tab === undefined || !isValidRoomId(tab) || !isCount(conn) || !isCount(seen)) return null;
+  return { tab, conn: Number(conn), seen: Number(seen) };
+}
+
+// Plan D4: per tab key and room life, the answers to its starts and the stroke a removal last cut.
+export const MAX_ANSWERS = 1000;
+export const MAX_DEPARTED_TABS = 100;
+// answers[i]: the answer to the tab's start number first + i (an identity, or null for refused).
+export type TabLog = { first: number; answers: (number | null)[]; cut: { stroke: number; count: number } | null };
+
+// FR-13. Does not change `log`.
+export function logAnswer(log: TabLog, answer: number | null): TabLog {
+  const answers = [...log.answers, answer];
+  // ponytail: keeps only the last MAX_ANSWERS answers (plan 004 Q1, a known limit); a tab that missed
+  // more resends its unanswered starts. Upgrade path: trim the logs by ping/pong (MEMORY.md, Known challenges).
+  if (answers.length > MAX_ANSWERS) return { ...log, first: log.first + 1, answers: answers.slice(1) };
+  return { ...log, answers };
+}
+
+// FR-13, FR-23: the answers numbered `seen` and up that the log still holds, in order.
+export const replayFrom = (log: TabLog, seen: number): (number | null)[] =>
+  log.answers.slice(Math.max(seen, log.first) - log.first);

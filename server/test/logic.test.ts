@@ -4,6 +4,12 @@ import {
   allowUpdate,
   isStale,
   isValidRoomId,
+  logAnswer,
+  MAX_ANSWERS,
+  MAX_DEPARTED_TABS,
+  parseJoin,
+  replayFrom,
+  type TabLog,
   MAX_ERASE_STROKES,
   MAX_STROKE_ID,
   MAX_STROKE_POINTS,
@@ -311,5 +317,110 @@ describe("isStale (FR-15, FR-25)", () => {
     expect(isStale(1000, 1000)).toBe(false);
     expect(isStale(1000, 16000)).toBe(false);
     expect(isStale(1000, 16001)).toBe(true);
+  });
+});
+
+describe("parseJoin (spec 004 FR-22, P10; plan D1)", () => {
+  const key = "ABCDEFGHIJKLMNOPQRSTUV";
+  const q = (tab: string, conn: string, seen: string) => `?tab=${tab}&conn=${conn}&seen=${seen}`;
+
+  it("a join with no query is keyless", () => expect(parseJoin("")).toEqual({ tab: null }));
+
+  it.each([
+    [q(key, "0", "0"), { tab: key, conn: 0, seen: 0 }],
+    [q(key, "9007199254740991", "9007199254740991"), { tab: key, conn: 9007199254740991, seen: 9007199254740991 }],
+    [q(key, "12", "3"), { tab: key, conn: 12, seen: 3 }],
+    [`?seen=3&conn=12&tab=${key}`, { tab: key, conn: 12, seen: 3 }],
+  ])("accepts %s", (search, expected) => expect(parseJoin(search)).toEqual(expected));
+
+  it.each(fixture.valid)("accepts the valid room ID %j as a key", (id) =>
+    expect(parseJoin(q(id, "0", "0"))).toEqual({ tab: id, conn: 0, seen: 0 }),
+  );
+
+  it.each([
+    ["missing tab", "?conn=0&seen=0"],
+    ["missing conn", `?tab=${key}&seen=0`],
+    ["missing seen", `?tab=${key}&conn=0`],
+    ["extra key", `${q(key, "0", "0")}&x=1`],
+    ["repeated tab", `${q(key, "0", "0")}&tab=${key}`],
+    ["repeated conn", `${q(key, "0", "0")}&conn=0`],
+    ["repeated seen", `${q(key, "0", "0")}&seen=0`],
+    ["21-character key", q(key.slice(1), "0", "0")],
+    ["23-character key", q(key + "W", "0", "0")],
+    ["bad key character", q(key.slice(1) + ".", "0", "0")],
+    ["percent-encoded key character", q(key.slice(3) + "%41", "0", "0")],
+    ["conn -1", q(key, "-1", "0")],
+    ["seen -1", q(key, "0", "-1")],
+    ["conn 01", q(key, "01", "0")],
+    ["seen 01", q(key, "0", "01")],
+    ["conn 1.0", q(key, "1.0", "0")],
+    ["seen 1.0", q(key, "0", "1.0")],
+    ["conn 1e3", q(key, "1e3", "0")],
+    ["seen 1e3", q(key, "0", "1e3")],
+    ["conn +1", q(key, "+1", "0")],
+    ["conn 9007199254740992", q(key, "9007199254740992", "0")],
+    ["seen 9007199254740992", q(key, "0", "9007199254740992")],
+    ["empty tab", q("", "0", "0")],
+    ["empty conn", q(key, "", "0")],
+    ["empty seen", q(key, "0", "")],
+    ["key without =", `?tab&conn=0&seen=0`],
+    ["value with a second =", q(key, "0=0", "0")],
+    ["empty pair", `${q(key, "0", "0")}&`],
+    ["no ?", "&" + q(key, "0", "0").slice(1)],
+    ["only ?", "?"],
+  ])("rejects %s", (_, search) => expect(parseJoin(search)).toBeNull());
+});
+
+describe("answer log (spec 004 FR-13, FR-23; plan D4)", () => {
+  const log = (first: number, answers: (number | null)[]): TabLog => ({ first, answers, cut: null });
+
+  it("caps match the plan", () => {
+    expect(MAX_ANSWERS).toBe(1000);
+    expect(MAX_DEPARTED_TABS).toBe(100);
+  });
+
+  it("logAnswer appends identities and refusals without changing its input", () => {
+    const a = log(2, [7]);
+    const b = logAnswer(logAnswer(a, null), 9);
+    expect(b).toEqual(log(2, [7, null, 9]));
+    expect(a).toEqual(log(2, [7]));
+  });
+
+  it("logAnswer keeps the cut", () => {
+    const cut = { stroke: 4, count: 12 };
+    expect(logAnswer({ first: 0, answers: [], cut }, 1).cut).toEqual(cut);
+  });
+
+  it("logAnswer keeps the last 1000 answers and advances first past the dropped ones", () => {
+    let l = log(5, []);
+    for (let i = 0; i < 1000; i++) l = logAnswer(l, i);
+    expect(l.first).toBe(5);
+    expect(l.answers).toHaveLength(1000);
+    l = logAnswer(l, 1000);
+    expect(l.first).toBe(6);
+    expect(l.answers).toHaveLength(1000);
+    expect(l.answers[0]).toBe(1);
+    expect(l.answers[999]).toBe(1000);
+    l = logAnswer(l, null);
+    expect(l.first).toBe(7);
+    expect(l.answers[0]).toBe(2);
+    expect(l.answers[999]).toBeNull();
+  });
+
+  it("replayFrom gives the answers numbered seen and up", () => {
+    const l = log(2, [10, null, 12, 13]); // starts 2, 3, 4, 5
+    expect(replayFrom(l, 2)).toEqual([10, null, 12, 13]);
+    expect(replayFrom(l, 3)).toEqual([null, 12, 13]);
+    expect(replayFrom(l, 5)).toEqual([13]);
+  });
+
+  it("replayFrom below first gives everything the log still holds", () => {
+    expect(replayFrom(log(2, [10, null, 12, 13]), 0)).toEqual([10, null, 12, 13]);
+  });
+
+  it("replayFrom at or beyond the end gives nothing", () => {
+    expect(replayFrom(log(2, [10, null, 12, 13]), 6)).toEqual([]);
+    expect(replayFrom(log(2, [10, null, 12, 13]), 1000)).toEqual([]);
+    expect(replayFrom(log(0, []), 0)).toEqual([]);
   });
 });
