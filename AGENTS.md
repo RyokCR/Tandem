@@ -25,7 +25,7 @@ Spec 001 (walking skeleton: shared room with live cursors) implemented, validate
 Decided (see `MEMORY.md`: decision log, and "How to run and test"). Packages, toolchain (Flutter 3.44.2, pinned in CI and deploy, Node 24) and how to run and test were settled with the spec 001 plan on 2026-11-25.
 
 - **Client:** Flutter (web and Android).
-- **Server:** TypeScript on Cloudflare Workers + Durable Objects, one Durable Object per room with its SQLite storage.
+- **Server:** TypeScript on Cloudflare Workers + Durable Objects, one Durable Object per room; a room's board lives in its memory while anyone is in it. The class is SQLite-backed (the Free plan requires it) but nothing is written to it yet; saved boards are a later spec.
 - **Hosting:** the same Worker serves the Flutter web build. Android APK on GitHub Releases. $0 a month (P12).
 - **CI:** GitHub Actions.
 
