@@ -112,10 +112,10 @@ void main() {
         final h = Harness(async);
         end(h);
         async.flushMicrotasks();
-        expect(h.status, Status.disconnected);
+        expect(h.status, Status.reconnecting);
         expect(h.closed, isTrue);
         h.elapseMs(60000);
-        expect(h.status, Status.disconnected);
+        expect(h.status, Status.reconnecting);
         expect(h.sent, isEmpty);
       });
     });
@@ -132,7 +132,7 @@ void main() {
       h.client.pointer(const Offset(2, 2)); // pending until t = 50
       h.controller.foreign.sink.addError('reset');
       async.flushMicrotasks();
-      h.expectState(Status.disconnected, {});
+      h.expectState(Status.reconnecting, {});
       expect(h.closed, isTrue);
       h.elapseMs(1000);
       expect(h.sent, hasLength(1));
@@ -146,13 +146,13 @@ void main() {
       h.elapseMs(6999);
       expect(h.status, Status.connecting);
       h.elapseMs(1);
-      expect(h.status, Status.disconnected);
+      expect(h.status, Status.reconnecting);
       expect(h.closed, isTrue);
       h.receive(welcome);
       h.receive(ping);
       h.client.pointer(const Offset(3, 4));
       h.elapseMs(1000);
-      expect(h.status, Status.disconnected);
+      expect(h.status, Status.reconnecting);
       expect(h.sent, isEmpty);
     });
   });
@@ -161,7 +161,7 @@ void main() {
     fakeAsync((async) {
       for (final d in [Duration.zero, const Duration(milliseconds: -5)]) {
         final h = Harness(async, deadline: d);
-        expect(h.status, Status.disconnected);
+        expect(h.status, Status.reconnecting);
         expect(h.closed, isTrue);
       }
     });
@@ -194,7 +194,7 @@ void main() {
       expect(h.status, Status.connected);
       expect(h.client.state.value.cursors, {4: const Offset(10, 20)});
       h.elapseMs(1);
-      h.expectState(Status.disconnected, {});
+      h.expectState(Status.reconnecting, {});
       expect(h.closed, isTrue);
     });
   });
@@ -341,7 +341,7 @@ void main() {
         lost.controller.foreign.sink.addError('reset');
         async.flushMicrotasks();
         tryDraw(lost);
-        expect(lost.status, Status.disconnected);
+        expect(lost.status, Status.reconnecting);
         expect(view(lost.board), isEmpty);
         expect((lost.board.color, lost.board.width), (2, 4.0));
         expect(lost.sent, isEmpty);
@@ -575,7 +575,7 @@ void main() {
           h.elapseMs(4);
           end(h);
           async.flushMicrotasks();
-          expect(h.status, Status.disconnected);
+          expect(h.status, Status.reconnecting);
           expect(h.closed, isTrue);
           expect(view(h.board), [
             [
@@ -798,7 +798,7 @@ void main() {
         h.client.strokeMove(const Offset(31, 31));
         expect(h.status, Status.connected);
         h.elapseMs(1);
-        h.expectState(Status.disconnected, {});
+        h.expectState(Status.reconnecting, {});
         expect(h.closed, isTrue);
         expect(h.board.drawing, isNull);
         expect(h.board.strokes.single.local, 1); // kept on the own board
@@ -838,7 +838,7 @@ void main() {
         h.elapseMs(10);
         h.controller.foreign.sink.addError('reset');
         async.flushMicrotasks();
-        expect(h.status, Status.disconnected);
+        expect(h.status, Status.reconnecting);
         expect(h.board.strokes, isEmpty);
         expect(h.board.erase, isNull);
         h.elapseMs(60000);

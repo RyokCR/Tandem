@@ -953,6 +953,22 @@ describe("Keyed joins (spec 004 FR-17, FR-22; plan D1, D3, D5)", () => {
     expect([a1, a2, a3].map((x) => x.received.length)).toEqual([12, 10, 8]);
   });
 
+  it("numbers a tab's starts from its seen at its first join in the room life (FR-13, plan Algorithm: Join)", async () => {
+    const id = newId();
+    const k = newId();
+    const a0 = await join(id, as(k, 0, 5)); // 5 answers seen in an earlier room life
+    a0.send(start(1, 1));
+    a0.send(END);
+    await a0.count(3); // welcome, ready, accepted(0): the tab's start number 5
+    const welcome = { type: "welcome", color: 0, life: welcomeOf(a0).life };
+    const a1 = await join(id, as(k, 1, 5));
+    expect(await a1.count(5)).toEqual([welcome, { type: "accepted", stroke: 0 }, ...finished(0, 1), READY]);
+    const a2 = await join(id, as(k, 2, 6));
+    expect(await a2.count(4)).toEqual([welcome, ...finished(0, 1), READY]);
+    await sleep(100);
+    expect([a1, a2].map((x) => x.received.length)).toEqual([5, 4]);
+  });
+
   it("records the cut when a stale connection is removed by the alarm, and ready names it (FR-14)", async () => {
     const id = newId();
     const stub = stubFor(id);

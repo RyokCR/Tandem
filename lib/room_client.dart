@@ -19,7 +19,7 @@ const watchdogTimeout = Duration(seconds: 25);
 /// once the status ends, the channel is closed for good (FR-7).
 class RoomClient {
   /// [connectDeadline]: what is left of the 10 s to join (FR-7); at most zero
-  /// means Disconnected at once. [nowMs]: a monotonic millisecond clock.
+  /// means Reconnecting at once (spec 004 T3 interim, see [_lost]). [nowMs]: a monotonic millisecond clock.
   RoomClient(this._channel, Duration connectDeadline, this._nowMs) {
     if (connectDeadline <= Duration.zero) {
       _lost();
@@ -156,8 +156,12 @@ class RoomClient {
     _watchdog = Timer(watchdogTimeout, _lost);
   }
 
+  /// Until spec 004 T6 adds retrying, the old Disconnected path shows
+  /// Reconnecting, from Connecting too, and the channel stays closed.
   void _lost() {
-    _state.value = applyConnectionLost(_state.value);
+    _state.value = _state.value.status == Status.connecting
+        ? (status: Status.reconnecting, cursors: const {})
+        : applyConnectionLost(_state.value);
     _shutdown();
   }
 

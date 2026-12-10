@@ -322,8 +322,8 @@ void main() {
     await h.set(t, state(Status.connected, {1: const Offset(1, 2)}));
     await h.set(t, state(Status.connected));
     expect(announced(t), isEmpty);
-    await h.set(t, state(Status.disconnected));
-    expect(announced(t), [statusText(Status.disconnected)]);
+    await h.set(t, state(Status.reconnecting));
+    expect(announced(t), [statusText(Status.reconnecting)]);
 
     final h2 = Harness();
     await t.pumpWidget(const SizedBox());
@@ -364,7 +364,7 @@ void main() {
       paints..circle(x: 60, y: 70, radius: 6, color: cursorColors[5]),
     );
     expect(board, isNot(paints..circle(color: cursorColors[0])));
-    await h.set(t, state(Status.disconnected));
+    await h.set(t, state(Status.reconnecting));
     expect(board, isNot(paints..circle()));
   });
 
@@ -587,7 +587,7 @@ void main() {
       ]),
     );
     await h.pump(t);
-    await h.set(t, state(Status.disconnected));
+    await h.set(t, state(Status.reconnecting));
     final (image, _) = cachedImage();
     expect(await pixel(t, image, const Offset(60, 20)), cursorColors[0]);
     expect(
@@ -1116,8 +1116,8 @@ void main() {
     );
     await h.draw(t, withSelection(h.board.value, color: 3));
     expect(announced(t), isEmpty);
-    await h.set(t, state(Status.disconnected));
-    expect(announced(t), [statusText(Status.disconnected)]);
+    await h.set(t, state(Status.reconnecting));
+    expect(announced(t), [statusText(Status.reconnecting)]);
     expect(find.text(strokeLimitNotice), findsOneWidget);
     semantics.dispose();
   });
