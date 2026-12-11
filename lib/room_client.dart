@@ -78,10 +78,14 @@ class RoomClient {
 
   void _draw(BoardStep Function(Board, int) f) {
     if (_state.value.status != Status.connected) return;
-    final step = f(_board.value, _nowMs());
+    final before = _board.value;
+    final step = f(before, _nowMs());
     _board.value = step.board;
+    // The stroke these sends belong to: the one in progress before the step
+    // (its points and end), or the one the step started (004 D6).
+    final local = before.drawing ?? step.board.drawing;
     _outbox = queueRemovals(
-      queueStroke(_outbox, step.send, step.board.drawing),
+      queueStroke(_outbox, step.send, local),
       step.removed,
     );
     _pump();
@@ -121,16 +125,17 @@ class RoomClient {
     final was = _state.value.status;
     _state.value = applyServerMessage(_state.value, m);
     if (was == Status.connected) {
-      final local = _board.value.answered;
-      _board.value = applyStrokeMessage(_board.value, m); // FR-17, FR-24
-      if (_board.value.answered != local) {
-        // accepted/refused for own stroke [local] (003 FR-13, D4).
-        _outbox = answerStart(
-          _outbox,
-          local,
-          m.type == MessageType.ACCEPTED ? m.stroke : null,
-        );
-        _pump();
+      if (m.type == MessageType.ACCEPTED || m.type == MessageType.REFUSED) {
+        // The answer for the oldest start awaiting one (003 FR-13; 004 D6).
+        final number = m.type == MessageType.ACCEPTED ? m.stroke : null;
+        final r = takeAnswer(_outbox, number);
+        _outbox = r.outbox;
+        if (r.local != null) {
+          _board.value = answerStroke(_board.value, r.local!, number);
+          _pump();
+        }
+      } else {
+        _board.value = applyStrokeMessage(_board.value, m); // FR-17
       }
     } else if (_state.value.status == Status.connected) {
       _board.value = admittedBoard(m.color!); // FR-8, FR-12

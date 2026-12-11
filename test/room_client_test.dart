@@ -726,7 +726,6 @@ void main() {
           (3050, '{"color":2,"points":[30.0,30.0],"type":"start","width":4.0}'),
           (3100, '{"type":"end"}'),
         ]);
-        expect(h.board.answered, 1);
         expect(h.board.strokes.single.local, 1);
         h.receive(sAccepted(8));
         expect(h.board.strokes.single.number, 8);
@@ -776,6 +775,35 @@ void main() {
           (1050, '{"type":"end"}'),
         ]);
         expect(h.sentMessages.where((m) => m.contains('erase')), isEmpty);
+      });
+    });
+
+    test('an own stroke erased while held behind a pending removal is never '
+        'sent, points and end included, nor its removal (004 FR-24, Q26)', () {
+      fakeAsync((async) {
+        final h = Harness(async)..receive(welcome);
+        h.client.strokeDown(const Offset(1, 1)); // start at t = 0
+        h.client.strokeUp(null); // end at t = 50
+        h.client.toggleEraser();
+        h.client.strokeDown(const Offset(1, 1)); // held removal
+        h.client.strokeUp(null);
+        h.client.toggleEraser();
+        h.client.strokeDown(const Offset(30, 30)); // held behind it
+        h.elapseMs(20);
+        h.client.strokeMove(const Offset(31, 31));
+        h.client.strokeUp(const Offset(32, 32));
+        h.client.toggleEraser();
+        h.client.strokeDown(const Offset(31, 31)); // erases it, unsent
+        h.client.strokeUp(null);
+        expect(h.board.strokes, isEmpty);
+        h.elapseMs(1000);
+        h.receive(sAccepted(7));
+        h.elapseMs(1000);
+        expect(h.sentMessages, [
+          '{"color":2,"points":[1.0,1.0],"type":"start","width":4.0}',
+          '{"type":"end"}',
+          '{"strokes":[7],"type":"erase"}',
+        ]);
       });
     });
 

@@ -16,10 +16,9 @@ typedef Stroke = ({
 
 /// [strokes] in paint order: numbered strokes by ascending identity (gaps
 /// allowed), then the tab's own unanswered strokes, oldest first (D3, 003
-/// D4). [drawing]: `local` of the own stroke in progress; [answered]: own
-/// strokes answered so far, so the next `accepted`/`refused` is for the own
-/// stroke with `local == answered`, on the board or not (003 D4); [color],
-/// [width]: the selection; [notice]: the stroke-limit notice shows (FR-23,
+/// D4). [drawing]: `local` of the own stroke in progress (answers are
+/// matched to own strokes by the outbox, 004 D6); [color], [width]: the
+/// selection; [notice]: the stroke-limit notice shows (FR-23,
 /// FR-24); [erasing]: the tool (003 FR-3); [eraser]: the selected hit distance
 /// (003 FR-25); [erase]: the erase in progress, its path's last position and
 /// its hit distance (003 D8).
@@ -28,7 +27,6 @@ typedef Board = ({
   int? drawing,
   int? lastPointMs,
   int nextLocal,
-  int answered,
   int color,
   double width,
   bool notice,
@@ -55,7 +53,6 @@ const Board emptyBoard = (
   drawing: null,
   lastPointMs: null,
   nextLocal: 0,
-  answered: 0,
   color: 0,
   width: 4,
   notice: false,
@@ -71,7 +68,6 @@ Board admittedBoard(int ownColor) => (
   drawing: null,
   lastPointMs: null,
   nextLocal: 0,
-  answered: 0,
   color: ownColor,
   width: 4,
   notice: false,
@@ -90,9 +86,10 @@ Board withSelection(Board b, {int? color, double? width}) =>
 Board withEraser(Board b, {bool? erasing, double? hit}) =>
     _copy(b, erasing: erasing, eraser: hit);
 
-/// A server `start`/`points`/`end`/`accepted`/`refused`/`erase` (plan:
-/// Algorithm, client board; 003 D4); anything that doesn't fit returns [b]
-/// unchanged (002 FR-17 to FR-20, FR-24; FR-14, FR-16, FR-19, FR-28, FR-29).
+/// A server `start`/`points`/`end`/`erase` (plan: Algorithm, client board;
+/// 003 D4); anything else, `accepted`/`refused` included (see [answerStroke],
+/// 004 D6), or anything that doesn't fit returns [b] unchanged (002 FR-17 to
+/// FR-20; FR-14, FR-16, FR-19, FR-29).
 Board applyStrokeMessage(Board b, Message m) {
   final n = m.stroke;
   final ps = m.points;
@@ -100,9 +97,6 @@ Board applyStrokeMessage(Board b, Message m) {
   final last = numbered == 0 ? -1 : b.strokes[numbered - 1].number!;
   final i = n == null ? -1 : b.strokes.indexWhere((s) => s.number == n);
   final s = i < 0 ? null : b.strokes[i];
-  // The own stroke this answer is for, -1 if already erased (003 D4).
-  final o = b.strokes.indexWhere((s) => s.local == b.answered);
-  final answering = b.answered < b.nextLocal;
   bool pointsOk() => ps != null && ps.isNotEmpty && ps.length.isEven;
   return switch (m.type) {
     MessageType.START
@@ -135,23 +129,35 @@ Board applyStrokeMessage(Board b, Message m) {
       b,
       strokes: _replace(b.strokes, i, _stroke(s, done: true)),
     ),
-    MessageType.ACCEPTED when answering => _copy(
-      b,
-      strokes: o >= 0 && n != null && n > last
-          ? _replace(b.strokes, o, _stroke(b.strokes[o], number: n))
-          : null,
-      answered: b.answered + 1,
-    ),
-    MessageType.REFUSED when answering => _copy(
-      b,
-      strokes: o >= 0 ? ([...b.strokes]..removeAt(o)) : null,
-      drawing: o >= 0 && b.drawing == b.answered ? null : b.drawing,
-      answered: b.answered + 1,
-      notice: true,
-    ),
     MessageType.ERASE => _erase(b, m.strokes ?? const []),
     _ => b,
   };
+}
+
+/// The answer to own stroke [local]'s start, on the board or not (004 D6):
+/// [number] numbers it and moves it right after the numbered strokes, if
+/// above the last of them (stacking by identity, 002 FR-18, FR-28; 003 D4);
+/// null (refused) removes it, ends it if in progress and shows the notice
+/// (002 FR-24; 004 FR-16).
+Board answerStroke(Board b, int local, int? number) {
+  final o = b.strokes.indexWhere((s) => s.local == local);
+  if (number == null) {
+    return _copy(
+      b,
+      strokes: o >= 0 ? ([...b.strokes]..removeAt(o)) : null,
+      drawing: o >= 0 && b.drawing == local ? null : b.drawing,
+      notice: true,
+    );
+  }
+  if (o < 0) return b;
+  final rest = [...b.strokes]..removeAt(o);
+  final numbered = rest.takeWhile((s) => s.number != null).length;
+  final last = numbered == 0 ? -1 : rest[numbered - 1].number!;
+  if (number <= last) return b;
+  return _copy(
+    b,
+    strokes: rest..insert(numbered, _stroke(b.strokes[o], number: number)),
+  );
 }
 
 /// Removes the numbered strokes named in [ns] (FR-14).
@@ -459,7 +465,6 @@ Board _copy(
   Object? drawing = _keep,
   int? lastPointMs,
   int? nextLocal,
-  int? answered,
   int? color,
   double? width,
   bool? notice,
@@ -471,7 +476,6 @@ Board _copy(
   drawing: identical(drawing, _keep) ? b.drawing : drawing as int?,
   lastPointMs: lastPointMs ?? b.lastPointMs,
   nextLocal: nextLocal ?? b.nextLocal,
-  answered: answered ?? b.answered,
   color: color ?? b.color,
   width: width ?? b.width,
   notice: notice ?? b.notice,

@@ -22,9 +22,12 @@ String encode(Message m) => jsonEncode(
 StrokeOutbox queued(List<Message> q, [int? lastSentMs]) => queueStroke(
   (
     queue: const [],
+    inFlight: const [],
     held: const [],
+    awaiting: const [],
     startSentMs: const {},
     nextSeq: 0,
+    seen: 0,
     lastSentMs: lastSentMs,
   ),
   q,
@@ -38,8 +41,12 @@ Change queue(List<Message> ms, [int? local]) =>
     (o) => queueStroke(o, ms, local);
 Change remove(List<Stroke> ss) =>
     (o) => queueRemovals(o, ss);
-Change answer(int local, int? number) =>
-    (o) => answerStart(o, local, number);
+/// The next answer, which must be for own stroke [local] (004 D6).
+Change answer(int local, int? number) => (o) {
+  final r = takeAnswer(o, number);
+  expect(r.local, local);
+  return r.outbox;
+};
 
 /// A finished stroke on the board: another's (numbered) or the tab's own
 /// ([local]; [number] once accepted).
@@ -442,7 +449,8 @@ void main() {
   });
 
   test('held strokes go out in start order, each behind the removals pending '
-      'when it started (FR-13, FR-30)', () {
+      'when it started; one erased while held is never sent, nor its removal '
+      '(FR-13, FR-30; 004 FR-24, Q26)', () {
     final r = drive([
       (0, queue([start(0, 0), end], 0)),
       (60, remove([own(0)])),
@@ -450,7 +458,7 @@ void main() {
       (150, remove([own(1)])),
       (200, queue([start(2, 2), end], 2)),
       (1000, answer(0, 7)),
-      (1300, answer(1, 8)),
+      (1300, answer(2, 8)),
     ]);
     expect(r.expiredAt, isNull);
     expect(
@@ -459,11 +467,8 @@ void main() {
         (0, '[0.0, 0.0]'),
         (50, 'null'),
         (1000, '[7]'),
-        (1050, '[1.0, 1.0]'),
+        (1050, '[2.0, 2.0]'),
         (1100, 'null'),
-        (1300, '[8]'),
-        (1350, '[2.0, 2.0]'),
-        (1400, 'null'),
       ],
     );
   });
@@ -471,16 +476,23 @@ void main() {
   test('expiry: exactly 5000 ms after the held stroke\'s start was sent (not '
       '4999), never while that start is unsent, with a wake at the deadline '
       '(FR-32)', () {
-    // Queued and erased before anything was sent: no expiry however late.
-    var o = queueRemovals(
-      queueStroke(queueStroke(emptyOutbox, [start(0, 0)], 0), [end], null),
+    // Queued and erased before anything was sent: never sent, so no expiry
+    // however late (004 FR-24, Q26).
+    final unsent = queueRemovals(
+      queueStroke(queueStroke(emptyOutbox, [start(0, 0)], 0), [end], 0),
       [own(0)],
     );
+    final none = nextStrokeSend(unsent, 1000000);
+    expect(none.expired, isFalse);
+    expect(none.send, isNull);
+    expect(none.wakeAtMs, isNull);
+    // Erased once its start was sent: held, and the clock runs.
+    var o = queueStroke(queueStroke(emptyOutbox, [start(0, 0)], 0), [end], 0);
     var r = nextStrokeSend(o, 1000000);
     expect(r.expired, isFalse);
     expect(r.send!.type, MessageType.START);
     expect(r.wakeAtMs, 1000050);
-    r = nextStrokeSend(r.outbox, 1000050);
+    r = nextStrokeSend(queueRemovals(r.outbox, [own(0)]), 1000050);
     expect(r.send, same(end));
     expect(r.wakeAtMs, 1005000);
     o = r.outbox;
@@ -494,7 +506,7 @@ void main() {
     expect(nextStrokeSend(o, 1009000).expired, isTrue);
     expect(answerTimeoutMs, 5000);
     // Answered in time: no expiry; a stroke held behind it is never sent.
-    expect(nextStrokeSend(answerStart(o, 0, 7), 1005000).expired, isFalse);
+    expect(nextStrokeSend(answer(0, 7)(o), 1005000).expired, isFalse);
     final lost = drive([
       (0, queue([start(0, 0), end], 0)),
       (60, remove([own(0)])),
@@ -507,17 +519,21 @@ void main() {
   test('random drawing and erasing: sends >= 50 ms apart; erases of <= 10 '
       'strokes and <= 1024 bytes, in the order removals became sendable, each '
       'within 50 ms of the later of its oldest removal and the previous send; '
-      'own removals after their end and acceptance, dropped on refusal; stroke '
-      'messages all out once in order; no stroke send ahead of a removal '
-      'pending when it started, its start within 50 ms of the later of their '
-      'sending or dropping and the previous send (FR-12, FR-13, FR-30)', () {
+      'own removals after their end and acceptance, dropped on refusal; an own '
+      'stroke erased before its start was sent never sent, nor its removal; '
+      'the other stroke messages all out once in order; no stroke send ahead '
+      'of a removal pending when it started, its start within 50 ms of the '
+      'later of their sending or dropping and the previous send (FR-12, '
+      'FR-13, FR-30; 004 FR-24, Q26)', () {
     final random = Random(3);
     var heldAccepted = 0, heldDropped = 0, blockedStarts = 0, erases = 0;
+    var unsentDropped = 0;
     for (var round = 0; round < 300; round++) {
       var o = emptyOutbox;
       int? wake;
       final sent = <(int, Message)>[];
-      final queuedStroke = <Message>[];
+      final queuedStroke = <(int, Message)>[]; // local, message
+      final startSent = <int>{}, dropped = <int>{};
       final rems = <_Rem>[];
       final sendable = <_Rem>[]; // in the order they became sendable
       final heldBy = <int, _Rem>{};
@@ -568,6 +584,7 @@ void main() {
             if (m.type == MessageType.START) {
               final l = m.points![0].toInt();
               sending = l;
+              startSent.add(l);
               final bs = blockers[l]!;
               if (bs.isNotEmpty) blockedStarts++;
               final resolved = [for (final x in bs) x.sentAt ?? x.droppedAt];
@@ -599,7 +616,9 @@ void main() {
         } else {
           numberOf[l] = n;
         }
-        o = answerStart(o, l, n);
+        final r = takeAnswer(o, n);
+        expect(r.local, l);
+        o = r.outbox;
         final h = heldBy.remove(l);
         if (h == null) return;
         if (n == null) {
@@ -630,7 +649,14 @@ void main() {
           } else {
             erased.add(s.local!);
           }
-          if (s.local != null && s.number == null) {
+          if (s.local != null &&
+              s.number == null &&
+              !startSent.contains(s.local)) {
+            // 004 FR-24: never sent, so neither is its removal.
+            x.droppedAt = t;
+            dropped.add(s.local!);
+            unsentDropped++;
+          } else if (s.local != null && s.number == null) {
             heldBy[s.local!] = x;
           } else {
             x.availableAt = t;
@@ -640,8 +666,8 @@ void main() {
         o = queueRemovals(o, ss.toList());
       }
 
-      void draw(List<Message> ms, [int? l]) {
-        queuedStroke.addAll(ms);
+      void draw(List<Message> ms, int l) {
+        queuedStroke.addAll([for (final m in ms) (l, m)]);
         o = queueStroke(o, ms, l);
       }
 
@@ -665,13 +691,13 @@ void main() {
           for (var i = 0; i < random.nextInt(20); i++) {
             t += random.nextBool() ? 16 + random.nextInt(30) : 0;
             final p = pt(l.toDouble(), i / 10);
-            script.add((t, () => draw([p])));
+            script.add((t, () => draw([p], l)));
           }
           t += random.nextInt(60);
           script.add((
             t,
             () {
-              draw([end]);
+              draw([end], l);
               done.add(l);
             },
           ));
@@ -701,24 +727,252 @@ void main() {
 
       expect(o.queue, isEmpty);
       expect(o.held, isEmpty);
+      expect(o.awaiting, isEmpty);
       expect(o.startSentMs, isEmpty);
+      expect(startSent.intersection(dropped), isEmpty);
       expect(
         rems.every((x) => (x.sentAt == null) != (x.droppedAt == null)),
         isTrue,
       );
       expect(
         tokens(sent.map((s) => s.$2).where((m) => m.type != MessageType.ERASE)),
-        tokens(queuedStroke),
+        tokens([
+          for (final (l, m) in queuedStroke)
+            if (!dropped.contains(l)) m,
+        ]),
       );
     }
     // ignore: avoid_print
     print(
       'held accepted $heldAccepted, dropped $heldDropped, blocked starts '
-      '$blockedStarts, erase sends $erases',
+      '$blockedStarts, erase sends $erases, dropped unsent $unsentDropped',
     );
     expect(heldAccepted, greaterThan(50));
     expect(heldDropped, greaterThan(10));
     expect(blockedStarts, greaterThan(50));
+    expect(unsentDropped, greaterThan(5));
+  });
+
+  // Spec 004 (plan D6).
+
+  group('across losses (004 D6)', () {
+    /// Pumps [o] at [now] and returns the outbox after the send, which must
+    /// happen.
+    StrokeOutbox sendAt(StrokeOutbox o, int now) {
+      final r = nextStrokeSend(o, now);
+      expect(r.send, isNotNull, reason: 'a send at $now');
+      return r.outbox;
+    }
+
+    List<String> encoded(List<OutboxItem> items) => [
+      for (final i in items) encode(i.message),
+    ];
+
+    test('sent items move to inFlight unmerged, with their local; a sent start '
+        'is awaiting; seen starts at 0 (FR-13)', () {
+      var o = queueStroke(emptyOutbox, [start(0, 0), pt(1, 1), pt(2, 2)], 4);
+      o = queueRemovals(o, [other(9)]);
+      expect(o.queue.map((i) => i.local), [4, 4, 4, null]);
+      o = sendAt(o, 0);
+      expect(encoded(o.inFlight), [startJson]);
+      expect(o.inFlight.single.local, 4);
+      expect(o.awaiting, [4]);
+      expect(o.seen, 0);
+      o = sendAt(o, 50); // both points in one send
+      expect(encoded(o.inFlight), [
+        startJson,
+        '{"points":[1.0,1.0],"type":"points"}',
+        '{"points":[2.0,2.0],"type":"points"}',
+      ]);
+      expect([for (final i in o.inFlight) i.seq], [0, 0, 0]);
+      o = sendAt(o, 100);
+      expect(encoded(o.inFlight).last, eraseJson([9]));
+      expect(o.queue, isEmpty);
+      expect(o.awaiting, [4]);
+      expect(emptyOutbox.inFlight, isEmpty);
+      expect(emptyOutbox.awaiting, isEmpty);
+      expect(emptyOutbox.seen, 0);
+    });
+
+    test('takeAnswer answers awaiting.first, counts seen and trims inFlight up '
+        'to and including that start; a stray answer is ignored (FR-13)', () {
+      var o = queueStroke(emptyOutbox, [start(0, 0), end], 0);
+      o = queueStroke(o, [start(1, 1), pt(2, 2)], 1);
+      for (var t = 0; t <= 150; t += 50) {
+        o = sendAt(o, t);
+      }
+      expect(o.awaiting, [0, 1]);
+      expect(o.startSentMs.keys, [0, 1]);
+      var r = takeAnswer(o, 7);
+      expect(r.local, 0);
+      o = r.outbox;
+      expect(o.awaiting, [1]);
+      expect(o.seen, 1);
+      expect(o.startSentMs.keys, [1]);
+      expect(encoded(o.inFlight), [
+        endJson,
+        '{"color":3,"points":[1.0,1.0],"type":"start","width":4.0}',
+        '{"points":[2.0,2.0],"type":"points"}',
+      ]);
+      r = takeAnswer(o, null);
+      expect(r.local, 1);
+      o = r.outbox;
+      expect(o.awaiting, isEmpty);
+      expect(o.seen, 2);
+      expect(o.startSentMs, isEmpty);
+      expect(encoded(o.inFlight), ['{"points":[2.0,2.0],"type":"points"}']);
+      final stray = takeAnswer(o, 8);
+      expect(stray.local, isNull);
+      expect(identical(stray.outbox, o), isTrue);
+    });
+
+    test('lostConnection puts inFlight back in front in send order with its '
+        'seqs; a held stroke still waits and later removals still pass it; '
+        'the next send goes at once (FR-12, FR-13; 003 FR-30, Q17)', () {
+      var o = queueStroke(emptyOutbox, [start(0, 0), end], 0); // seq 0
+      o = sendAt(o, 0);
+      o = queueRemovals(o, [own(0)]); // held, seq 0
+      o = queueStroke(o, [start(5, 5), end], 1); // seq 1, held behind it
+      o = queueRemovals(o, [other(3)]); // seq 1
+      o = sendAt(o, 50); // end of 0
+      o = sendAt(o, 100); // erase [3]
+      expect(o.queue.map((i) => i.local), [1, 1]);
+      o = lostConnection(o);
+      expect(o.inFlight, isEmpty);
+      expect(o.lastSentMs, isNull);
+      expect(o.startSentMs, isEmpty);
+      expect(o.awaiting, [0]);
+      expect(o.held, [(local: 0, seq: 0)]);
+      expect(encoded(o.queue), [
+        startJson,
+        endJson,
+        eraseJson([3]),
+        '{"color":3,"points":[5.0,5.0],"type":"start","width":4.0}',
+        endJson,
+      ]);
+      expect([for (final i in o.queue) i.seq], [0, 0, 1, 1, 1]);
+      expect([for (final i in o.queue) i.local], [0, 0, null, 1, 1]);
+      final r = drive([
+        (0, (_) => queueRemovals(o, [other(4)])),
+        (1000, answer(0, 7)),
+      ]);
+      expect(wire(r.sent), [
+        (0, startJson),
+        (50, endJson),
+        (100, eraseJson([3, 4])),
+        (1000, eraseJson([7])),
+        (1050, '{"color":3,"points":[5.0,5.0],"type":"start","width":4.0}'),
+        (1100, endJson),
+      ]);
+    });
+
+    test("003 FR-32's 5 s stop at a loss and count again from the resend "
+        '(FR-23)', () {
+      var o = queueStroke(emptyOutbox, [start(0, 0), end], 0);
+      o = sendAt(o, 0);
+      o = queueRemovals(o, [own(0)]);
+      o = sendAt(o, 50);
+      expect(nextStrokeSend(o, 4999).wakeAtMs, 5000);
+      o = lostConnection(o);
+      final after = nextStrokeSend(o, 9000); // the resend
+      expect(after.expired, isFalse);
+      expect(after.send!.type, MessageType.START);
+      expect(after.outbox.startSentMs, {0: 9000});
+      final end1 = nextStrokeSend(after.outbox, 9050);
+      expect(end1.send, same(end));
+      expect(end1.wakeAtMs, 14000);
+      expect(nextStrokeSend(end1.outbox, 13999).expired, isFalse);
+      expect(nextStrokeSend(end1.outbox, 14000).expired, isTrue);
+    });
+
+    test('an own stroke erased before its start was sent is never sent, nor '
+        'its removal: while Connected (FR-24, Q18, Q26)', () {
+      final r = drive([
+        (0, queue([start(0, 0), end], 0)),
+        (10, queue([start(1, 1), pt(2, 2), end], 1)),
+        (20, remove([own(1)])),
+        (1000, answer(0, 7)),
+      ]);
+      expect(wire(r.sent), [(0, startJson), (50, endJson)]);
+      final o = queueRemovals(
+        queueStroke(
+          queueStroke(emptyOutbox, [start(0, 0)], 0),
+          [start(1, 1), pt(2, 2), end],
+          1,
+        ),
+        [own(1)],
+      );
+      expect(encoded(o.queue), [startJson]); // the other stroke's start stays
+      expect(o.held, isEmpty);
+    });
+
+    test('… while held under 003 FR-30 (FR-24, Q26)', () {
+      final r = drive([
+        (0, queue([start(0, 0), end], 0)),
+        (60, remove([own(0)])),
+        (100, queue([start(1, 1), pt(2, 2), end], 1)),
+        (200, remove([own(1)])),
+        (300, queue([start(3, 3), end], 2)),
+        (1000, answer(0, 7)),
+      ]);
+      expect(r.expiredAt, isNull);
+      expect(wire(r.sent), [
+        (0, startJson),
+        (50, endJson),
+        (1000, eraseJson([7])),
+        (1050, '{"color":3,"points":[3.0,3.0],"type":"start","width":4.0}'),
+        (1100, endJson),
+      ]);
+    });
+
+    test('… after a loss, before its start went out (FR-24, Q32)', () {
+      var o = queueStroke(emptyOutbox, [start(0, 0), end], 0);
+      o = sendAt(queueStroke(o, [start(1, 1), pt(2, 2), end], 1), 0);
+      o = sendAt(o, 50); // the end of 0; stroke 1 not sent
+      o = queueRemovals(lostConnection(o), [own(1)]);
+      expect(encoded(o.queue), [startJson, endJson]);
+      expect([for (final i in o.queue) i.local], [0, 0]);
+      expect(o.held, isEmpty);
+    });
+
+    test('an own stroke whose start is awaiting is held, not dropped, even '
+        'with the start back in the queue after a loss (003 FR-13, FR-23)', () {
+      var o = queueStroke(emptyOutbox, [start(0, 0), end], 0);
+      o = sendAt(o, 0);
+      final held = queueRemovals(o, [own(0)]);
+      expect(held.held, [(local: 0, seq: 0)]);
+      expect(held.queue, hasLength(1));
+      final lost = queueRemovals(lostConnection(o), [own(0)]);
+      expect(lost.held, [(local: 0, seq: 0)]);
+      expect(encoded(lost.queue), [startJson, endJson]);
+    });
+
+    test('a stroke whose start was sent and answered is not dropped as '
+        'unsent, even if the board left it unnumbered (FR-24 applies only to '
+        'a start still queued)', () {
+      var o = queueStroke(emptyOutbox, [start(0, 0), end], 0);
+      o = sendAt(o, 0);
+      o = takeAnswer(o, 7).outbox; // the end still queued
+      final r = queueRemovals(o, [own(0)]);
+      expect(encoded(r.queue), [endJson]);
+      expect(r.held, [(local: 0, seq: 0)]);
+    });
+
+    test('hasUnsent: queued or held changes count, in-flight ones do not '
+        '(FR-20, Q29, Q31)', () {
+      expect(hasUnsent(emptyOutbox), isFalse);
+      var o = queueStroke(emptyOutbox, [start(0, 0), end], 0);
+      expect(hasUnsent(o), isTrue);
+      o = sendAt(o, 0);
+      expect(hasUnsent(o), isTrue); // the end is queued
+      o = sendAt(o, 50);
+      expect(o.queue, isEmpty);
+      expect(hasUnsent(o), isFalse); // only in flight
+      final held = queueRemovals(o, [own(0)]);
+      expect(held.queue, isEmpty);
+      expect(hasUnsent(held), isTrue);
+      expect(hasUnsent(lostConnection(o)), isTrue);
+    });
   });
 }
 

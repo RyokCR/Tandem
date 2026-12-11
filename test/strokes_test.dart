@@ -70,7 +70,6 @@ Board removeLocally(Board b, List<Stroke> gone) => (
   drawing: b.drawing,
   lastPointMs: b.lastPointMs,
   nextLocal: b.nextLocal,
-  answered: b.answered,
   color: b.color,
   width: b.width,
   notice: b.notice,
@@ -107,7 +106,9 @@ Stroke strokeOf(List<double> points, double width) => (
 /// answers the drawer with `accepted`, forwards the stroke with its identity
 /// to the others, applies erases to finished strokes on its board (ignoring
 /// the rest) and forwards only what it removed, and sends the board to a
-/// joiner. A tab's removal of its own unanswered stroke is held until its
+/// joiner. A tab matches each `accepted`/`refused` to its oldest start still
+/// awaiting an answer, in send order, and applies it with [answerStroke]
+/// (004 D6). A tab's removal of its own unanswered stroke is held until its
 /// `accepted` (FR-13, as RoomClient with the outbox). Each tab's messages to
 /// and from the server wait in queues that the test delivers one at a time,
 /// in the order it chooses.
@@ -117,6 +118,7 @@ class Sim {
   final down = <int, List<Message>>{};
   final strokes = <int, ({int color, double width, List<double> points})>{};
   final held = <int, Set<int>>{};
+  final awaiting = <int, List<int>>{};
   final _done = <int>{};
   final _drawing = <int, int>{};
   var _next = 0;
@@ -126,6 +128,7 @@ class Sim {
     boards[tab] = admittedBoard(tab);
     up[tab] = [];
     held[tab] = {};
+    awaiting[tab] = [];
     down[tab] = [
       for (final MapEntry(key: n, value: s) in strokes.entries) ...[
         start(n, s.color, s.width, [...s.points]),
@@ -138,6 +141,9 @@ class Sim {
     final r = step(boards[tab]!);
     boards[tab] = r.board;
     up[tab]!.addAll(r.send);
+    if (r.send.any((m) => m.type == MessageType.START)) {
+      awaiting[tab]!.add(r.board.drawing!);
+    }
   }
 
   /// The tab erases its finished strokes that [pick] chooses: removed from
@@ -201,10 +207,15 @@ class Sim {
 
   void deliver(int tab) {
     final m = down[tab]!.removeAt(0);
-    final local = boards[tab]!.answered;
-    boards[tab] = applyStrokeMessage(boards[tab]!, m);
-    if (m.type == MessageType.ACCEPTED && held[tab]!.remove(local)) {
-      up[tab]!.add(erase([m.stroke!]));
+    if (m.type != MessageType.ACCEPTED && m.type != MessageType.REFUSED) {
+      boards[tab] = applyStrokeMessage(boards[tab]!, m);
+      return;
+    }
+    final local = awaiting[tab]!.removeAt(0);
+    final n = m.type == MessageType.ACCEPTED ? m.stroke : null;
+    boards[tab] = answerStroke(boards[tab]!, local, n);
+    if (held[tab]!.remove(local) && n != null) {
+      up[tab]!.add(erase([n]));
     }
   }
 
@@ -235,7 +246,7 @@ class Sim {
         ],
         reason: 'tab $tab',
       );
-      expect(b.answered, b.nextLocal, reason: 'tab $tab');
+      expect(awaiting[tab], isEmpty, reason: 'tab $tab');
       expect(held[tab], isEmpty, reason: 'tab $tab');
     }
   }
@@ -249,7 +260,6 @@ void main() {
       expect(b.strokes, isEmpty);
       expect(b.drawing, isNull);
       expect(b.notice, isFalse);
-      expect(b.answered, 0);
       expect(b.erasing, isFalse);
       expect(b.eraser, 12.0);
       expect(b.erase, isNull);
@@ -397,55 +407,50 @@ void main() {
     });
 
     test('accepted numbers the own stroke being answered with an identity '
-        'above the last, gaps allowed (D3, FR-18, FR-28, 003 D4)', () {
+        'above the last, gaps allowed (D3, FR-18, FR-28, 003 D4; 004 D6: '
+        'through answerStroke)', () {
       final two = drawn(drawn(admittedBoard(2)));
-      final b = applyStrokeMessage(two, accepted(0));
+      final b = answerStroke(two, 0, 0);
       expect(b.strokes.map((s) => (s.number, s.local)), [(0, 0), (null, 1)]);
-      expect(b.answered, 1);
-      final gap = applyStrokeMessage(b, accepted(4));
+      final gap = answerStroke(b, 1, 4);
       expect(gap.strokes.map((s) => (s.number, s.local)), [(0, 0), (4, 1)]);
-      expect(gap.answered, 2);
-      final skip = applyStrokeMessage(two, accepted(3));
+      final skip = answerStroke(two, 0, 3);
       expect(skip.strokes.map((s) => (s.number, s.local)), [(3, 0), (null, 1)]);
       final none = finished(1);
-      expect(identical(applyStrokeMessage(none, accepted(1)), none), isTrue);
-      expect(identical(applyStrokeMessage(gap, accepted(5)), gap), isTrue);
+      expect(identical(answerStroke(none, 0, 1), none), isTrue);
+      expect(identical(answerStroke(gap, 2, 5), gap), isTrue);
       // An identity at or below the last numbered one never numbers it.
-      final low = applyStrokeMessage(drawn(finished(3)), accepted(2));
+      final low = answerStroke(drawn(finished(3)), 0, 2);
       expect(low.strokes.map((s) => s.number), [0, 1, 2, null]);
-      expect(low.answered, 1);
     });
 
     test('accepted for an own stroke already erased changes nothing on the '
-        'board but advances answered; the next accepted goes to the next own '
-        'stroke (FR-13, FR-28, 003 D4)', () {
+        'board; the next accepted goes to the next own stroke (FR-13, FR-28, '
+        '003 D4; 004 D6)', () {
       var b = drawn(drawn(admittedBoard(2)));
       b = removeLocally(b, [b.strokes.first]);
       b = applyStrokeMessage(b, start(0, 5, 4, [9, 9]));
-      final a = applyStrokeMessage(b, accepted(1));
+      final a = answerStroke(b, 0, 1);
       expect(a.strokes, b.strokes);
-      expect(a.answered, 1);
-      final c = applyStrokeMessage(a, accepted(2));
+      final c = answerStroke(a, 1, 2);
       expect(c.strokes.map((s) => (s.number, s.local)), [(0, null), (2, 1)]);
-      expect(c.answered, 2);
     });
 
-    test('refused for an own stroke already erased shows the notice and '
-        'advances answered (FR-13, 002 FR-24)', () {
+    test('refused for an own stroke already erased shows the notice (FR-13, '
+        '002 FR-24; 004 D6)', () {
       var b = drawn(drawn(admittedBoard(2)));
       b = removeLocally(b, [b.strokes.first]);
-      final r = applyStrokeMessage(b, refused);
+      final r = answerStroke(b, 0, null);
       expect(r.notice, isTrue);
       expect(r.strokes, b.strokes);
-      expect(r.answered, 1);
-      final c = applyStrokeMessage(r, accepted(0));
+      final c = answerStroke(r, 1, 0);
       expect(c.strokes.map((s) => (s.number, s.local)), [(0, 1)]);
     });
 
     test('accepted while the own stroke is in progress: it keeps growing '
         '(FR-2)', () {
       var b = pressStroke(admittedBoard(2), const Offset(1, 1), 0).board;
-      b = applyStrokeMessage(b, accepted(0));
+      b = answerStroke(b, 0, 0);
       final r = moveStroke(b, const Offset(2, 2), 16);
       expect(wire(r.send), [
         pointsWire([2, 2]),
@@ -464,18 +469,17 @@ void main() {
       ]);
     });
 
-    test('refused removes the oldest own unanswered stroke, even if ended, '
-        'and shows the notice (FR-24)', () {
+    test('refused removes the own stroke, even if ended, and shows the notice '
+        '(FR-24; 004 D6)', () {
       var b = applyStrokeMessage(admittedBoard(2), start(0, 5, 4, [9, 9]));
       b = pressed(drawn(b));
-      b = applyStrokeMessage(b, refused);
+      b = answerStroke(b, 0, null);
       expect(b.notice, isTrue);
       expect(b.strokes.map((s) => (s.number, s.local)), [(0, null), (null, 1)]);
       expect(b.drawing, 1);
-      expect(b.answered, 1);
       // Refusing the stroke in progress ends it there: the held button draws
       // nothing more (FR-28).
-      b = applyStrokeMessage(b, refused);
+      b = answerStroke(b, 1, null);
       expect(b.strokes.map((s) => s.number), [0]);
       expect(b.drawing, isNull);
       final move = moveStroke(b, const Offset(5, 5), 100);
@@ -484,11 +488,56 @@ void main() {
       expect(releaseStroke(b, const Offset(5, 5), 100).send, isEmpty);
     });
 
-    test('refused with no own unanswered stroke changes nothing', () {
+    test('applyStrokeMessage ignores accepted and refused: answers go through '
+        'answerStroke (004 D6)', () {
       final b = finished(1);
       expect(identical(applyStrokeMessage(b, refused), b), isTrue);
-      final a = applyStrokeMessage(drawn(b), accepted(1));
-      expect(identical(applyStrokeMessage(a, refused), a), isTrue);
+      final d = drawn(b);
+      expect(identical(applyStrokeMessage(d, accepted(1)), d), isTrue);
+      expect(identical(applyStrokeMessage(d, refused), d), isTrue);
+    });
+
+    test('answerStroke moves a numbered own stroke right after the numbered '
+        'strokes, even when it is not the oldest own one (004 D6, 002 '
+        'FR-18)', () {
+      var b = applyStrokeMessage(admittedBoard(2), start(0, 5, 4, [9, 9]));
+      b = drawn(drawn(drawn(b))); // own 0, 1, 2
+      final a = answerStroke(b, 1, 3);
+      expect(a.strokes.map((s) => (s.number, s.local)), [
+        (0, null),
+        (3, 1),
+        (null, 0),
+        (null, 2),
+      ]);
+      final c = answerStroke(a, 2, 5);
+      expect(c.strokes.map((s) => (s.number, s.local)), [
+        (0, null),
+        (3, 1),
+        (5, 2),
+        (null, 0),
+      ]);
+      expect(c.drawing, isNull);
+      expect(c.notice, isFalse);
+    });
+
+    test('answerStroke refusal removes that own stroke wherever it is, shows '
+        'the notice and clears drawing only for it; a stroke not on the board '
+        'changes nothing but the notice (004 D6, FR-16; 002 FR-24)', () {
+      var b = drawn(drawn(admittedBoard(2)));
+      b = pressed(b); // own 0, 1 ended, 2 in progress
+      final r = answerStroke(b, 1, null);
+      expect(r.strokes.map((s) => s.local), [0, 2]);
+      expect(r.notice, isTrue);
+      expect(r.drawing, 2);
+      final gone = answerStroke(r, 1, null);
+      expect(gone.strokes, r.strokes);
+      expect(gone.drawing, 2);
+      expect(b.notice, isFalse);
+      final off = answerStroke(b, 7, null);
+      expect(off.notice, isTrue);
+      expect(off.strokes, b.strokes);
+      expect(off.drawing, 2);
+      expect(identical(answerStroke(r, 7, 4), r), isTrue);
     });
 
     test('erase removes the named strokes by identity and keeps the order of '
@@ -506,9 +555,10 @@ void main() {
       ]);
       expect(e.notice, isFalse);
       // Later messages for the remaining ones still find them by identity.
-      final p = applyStrokeMessage(
+      final p = answerStroke(
         applyStrokeMessage(e, start(7, 1, 4, [1, 1])),
-        accepted(8),
+        0,
+        8,
       );
       expect(p.strokes.map((s) => s.number), [0, 2, 3, 7, 8]);
       for (final m in [
@@ -540,7 +590,7 @@ void main() {
       expect(applyStrokeMessage(still, erase([4, 5])).notice, isFalse);
       // A refused stroke's notice with fewer than 500 on the board stays until
       // an erase removes something (FR-19, Q18).
-      final refusedNotice = applyStrokeMessage(drawn(finished(3)), refused);
+      final refusedNotice = answerStroke(drawn(finished(3)), 0, null);
       expect(refusedNotice.notice, isTrue);
       expect(
         identical(applyStrokeMessage(refusedNotice, erase([7])), refusedNotice),
@@ -784,7 +834,6 @@ void main() {
       drawing: 0,
       lastPointMs: 7,
       nextLocal: 1,
-      answered: 0,
       color: 1,
       width: 4.0,
       notice: true,
@@ -798,8 +847,8 @@ void main() {
     final w = withSelection(c, width: 8);
     expect((w.color, w.width), (9, 8.0));
     expect(
-      (w.strokes, w.drawing, w.lastPointMs, w.nextLocal, w.answered, w.notice),
-      (b.strokes, 0, 7, 1, 0, true),
+      (w.strokes, w.drawing, w.lastPointMs, w.nextLocal, w.notice),
+      (b.strokes, 0, 7, 1, true),
     );
     expect((w.erasing, w.eraser), (false, 24.0));
     // The color or width already selected still selects drawing (FR-4).
@@ -871,7 +920,7 @@ void main() {
     expect(finishedPrefix(b), 3);
     b = drawn(b);
     expect(finishedPrefix(b), 3);
-    b = applyStrokeMessage(b, accepted(3));
+    b = answerStroke(b, 0, 3);
     expect(finishedPrefix(b), 4);
     expect(finishedPrefix(admittedBoard(0)), 0);
   });
@@ -1202,13 +1251,14 @@ void main() {
       expect(r.board.notice, isFalse);
       // A refused stroke's notice with fewer than 500 on the board (Q18).
       final refusedNotice = erasingWith(
-        applyStrokeMessage(
+        answerStroke(
           drawn(
             boardWith([
               [100, 100],
             ]),
           ),
-          refused,
+          0,
+          null,
         ),
       );
       expect(refusedNotice.notice, isTrue);
@@ -1224,7 +1274,7 @@ void main() {
 
     test('starting a stroke hides the notice (FR-31); a press that starts '
         'none keeps it (002 FR-23)', () {
-      final b = applyStrokeMessage(drawn(finished(3)), refused);
+      final b = answerStroke(drawn(finished(3)), 0, null);
       expect(b.notice, isTrue);
       final r = pressStroke(b, const Offset(5, 5), 0);
       expect(r.send.single.type, MessageType.START);
@@ -1485,7 +1535,7 @@ void main() {
         for (var i = 0; i < 3; i++) {
           sim.deliver(0); // accepted(0), start(1), end(1)
         }
-        expect(sim.boards[0]!.answered, 1);
+        expect(sim.awaiting[0], [1]);
         expect(sim.up[0]!.single.strokes, [0]);
         sim.serve(0); // A's erase of 0: already erased by B, ignored
         expect(sim.erased, 2);
