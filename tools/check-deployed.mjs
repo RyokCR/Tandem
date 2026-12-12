@@ -16,6 +16,8 @@ import { isDeepStrictEqual } from "node:util";
 
 const TIMEOUT_MS = 10_000; // per awaited message; generous for a public address
 const QUIET_MS = 1500; // how long "nothing more arrives" is watched
+const SHOWN = 5; // a timeout names this many of the last messages received, cut to SHOWN_CHARS each
+const SHOWN_CHARS = 120;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const newRoomId = () => randomBytes(16).toString("base64url"); // 22 well-formed characters
 
@@ -23,7 +25,7 @@ const newRoomId = () => randomBytes(16).toString("base64url"); // 22 well-formed
 async function connect(url) {
   const ws = new WebSocket(url);
   ws.binaryType = "arraybuffer";
-  const c = { ws, got: [], closed: false };
+  const c = { ws, got: [], closed: false, count: 0, last: [] }; // count, last: not emptied with `got`
   ws.onmessage = (e) => {
     let m;
     try {
@@ -32,12 +34,16 @@ async function connect(url) {
       m = { unparsable: String(e.data) };
     }
     if (m.type === "ping") ws.send('{"type":"pong"}');
-    else c.got.push(m);
+    else {
+      c.got.push(m);
+      c.count++;
+      c.last = [...c.last, e.data].slice(-SHOWN);
+    }
   };
   ws.onclose = () => (c.closed = true);
   c.until = async (done, what) => {
     for (const end = Date.now() + TIMEOUT_MS; !done(); await sleep(10))
-      if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+      if (Date.now() > end) throw new Error(`timed out waiting for ${what}; this connection (${c.closed ? "closed" : "open"}) received ${c.count} messages, the last ${c.last.length}: ${c.last.map((m) => String(m).slice(0, SHOWN_CHARS)).join(" ")}`);
   };
   c.send = (m) => ws.send(typeof m === "string" ? m : JSON.stringify(m));
   await new Promise((resolve, reject) => {
@@ -493,6 +499,9 @@ async function erases(roomUrl) {
     const b = await join(url);
     a.send(start(1, 4, 10, 10)); // stroke 0, finished
     a.send({ type: "end" });
+    // Two sockets have no order between them: a's stroke must be 0 and finished before b starts (deploy run 2026-12-12).
+    await a.until(() => a.got.some((m) => m.type === "accepted" && m.stroke === 0), "a's accepted");
+    await b.until(() => b.got.some((m) => m.type === "end" && m.stroke === 0), "a's end");
     b.send(start(5, 2, 200, 200)); // stroke 1, in progress
     await b.until(() => b.got.some((m) => m.type === "accepted" && m.stroke === 1), "b's accepted");
     await a.until(() => a.got.some((m) => m.type === "start" && m.stroke === 1), "b's start");
@@ -577,6 +586,7 @@ async function erases(roomUrl) {
     a.send(start(1, 4, 10, 10));
     a.send({ type: "end" });
     await a.until(() => a.got.some((m) => m.type === "accepted" && m.stroke === 0), "accepted 0");
+    await b.until(() => b.got.some((m) => m.type === "end" && m.stroke === 0), "end 0"); // else b's erase may meet it in progress
     drain([a, b]);
     b.send({ type: "erase", strokes: [0] });
     await a.until(() => a.got.length >= 1, "erase 0");
@@ -586,6 +596,7 @@ async function erases(roomUrl) {
     await a.until(() => a.got.some((m) => m.type === "accepted"), "accepted of the next stroke");
     const next = a.got.find((m) => m.type === "accepted").stroke;
     assert(next === 1, `the next stroke got identity ${next}, expected 1 (0 was erased and must not be reused)`);
+    await b.until(() => b.got.some((m) => m.type === "end" && m.stroke === 1), "end 1"); // the joiner below expects it finished
     drain([a, b]);
     b.send({ type: "erase", strokes: [0] }); // already erased: removes nothing, never another stroke
     await sleep(QUIET_MS);
