@@ -1,11 +1,31 @@
 import { describe, expect, it } from "vitest";
-import { JOIN_MAX_MS, formatBreakdown, gridCenter, gridStrokeMessages, joinBreakdown, matchByStroke, matchLatencies, median, parseLine, percentile, strokeMessages } from "./measure.mjs";
+import {
+  CUT_MS,
+  JOIN_MAX_MS,
+  RECONNECTED_MAX_MS,
+  RECONNECT_TRIALS,
+  SYNCED_MAX_MS,
+  formatBreakdown,
+  gridCenter,
+  gridStrokeMessages,
+  joinBreakdown,
+  matchByStroke,
+  matchLatencies,
+  median,
+  parseLine,
+  percentile,
+  strokeMessages,
+  trialVerdict,
+} from "./measure.mjs";
 
 describe("parseLine", () => {
   it("reads the three tandem: kinds", () => {
     expect(parseLine("tandem:sent 1000.5 100.0 200.5")).toEqual({ kind: "sent", t: 1000.5, x: 100, y: 200.5 });
     expect(parseLine("tandem:shown 1010.0 100.0 200.5")).toEqual({ kind: "shown", t: 1010, x: 100, y: 200.5 });
     expect(parseLine("tandem:status 900.2 connected")).toEqual({ kind: "status", t: 900.2, status: "connected" });
+  });
+  it("reads spec 004's status reconnecting", () => {
+    expect(parseLine("tandem:status 1200.7 reconnecting")).toEqual({ kind: "status", t: 1200.7, status: "reconnecting" });
   });
   it("reads the spec 002 kinds: point, point-shown, board", () => {
     expect(parseLine("tandem:point 1000.5 50.0 300.5")).toEqual({ kind: "point", t: 1000.5, x: 50, y: 300.5 });
@@ -342,5 +362,35 @@ describe("gridStrokeMessages", () => {
 describe("JOIN_MAX_MS", () => {
   it("is 002 NFR-2's target: 10 s (Q14)", () => {
     expect(JOIN_MAX_MS).toBe(10_000);
+  });
+});
+
+describe("trialVerdict (004 NFR-1, NFR-2)", () => {
+  it("passes when there is one sample per trial and each is within the limit, the limit included", () => {
+    expect(trialVerdict([100, 15_000, 2000, 0, 14_999.9], 15_000, 5)).toBe(true);
+    expect(trialVerdict([3000, 3000, 3000, 3000, 3000], 3000, 5)).toBe(true);
+  });
+  it("fails when one sample is over the limit, or missing (Infinity)", () => {
+    expect(trialVerdict([100, 15_000.1, 2000, 0, 1], 15_000, 5)).toBe(false);
+    expect(trialVerdict([100, 200, Infinity, 300, 400], 3000, 5)).toBe(false);
+  });
+  it("fails with fewer or more samples than trials", () => {
+    expect(trialVerdict([1, 2, 3, 4], 3000, 5)).toBe(false);
+    expect(trialVerdict([1, 2, 3, 4, 5, 6], 3000, 5)).toBe(false);
+    expect(trialVerdict([], 3000, 5)).toBe(false);
+  });
+  it("does not reorder its input", () => {
+    const samples = [5, 1, 4, 2, 3];
+    trialVerdict(samples, 3000, 5);
+    expect(samples).toEqual([5, 1, 4, 2, 3]);
+  });
+});
+
+describe("spec 004 run constants", () => {
+  it("are NFR-1's and NFR-2's targets: 5 trials, a 60 s cut, Connected within 15 s, shown within 3 s", () => {
+    expect(RECONNECT_TRIALS).toBe(5);
+    expect(CUT_MS).toBe(60_000);
+    expect(RECONNECTED_MAX_MS).toBe(15_000);
+    expect(SYNCED_MAX_MS).toBe(3000);
   });
 });

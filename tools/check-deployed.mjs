@@ -8,7 +8,10 @@
 // Spec 002 (002 plan D12): the server's stroke FRs in a second fresh room, printed `002 FR-x`.
 // FR-17 (showing received points) is the client's: measured by measure.mjs (002 NFR-1).
 // Spec 003 (003 plan D10): the server's erase FRs in fresh rooms, printed `003 FR-x`.
+// Spec 004 (004 plan D11): keyed joins `?tab=&conn=&seen=` in fresh rooms, printed `004 FR-x`.
 import { randomBytes } from "node:crypto";
+import { request as httpRequest } from "node:http";
+import { request as httpsRequest } from "node:https";
 import { isDeepStrictEqual } from "node:util";
 
 const TIMEOUT_MS = 10_000; // per awaited message; generous for a public address
@@ -55,6 +58,7 @@ async function join(url) {
   const welcome = c.got.shift();
   if (welcome.type !== "welcome") throw new Error(`expected welcome, got ${JSON.stringify(welcome)}`);
   c.color = welcome.color;
+  c.life = welcome.life; // spec 004: keyed joins only
   return c;
 }
 
@@ -213,6 +217,7 @@ async function main(base) {
 
   await strokes(roomUrl(newRoomId()));
   await erases(roomUrl);
+  await reconnects(roomUrl);
 }
 
 const start = (color, width, x, y) => ({ type: "start", color, width, points: [x, y] });
@@ -628,6 +633,195 @@ async function erases(roomUrl) {
     await expectGot([[a, [{ type: "accepted", stroke: 500 }]], ...others(a, ps).map((p) => [p, [started]])]);
     await closeAll(ps);
     return "a room filled to 500 one-point strokes refused a start; erasing one sent erase [0] to the others and freed a place, so the next start was accepted with the never-reused identity 500";
+  });
+}
+
+// Spec 004 (004 plan D11). Fresh rooms and fresh tab keys; each check waits for every
+// intended receiver and starts with empty inboxes (as the spec 001 to 003 checks do).
+async function reconnects(roomUrl) {
+  const keyed = (url, tab, conn, seen) => `${url}?tab=${tab}&conn=${conn}&seen=${seen}`;
+  const drain = (ps) => ps.forEach((p) => (p.got.length = 0));
+  const expectGot = async (pairs) => {
+    for (const [p, want] of pairs) await p.until(() => p.got.length >= want.length, `${want.length} messages at color ${p.color}`);
+    await sleep(QUIET_MS);
+    for (const [p, want] of pairs) assert(isDeepStrictEqual(p.got, want), `color ${p.color} got ${show(p.got)}`);
+  };
+  const closeAll = async (ps) => {
+    for (const p of ps) p.ws.close(1000);
+    await Promise.all(ps.map((p) => p.until(() => p.closed, "close")));
+  };
+  const isLife = (v) => Number.isSafeInteger(v) && v >= 0;
+  const open = (p) => !p.closed && p.ws.readyState === WebSocket.OPEN;
+  // A join that must be answered `full` and closed (spec 001 FR-4).
+  const full = async (url) => {
+    const c = await connect(url);
+    await c.until(() => c.closed, "the socket to be closed");
+    assert(isDeepStrictEqual(c.got, [{ type: "full" }]), `got ${show(c.got)}`);
+  };
+  console.log(`check-deployed 004 ${roomUrl("")} (fresh rooms)`);
+
+  await check("004 FR-22", async () => {
+    const url = roomUrl(newRoomId());
+    const tab = newRoomId();
+    const a0 = await join(keyed(url, tab, 0, 0));
+    const b = await join(url);
+    await expectGot([[a0, [{ type: "ready" }]], [b, []]]);
+    assert(isLife(a0.life), `a keyed welcome had life ${show(a0.life)}`);
+    drain([a0, b]);
+    a0.send(start(1, 4, 10, 10));
+    a0.send(points(11, 11, 12, 12));
+    await expectGot([
+      [a0, [{ type: "accepted", stroke: 0 }]],
+      [b, [{ type: "start", stroke: 0, color: 1, width: 4, points: [10, 10] }, { type: "points", stroke: 0, points: [11, 11, 12, 12] }]],
+    ]);
+    drain([a0, b]);
+    const t0 = performance.now();
+    const a1 = await join(keyed(url, tab, 1, 1));
+    await b.until(() => b.got.length >= 2, "end and hide");
+    const ms = performance.now() - t0;
+    await expectGot([
+      [a1, [{ type: "start", stroke: 0, color: 1, width: 4, points: [10, 10, 11, 11, 12, 12] }, { type: "end", stroke: 0 }, { type: "ready", stroke: 0, count: 3 }]],
+      [b, [{ type: "end", stroke: 0 }, { type: "hide", color: a0.color }]],
+    ]);
+    assert(a0.closed, "the earlier connection was not closed");
+    assert(ms <= 2000, `hide took ${ms.toFixed(0)} ms`);
+    await closeAll([a1, b]);
+    return `the tab's conn 1 removed its conn 0 before the board: the board had conn 0's stroke ended at its 3 applied points, ready named it {stroke 0, count 3}; the other got end(0) and hide within ${ms.toFixed(0)} ms (<= 2000); conn 0 closed`;
+  });
+
+  // One room for the next two checks: the tab's conn 0 and 9 others, then its conn 1 live.
+  const url = roomUrl(newRoomId());
+  const tab = newRoomId();
+  let a1 = null;
+  const ps = [];
+  await check("004 FR-22", async () => {
+    const a0 = await join(keyed(url, tab, 0, 0));
+    for (let i = 0; i < 9; i++) ps.push(await join(url));
+    await sleep(QUIET_MS);
+    drain(ps);
+    a1 = await join(keyed(url, tab, 1, 0));
+    await expectGot([[a1, [{ type: "ready" }]], ...ps.map((p) => [p, [{ type: "hide", color: a0.color }]])]);
+    assert(a0.closed, "the earlier connection was not closed");
+    return "a room full only because of the tab's own conn 0 (with 9 others) admitted its conn 1, removing conn 0 (hide to the 9, conn 0 closed)";
+  });
+
+  await check("004 FR-4/FR-5", async () => {
+    assert(a1 && open(a1), "no live conn 1 from the previous check");
+    drain([a1, ...ps]);
+    a1.send(start(2, 2, 20, 20)); // in progress: a removal of conn 1 would show as end + hide
+    await a1.until(() => a1.got.length >= 1, "accepted");
+    await Promise.all(ps.map((p) => p.until(() => p.got.length >= 1, "start")));
+    drain([a1, ...ps]);
+    await full(keyed(url, newRoomId(), 0, 0));
+    await full(keyed(url, tab, 0, 0));
+    await expectGot([[a1, []], ...ps.map((p) => [p, []])]);
+    assert(open(a1), "the tab's live conn 1 was closed");
+    await closeAll([a1, ...ps]);
+    return "with the tab's live conn 1 and 9 others, a join with another key and the tab's late conn 0 each got exactly full and were closed; conn 1 stayed, nothing reached anyone";
+  });
+
+  await check("004 FR-22", async () => {
+    const url = roomUrl(newRoomId());
+    const tab = newRoomId();
+    const b = await join(url);
+    const a1 = await join(keyed(url, tab, 1, 0));
+    a1.send(start(3, 2, 30, 30)); // in progress: a removal would show as end + hide
+    await a1.until(() => a1.got.length >= 2, "ready and accepted");
+    await b.until(() => b.got.length >= 1, "start");
+    drain([a1, b]);
+    const late = await join(keyed(url, tab, 0, 1));
+    const other = await join(keyed(url, newRoomId(), 5, 0));
+    const board = [{ type: "start", stroke: 0, color: 3, width: 2, points: [30, 30] }, { type: "ready" }];
+    await expectGot([[a1, []], [b, []], [late, board], [other, board]]);
+    assert(open(a1), "the tab's live conn 1 was closed");
+    await closeAll([a1, b, late, other]);
+    return "the tab's late conn 0 (after its live conn 1) and another key's conn 5 were admitted and removed nothing: conn 1 stayed open mid-stroke, nobody got end or hide";
+  });
+
+  await check("004 FR-13", async () => {
+    const url = roomUrl(newRoomId());
+    const tab = newRoomId();
+    const a0 = await join(keyed(url, tab, 0, 0));
+    for (let i = 0; i < 3; i++) {
+      a0.send(start(i, 2, 40 + i, 40));
+      a0.send({ type: "end" });
+    }
+    await expectGot([[a0, [{ type: "ready" }, ...[0, 1, 2].map((s) => ({ type: "accepted", stroke: s }))]]]);
+    const board = [0, 1, 2].flatMap((s) => [{ type: "start", stroke: s, color: s, width: 2, points: [40 + s, 40] }, { type: "end", stroke: s }]);
+    const a1 = await join(keyed(url, tab, 1, 1));
+    await expectGot([[a1, [{ type: "accepted", stroke: 1 }, { type: "accepted", stroke: 2 }, ...board, { type: "ready" }]]]);
+    const a2 = await join(keyed(url, tab, 2, 3));
+    await expectGot([[a2, [...board, { type: "ready" }]]]);
+    const a3 = await join(keyed(url, tab, 3, 0));
+    await expectGot([[a3, [0, 1, 2].map((s) => ({ type: "accepted", stroke: s })).concat(board, [{ type: "ready" }])]]);
+    await closeAll([a3]);
+    return "after 3 accepted starts, readmissions with seen 1, 3 and 0 got the answers from the second, none, and all three, right after welcome and before the board";
+  });
+
+  await check("004 FR-17", async () => {
+    const url = roomUrl(newRoomId());
+    const tab = newRoomId();
+    const a0 = await join(keyed(url, tab, 0, 0));
+    const b = await join(keyed(url, newRoomId(), 0, 0));
+    a0.send(start(4, 4, 50, 50));
+    a0.send({ type: "end" });
+    await a0.until(() => a0.got.some((m) => m.type === "accepted"), "accepted");
+    const a1 = await join(keyed(url, tab, 1, 0));
+    assert(isLife(a0.life) && a1.life === a0.life && b.life === a0.life, `lives ${show([a0.life, b.life, a1.life])} across a readmission`);
+    await closeAll([a1, b]);
+    await sleep(QUIET_MS); // let the room process the closes
+    const a2 = await join(keyed(url, tab, 2, 0));
+    await expectGot([[a2, [{ type: "ready" }]]]);
+    assert(isLife(a2.life) && a2.life !== a0.life, `the next life ${show(a2.life)}, the ended one ${show(a0.life)}`);
+    await closeAll([a2]);
+    return `the same life (${a0.life}) across a readmission; after everyone left, the tab's next join got a new life (${a2.life}), no replay and an empty board`;
+  });
+
+  await check("004 FR-22", async () => {
+    const id = newRoomId();
+    const tab = newRoomId();
+    const bad = [
+      `?tab=${tab}&conn=0`,
+      `?tab=${tab}&conn=0&seen=0&x=1`,
+      `?tab=${tab}&conn=0&seen=0&seen=0`,
+      `?tab=${tab.slice(1)}&conn=0&seen=0`,
+      `?tab=${tab.slice(0, 21)}!&conn=0&seen=0`,
+      `?tab=${tab}&conn=01&seen=0`,
+      `?tab=${tab}&conn=-1&seen=0`,
+      `?tab=${tab}&conn=0&seen=1e3`,
+      `?tab=${tab}&conn=0&seen=9007199254740992`,
+      `?tab=${tab}&conn=&seen=0`,
+    ];
+    const statuses = [];
+    for (const q of bad) statuses.push(await upgradeStatus(roomUrl(id) + q));
+    assert(statuses.every((s) => s === 400), `statuses ${show(statuses)}`);
+    const good = await upgradeStatus(keyed(roomUrl(id), tab, 9007199254740991, 9007199254740991));
+    assert(good === 101, `a well-formed keyed join got ${good}`);
+    return `${bad.length} malformed or partial join queries got HTTP 400; a well-formed one (conn and seen 9007199254740991) was upgraded (101)`;
+  });
+}
+
+// The HTTP status of a WebSocket upgrade request to [wsUrl] (101 when upgraded; the socket is then dropped).
+function upgradeStatus(wsUrl) {
+  const u = new URL(wsUrl);
+  const request = u.protocol === "wss:" ? httpsRequest : httpRequest;
+  u.protocol = u.protocol === "wss:" ? "https:" : "http:";
+  return new Promise((resolve, reject) => {
+    const req = request(u, {
+      headers: { Connection: "Upgrade", Upgrade: "websocket", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": randomBytes(16).toString("base64") },
+      timeout: TIMEOUT_MS,
+    });
+    req.on("upgrade", (res, socket) => {
+      socket.destroy();
+      resolve(res.statusCode);
+    });
+    req.on("response", (res) => {
+      res.resume();
+      resolve(res.statusCode);
+    });
+    req.on("timeout", () => req.destroy(new Error(`timed out requesting ${wsUrl}`)));
+    req.on("error", reject);
+    req.end();
   });
 }
 
