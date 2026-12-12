@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -27,44 +28,107 @@ String sEnd(int n) => '{"type":"end","stroke":$n}';
 String sAccepted(int n) => '{"type":"accepted","stroke":$n}';
 const sRefused = '{"type":"refused"}';
 
+// Keyed joins (004 plan: Protocol): `welcome` names the room life; `ready`
+// ends the board, with the stroke the server cut and its applied points.
+String welcomeIn(int life, [int color = 2]) =>
+    '{"type":"welcome","color":$color,"life":$life}';
+String ready([int? stroke, int? count]) =>
+    jsonEncode({'type': 'ready', 'stroke': ?stroke, 'count': ?count});
+
+// Client stroke messages as they reach the wire.
+String cStart(num x, num y, {int color = 2, double width = 4}) =>
+    '{"color":$color,"points":[${x.toDouble()},${y.toDouble()}],'
+    '"type":"start","width":$width}';
+String cPoints(List<num> p) =>
+    '{"points":[${p.map((v) => v.toDouble()).join(',')}],"type":"points"}';
+const cEnd = '{"type":"end"}';
+String cErase(List<int> ns) => '{"strokes":[${ns.join(',')}],"type":"erase"}';
+
 /// Strokes as comparable values: [number, local, color, width, points, done].
 List<List<Object?>> view(Board b) => [
   for (final s in b.strokes)
     [s.number, s.local, s.color, s.width, s.points, s.done],
 ];
 
-/// A RoomClient over a fake socket under fake time. [sent] records what
-/// reached the server side, with the fake time it arrived.
+/// One join attempt seen by the fake server: the `connect` arguments, when it
+/// started, its socket, what reached the server side on it, and whether the
+/// client closed it.
+class Attempt {
+  Attempt(this.conn, this.seen, this.atMs);
+  final int conn, seen, atMs;
+  final controller = StreamChannelController<dynamic>();
+  final sent = <String>[];
+  var closed = false;
+}
+
+/// The server can't be reached: the socket fails at once (004 FR-5).
+void unreachable(Attempt a) => a.controller.foreign.sink
+  ..addError('unreachable')
+  ..close();
+
+/// Keeps the current connection alive (a ping every 20 s) for [ms].
+void stay(Harness h, int ms) {
+  for (var left = ms; left > 0; left -= 20000) {
+    h.receive(ping);
+    h.elapseMs(min(20000, left));
+  }
+}
+
+/// A RoomClient whose `connect` gives one fake socket per attempt, under
+/// fake time (004 plan D8). [sent] records what reached the server side on
+/// any attempt, with the fake time it arrived; [onConnect], if set, acts on
+/// each new attempt (for example [unreachable]).
 class Harness {
-  Harness(this.async, {Duration deadline = const Duration(seconds: 10)}) {
-    controller.foreign.stream.listen(
-      (m) => sent.add((now(), m as String)),
-      onDone: () => closed = true,
-    );
-    client = RoomClient(controller.local, deadline, now);
+  Harness(this.async, {this.onConnect}) {
+    client = RoomClient(_connect, now);
     async.flushMicrotasks();
   }
 
   final FakeAsync async;
-  final controller = StreamChannelController<dynamic>();
+  void Function(Attempt)? onConnect;
+  final attempts = <Attempt>[];
   final sent = <(int, String)>[];
-  var closed = false;
   late final RoomClient client;
   var _clockCalls = 0;
+
+  StreamChannel<dynamic> _connect(int conn, int seen) {
+    final a = Attempt(conn, seen, async.elapsed.inMilliseconds);
+    attempts.add(a);
+    a.controller.foreign.stream.listen((m) {
+      a.sent.add(m as String);
+      sent.add((now(), m));
+    }, onDone: () => a.closed = true);
+    onConnect?.call(a);
+    return a.controller.local;
+  }
 
   int now() {
     // A timer that keeps re-arming at the same instant would hang elapse();
     // fail instead.
-    if (++_clockCalls > 10000) fail('RoomClient never settles');
+    if (++_clockCalls > 20000) fail('RoomClient never settles');
     return async.elapsed.inMilliseconds;
   }
+
+  /// The current (last) attempt's socket.
+  StreamChannelController<dynamic> get controller =>
+      attempts.last.controller;
+  bool get closed => attempts.last.closed;
+  List<int> get startsMs => [for (final a in attempts) a.atMs];
 
   Status get status => client.state.value.status;
   Board get board => client.board.value;
   List<String> get sentMessages => [for (final (_, m) in sent) m];
 
-  void receive(Object raw) {
-    controller.foreign.sink.add(raw);
+  void receive(Object raw) => receiveOn(attempts.last, raw);
+
+  void receiveOn(Attempt a, Object raw) {
+    a.controller.foreign.sink.add(raw);
+    async.flushMicrotasks();
+  }
+
+  /// The current connection drops (an error on the socket).
+  void lose() {
+    controller.foreign.sink.addError('reset');
     async.flushMicrotasks();
   }
 
@@ -89,40 +153,295 @@ void main() {
     });
   });
 
-  test('full -> room-full, channel closed, never Disconnected after (FR-4, '
-      'FR-20)', () {
+  test('full -> room-full, channel closed, no more attempts (FR-4, FR-20; 004 '
+      'FR-5, FR-6)', () {
     fakeAsync((async) {
       final h = Harness(async);
       h.receive(full);
       expect(h.status, Status.roomFull);
       expect(h.closed, isTrue);
-      h.elapseMs(60000);
+      h.elapseMs(3600000);
       expect(h.status, Status.roomFull);
+      expect(h.attempts, hasLength(1));
       expect(h.sent, isEmpty);
     });
   });
 
-  for (final (String name, void Function(Harness) end) in [
-    ('error', (Harness h) => h.controller.foreign.sink.addError('refused')),
-    ('done', (Harness h) => h.controller.foreign.sink.close()),
-  ]) {
-    test('stream $name while Connecting -> Disconnected at once, closed, no '
-        'retry (FR-7, Q14)', () {
+  group('attempts and retrying (004)', () {
+    /// Every status the client shows from now on.
+    List<Status> statuses(Harness h) {
+      final seen = <Status>[];
+      h.client.state.addListener(() => seen.add(h.status));
+      return seen;
+    }
+
+    for (final (String name, void Function(Attempt) fail) in [
+      ('error', unreachable),
+      ('done', (Attempt a) => a.controller.foreign.sink.close()),
+    ]) {
+      test('a first join failing by $name keeps Connecting, closes its '
+          'channel and retries 1 s later; still trying after 1 hour, at FR-2 '
+          'pace, never another status, no startup deadline (FR-5, FR-6, Q1, '
+          'Q19)', () {
+        fakeAsync((async) {
+          final h = Harness(async, onConnect: fail);
+          final shown = statuses(h);
+          expect(h.status, Status.connecting);
+          expect(h.startsMs, [0]);
+          expect(h.attempts.single.closed, isTrue);
+          h.elapseMs(999);
+          expect(h.startsMs, [0]);
+          h.elapseMs(1);
+          expect(h.startsMs, [0, 1000]);
+          h.elapseMs(3600000 - 1000);
+          // The run started with the first attempt: 1 s apart while the
+          // previous attempt started less than 5 minutes into it, then 60 s.
+          expect(h.startsMs, [
+            for (var t = 0; t <= 300000; t += 1000) t,
+            for (var t = 360000; t <= 3600000; t += 60000) t,
+          ]);
+          expect(h.attempts.every((a) => a.closed), isTrue);
+          expect(shown, isEmpty);
+          expect(h.status, Status.connecting);
+          expect(h.sent, isEmpty);
+          // The server is back: the next attempt gets in.
+          h.onConnect = null;
+          h.elapseMs(60000);
+          h.receive(welcome);
+          expect(h.status, Status.connected);
+          expect(shown, [Status.connected]);
+        });
+      });
+    }
+
+    test('an attempt with no admission fails at exactly 10 s, its channel '
+        'closed, and the next starts at once (Definitions: join attempt, '
+        'FR-2)', () {
       fakeAsync((async) {
         final h = Harness(async);
-        end(h);
-        async.flushMicrotasks();
-        expect(h.status, Status.reconnecting);
-        expect(h.closed, isTrue);
-        h.elapseMs(60000);
-        expect(h.status, Status.reconnecting);
-        expect(h.sent, isEmpty);
+        h.elapseMs(9999);
+        expect(h.startsMs, [0]);
+        expect(h.closed, isFalse);
+        h.elapseMs(1);
+        expect(h.startsMs, [0, 10000]);
+        expect(h.attempts.first.closed, isTrue);
+        expect(h.closed, isFalse);
+        expect(h.status, Status.connecting);
+        h.elapseMs(10000);
+        expect(h.startsMs, [0, 10000, 20000]);
       });
     });
-  }
 
-  test('stream error while Connected -> Disconnected, cursors cleared, '
-      'pending update dropped (FR-21)', () {
+    test('a failed attempt\'s late welcome, full or ping is ignored, before '
+        'or after the next attempt starts, and nothing is sent on it (Q33)', () {
+      fakeAsync((async) {
+        // Failed by an error: no current attempt until t = 1000.
+        final h = Harness(
+          async,
+          onConnect: (a) => a.controller.foreign.sink.addError('reset'),
+        );
+        h.onConnect = null;
+        final first = h.attempts.first;
+        h.elapseMs(500);
+        h.receiveOn(first, full);
+        h.receiveOn(first, welcome);
+        h.receiveOn(first, ping);
+        expect(h.status, Status.connecting);
+        h.elapseMs(500);
+        expect(h.startsMs, [0, 1000]);
+        // Timed out: the next attempt has started.
+        h.elapseMs(10000);
+        expect(h.startsMs, [0, 1000, 11000]);
+        final second = h.attempts[1];
+        h.receiveOn(second, full);
+        h.receiveOn(second, welcome);
+        h.receiveOn(second, ping);
+        expect(h.status, Status.connecting);
+        expect(h.attempts, hasLength(3));
+        h.receive('{"type":"welcome","color":7}');
+        expect(h.status, Status.connected);
+        expect(h.board.color, 7);
+        // Late answers after the admission change nothing either.
+        h.receiveOn(first, full);
+        h.receiveOn(second, '{"type":"welcome","color":3}');
+        h.client.pointer(const Offset(1, 1));
+        h.receive(ping);
+        expect((h.status, h.board.color), (Status.connected, 7));
+        expect(first.sent, isEmpty);
+        expect(second.sent, isEmpty);
+        expect(h.attempts.last.sent, [
+          '{"type":"cursor","x":1.0,"y":1.0}',
+          '{"type":"pong"}',
+        ]);
+        expect(first.closed && second.closed, isTrue);
+      });
+    });
+
+    for (final failed in [1, 3]) {
+      test('full on the current attempt while Connecting, after $failed failed '
+          'attempts -> room-full, channel closed, no more attempts (FR-5, '
+          'Q28)', () {
+        fakeAsync((async) {
+          final h = Harness(async, onConnect: unreachable);
+          h.elapseMs(1000 * (failed - 1));
+          expect(h.attempts, hasLength(failed));
+          h.onConnect = null;
+          h.elapseMs(1000);
+          h.receive(full);
+          expect(h.status, Status.roomFull);
+          expect(h.closed, isTrue);
+          h.elapseMs(3600000);
+          expect(h.attempts, hasLength(failed + 1));
+          expect(h.status, Status.roomFull);
+        });
+      });
+    }
+
+    test('full while Reconnecting -> still Reconnecting, that attempt closed, '
+        'the next >= 1 s after it started (FR-4)', () {
+      fakeAsync((async) {
+        final h = Harness(async)..receive(welcome);
+        h.elapseMs(1000);
+        h.lose();
+        expect(h.startsMs, [0, 1000]);
+        h.elapseMs(200);
+        h.receive(full);
+        expect(h.status, Status.reconnecting);
+        expect(h.closed, isTrue);
+        h.elapseMs(799);
+        expect(h.startsMs, [0, 1000]);
+        h.elapseMs(1);
+        expect(h.startsMs, [0, 1000, 2000]);
+        h.receive(welcome);
+        expect(h.status, Status.connected);
+      });
+    });
+
+    test('loss -> Reconnecting at once, cursors hidden, channel closed, next '
+        'attempt at once; then >= 1 s apart, then 60 s apart after the run\'s '
+        'first 5 minutes (FR-1, FR-2)', () {
+      fakeAsync((async) {
+        final h = Harness(async)..receive(welcome);
+        h.receive(cursor(4, 10, 20));
+        h.elapseMs(1000);
+        h.onConnect = unreachable;
+        h.lose();
+        h.expectState(Status.reconnecting, {});
+        expect(h.attempts.first.closed, isTrue);
+        h.elapseMs(500000);
+        expect(h.startsMs, [
+          0,
+          for (var t = 1000; t <= 301000; t += 1000) t,
+          361000,
+          421000,
+          481000,
+        ]);
+        expect(h.status, Status.reconnecting);
+      });
+    });
+
+    test('the run is kept across a readmission lost within 5 minutes: after '
+        'the run\'s first 5 minutes the next attempt waits 60 s from the '
+        'previous start (FR-2, Q24)', () {
+      fakeAsync((async) {
+        final h = Harness(async)..receive(welcome);
+        h.onConnect = unreachable;
+        h.lose(); // run starts at 0
+        h.elapseMs(419999);
+        h.onConnect = null;
+        h.elapseMs(1); // attempt at 420000
+        expect(h.startsMs.last, 420000);
+        h.receive(welcome);
+        h.elapseMs(10000);
+        h.lose(); // Connected 10 s: the same run, in its slow phase
+        expect(h.startsMs.last, 420000);
+        h.elapseMs(49999);
+        expect(h.startsMs.last, 420000);
+        h.elapseMs(1);
+        expect(h.startsMs.last, 480000);
+
+        // Connected 299,999 ms: the same run; an attempt failing at once
+        // then waits 60 s.
+        h.receive(welcome);
+        stay(h, 299999);
+        h.onConnect = unreachable;
+        expect(h.status, Status.connected);
+        h.lose(); // at 779999
+        expect(h.startsMs.last, 779999);
+        h.elapseMs(59999);
+        expect(h.startsMs.last, 779999);
+        h.elapseMs(1);
+        expect(h.startsMs.last, 839999);
+      });
+    });
+
+    test('the run starts over after 5 minutes Connected (FR-2, Q24)', () {
+      fakeAsync((async) {
+        final h = Harness(async)..receive(welcome);
+        h.onConnect = unreachable;
+        h.lose(); // run starts at 0
+        h.elapseMs(419999);
+        h.onConnect = null;
+        h.elapseMs(1);
+        h.receive(welcome); // admitted at 420000 (attempt started then)
+        expect(h.startsMs.last, 420000);
+        stay(h, 300000);
+        expect(h.status, Status.connected);
+        h.onConnect = unreachable;
+        h.lose(); // at 720000: a new run
+        expect(h.startsMs.last, 720000);
+        h.elapseMs(1000);
+        expect(h.startsMs.last, 721000);
+      });
+    });
+
+    test('the run that started with a failed first join goes on through the '
+        'first admission (Definitions: retry run)', () {
+      fakeAsync((async) {
+        final h = Harness(async, onConnect: unreachable);
+        h.elapseMs(359999);
+        h.onConnect = null;
+        h.elapseMs(1); // attempt at 360000, in the slow phase
+        expect(h.startsMs.last, 360000);
+        h.receive(welcome);
+        h.elapseMs(10000);
+        h.onConnect = unreachable;
+        h.lose();
+        expect(h.startsMs.last, 360000);
+        h.elapseMs(50000);
+        expect(h.startsMs.last, 420000);
+      });
+    });
+
+    test('connect gets conn 0, 1, 2 … and the answers seen so far (FR-22; plan '
+        'D1)', () {
+      fakeAsync((async) {
+        final h = Harness(async);
+        h.elapseMs(10000); // conn 0 timed out
+        h.receive(welcome); // conn 1
+        h.client.strokeDown(const Offset(1, 1));
+        h.client.strokeUp(null);
+        h.receive(sAccepted(0));
+        h.elapseMs(100);
+        h.client.strokeDown(const Offset(2, 2));
+        h.client.strokeUp(null);
+        h.receive(sAccepted(1));
+        h.elapseMs(100);
+        h.onConnect = unreachable;
+        h.lose(); // at 10200; attempts at 11000 and 12000
+        h.elapseMs(2000);
+        expect([for (final a in h.attempts) (a.conn, a.seen)], [
+          (0, 0),
+          (1, 0),
+          (2, 2),
+          (3, 2),
+        ]);
+      });
+    });
+  });
+
+  test('loss while Connected -> Reconnecting, cursors hidden, a pending '
+      'cursor update never sent (FR-21; 004 FR-1, FR-10)', () {
     fakeAsync((async) {
       final h = Harness(async);
       h.receive(welcome);
@@ -130,57 +449,66 @@ void main() {
       h.client.pointer(const Offset(1, 1));
       h.elapseMs(10);
       h.client.pointer(const Offset(2, 2)); // pending until t = 50
-      h.controller.foreign.sink.addError('reset');
-      async.flushMicrotasks();
+      h.lose();
       h.expectState(Status.reconnecting, {});
-      expect(h.closed, isTrue);
+      expect(h.attempts.first.closed, isTrue);
       h.elapseMs(1000);
+      expect(h.startsMs, [0, 1000]);
       expect(h.sent, hasLength(1));
     });
   });
 
-  test('no welcome by the deadline -> Disconnected and closed; a late welcome '
-      'is ignored and nothing is sent (FR-7)', () {
+  test('no cursor sends while Reconnecting and none queued; after readmission '
+      'the next pointer movement is sent at once (004 FR-10)', () {
     fakeAsync((async) {
-      final h = Harness(async, deadline: const Duration(milliseconds: 7000));
-      h.elapseMs(6999);
-      expect(h.status, Status.connecting);
+      final h = Harness(async)..receive(welcome);
+      h.elapseMs(1000);
+      h.client.pointer(const Offset(1, 1)); // sent at 1000
+      h.elapseMs(10);
+      h.client.pointer(const Offset(2, 2)); // pending until 1050
+      h.lose(); // at 1010; the next attempt at once
+      h.client.pointer(const Offset(3, 3));
+      h.elapseMs(5);
+      h.client.pointer(null);
+      h.elapseMs(5);
+      h.receive(welcome); // readmitted at 1020
+      expect(h.sentMessages, ['{"type":"cursor","x":1.0,"y":1.0}']);
+      h.client.pointer(const Offset(4, 4));
+      async.flushMicrotasks();
+      expect(h.sent.last, (1020, '{"type":"cursor","x":4.0,"y":4.0}'));
+      h.elapseMs(1000);
+      expect(h.sent, hasLength(2));
+    });
+  });
+
+  test('25 s of silence right after welcome -> Reconnecting (FR-21; 004 '
+      'FR-1)', () {
+    fakeAsync((async) {
+      final h = Harness(async)..receive(welcome);
+      h.elapseMs(24999);
+      expect(h.status, Status.connected);
       h.elapseMs(1);
       expect(h.status, Status.reconnecting);
-      expect(h.closed, isTrue);
-      h.receive(welcome);
-      h.receive(ping);
-      h.client.pointer(const Offset(3, 4));
-      h.elapseMs(1000);
-      expect(h.status, Status.reconnecting);
-      expect(h.sent, isEmpty);
+      expect(h.startsMs, [0, 25000]);
     });
   });
 
-  test('deadline already passed (<= 0) -> Disconnected at once (FR-7)', () {
-    fakeAsync((async) {
-      for (final d in [Duration.zero, const Duration(milliseconds: -5)]) {
-        final h = Harness(async, deadline: d);
-        expect(h.status, Status.reconnecting);
-        expect(h.closed, isTrue);
-      }
-    });
-  });
-
-  test('the deadline does nothing once Connected', () {
+  test('the attempt timeout does nothing once Connected', () {
     fakeAsync((async) {
       final h = Harness(async);
       h.receive(welcome);
       h.elapseMs(9000);
       h.receive(ping);
-      h.elapseMs(2000); // past the 10 s deadline
+      h.elapseMs(2000); // past the attempt's 10 s
       expect(h.status, Status.connected);
       expect(h.closed, isFalse);
+      expect(h.attempts, hasLength(1));
     });
   });
 
-  test('25 s without messages -> Disconnected, cursors cleared, closed; every '
-      'message restarts the watchdog (FR-21)', () {
+  test('25 s without messages -> Reconnecting, cursors hidden, closed, next '
+      'attempt at once; every message restarts the watchdog (FR-21; 004 '
+      'FR-1)', () {
     fakeAsync((async) {
       final h = Harness(async);
       h.receive(welcome);
@@ -195,7 +523,8 @@ void main() {
       expect(h.client.state.value.cursors, {4: const Offset(10, 20)});
       h.elapseMs(1);
       h.expectState(Status.reconnecting, {});
-      expect(h.closed, isTrue);
+      expect(h.attempts.first.closed, isTrue);
+      expect(h.startsMs, [0, 50999]);
     });
   });
 
@@ -324,7 +653,8 @@ void main() {
       });
     });
 
-    test('stroke and selection calls do nothing unless Connected (FR-5)', () {
+    test('stroke and selection calls do nothing while Connecting or room-full '
+        '(FR-5; 004 FR-9)', () {
       fakeAsync((async) {
         final connecting = Harness(async);
         tryDraw(connecting);
@@ -332,19 +662,71 @@ void main() {
         expect(view(connecting.board), isEmpty);
         expect(connecting.sent, isEmpty);
 
+        // Still Connecting after failed attempts (004 FR-5).
+        final retrying = Harness(async, onConnect: unreachable);
+        retrying.elapseMs(5000);
+        tryDraw(retrying);
+        expect(retrying.status, Status.connecting);
+        expect(view(retrying.board), isEmpty);
+        expect((retrying.board.color, retrying.board.width), (0, 4.0));
+
         final roomFull = Harness(async)..receive(full);
         tryDraw(roomFull);
         expect(view(roomFull.board), isEmpty);
         expect(roomFull.sent, isEmpty);
+      });
+    });
 
-        final lost = Harness(async)..receive(welcome);
-        lost.controller.foreign.sink.addError('reset');
-        async.flushMicrotasks();
-        tryDraw(lost);
-        expect(lost.status, Status.reconnecting);
-        expect(view(lost.board), isEmpty);
-        expect((lost.board.color, lost.board.width), (2, 4.0));
-        expect(lost.sent, isEmpty);
+    test('drawing, erasing and selections work while Reconnecting, send '
+        'nothing then, and are kept on readmission; the color is not reset to '
+        'the new cursor color (004 FR-7, FR-11)', () {
+      fakeAsync((async) {
+        final h = Harness(async)..receive(welcome);
+        h.receive(sStart(0, 4, 2, [10, 10]));
+        h.receive(sEnd(0));
+        h.receive(sStart(1, 5, 2, [100, 100]));
+        h.receive(sEnd(1));
+        h.elapseMs(1000);
+        h.lose();
+        expect(h.status, Status.reconnecting);
+        tryDraw(h); // color 5, width 8, a stroke (1,1) (5,5) (9,9)
+        h.client.toggleEraser();
+        h.client.selectEraserSize(24);
+        h.client.strokeDown(const Offset(100, 100)); // erases stroke 1
+        h.client.strokeUp(null);
+        final drawn = [
+          [
+            0,
+            null,
+            4,
+            2.0,
+            [10.0, 10.0],
+            true,
+          ],
+          [
+            null,
+            0,
+            5,
+            8.0,
+            [1.0, 1.0, 5.0, 5.0, 9.0, 9.0],
+            true,
+          ],
+        ];
+        expect(view(h.board), drawn);
+        expect(
+          (h.board.color, h.board.width, h.board.erasing, h.board.eraser),
+          (5, 8.0, true, 24.0),
+        );
+        expect(h.sent, isEmpty);
+        expect(h.status, Status.reconnecting);
+
+        h.receive('{"type":"welcome","color":7}');
+        expect(h.status, Status.connected);
+        expect(view(h.board), drawn);
+        expect(
+          (h.board.color, h.board.width, h.board.erasing, h.board.eraser),
+          (5, 8.0, true, 24.0),
+        );
       });
     });
 
@@ -563,8 +945,9 @@ void main() {
       // The server closing the socket, as FR-27 does.
       ('server close', (Harness h) => h.controller.foreign.sink.close()),
     ]) {
-      test('$name mid-stroke -> Disconnected at once, the stroke ends, every '
-          'stroke stays, nothing more is sent (FR-3, FR-6, FR-27)', () {
+      test('$name mid-stroke -> Reconnecting at once; the stroke goes on and '
+          'ends by release, every stroke stays, nothing is sent while '
+          'Reconnecting (FR-27; 004 FR-1, FR-7, FR-8, FR-21)', () {
         fakeAsync((async) {
           final h = Harness(async)..receive(welcome);
           h.receive(sStart(0, 4, 2, [1, 2]));
@@ -576,7 +959,22 @@ void main() {
           end(h);
           async.flushMicrotasks();
           expect(h.status, Status.reconnecting);
-          expect(h.closed, isTrue);
+          expect(h.attempts.first.closed, isTrue);
+          expect(h.board.drawing, 0);
+          expect(view(h.board).last, [
+            null,
+            0,
+            2,
+            4.0,
+            [1.0, 1.0, 2.0, 2.0],
+            false,
+          ]);
+          h.elapseMs(16);
+          h.client.strokeMove(const Offset(3, 3));
+          h.elapseMs(16);
+          h.client.strokeUp(const Offset(4, 4));
+          h.client.strokeDown(const Offset(5, 5)); // a new stroke
+          h.client.strokeUp(null);
           expect(view(h.board), [
             [
               0,
@@ -591,15 +989,20 @@ void main() {
               0,
               2,
               4.0,
-              [1.0, 1.0, 2.0, 2.0],
+              [1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0],
+              true,
+            ],
+            [
+              null,
+              1,
+              2,
+              4.0,
+              [5.0, 5.0],
               true,
             ],
           ]);
-          expect(h.board.drawing, isNull);
-          h.client.strokeMove(const Offset(3, 3));
-          h.client.strokeDown(const Offset(4, 4));
           h.elapseMs(60000);
-          expect(view(h.board), hasLength(2));
+          expect(h.status, Status.reconnecting);
           expect(h.sentMessages, [
             '{"color":2,"points":[1.0,1.0],"type":"start","width":4.0}',
           ]);
@@ -639,8 +1042,9 @@ void main() {
       });
     });
 
-    test('eraser calls and erase presses do nothing unless Connected (FR-11, '
-        'FR-9)', () {
+    test('eraser calls do nothing while Connecting (FR-11; 004 FR-9); while '
+        'Reconnecting they work and a press erases, sending nothing (004 '
+        'FR-7)', () {
       fakeAsync((async) {
         final connecting = Harness(async);
         connecting.client.toggleEraser();
@@ -650,18 +1054,19 @@ void main() {
           (false, 12.0),
         );
 
-        // Lost with erasing selected: a press erases nothing.
         final lost = twoStrokes(async)..client.toggleEraser();
-        lost.controller.foreign.sink.addError('reset');
-        async.flushMicrotasks();
+        lost.lose();
         lost.client.toggleEraser();
         lost.client.selectEraserSize(4);
-        expect((lost.board.erasing, lost.board.eraser), (true, 12.0));
+        expect((lost.board.erasing, lost.board.eraser), (false, 4.0));
+        lost.client.toggleEraser();
         lost.client.strokeDown(const Offset(10, 10));
         lost.client.strokeMove(const Offset(100, 100));
+        lost.client.strokeUp(const Offset(100, 100));
         lost.elapseMs(1000);
-        expect(lost.board.strokes, hasLength(2));
+        expect(lost.board.strokes, isEmpty);
         expect(lost.board.erase, isNull);
+        expect(lost.status, Status.reconnecting);
         expect(lost.sent, isEmpty);
       });
     });
@@ -808,8 +1213,9 @@ void main() {
     });
 
     test('no answer 5 s after the start of an erased own stroke -> '
-        'Disconnected at once, cursors hidden, closed, the held stroke never '
-        'sent (FR-32, FR-22)', () {
+        'Reconnecting at once, cursors hidden, closed, next attempt at once; '
+        'the stroke in progress goes on; the held stroke not sent (FR-32; '
+        '004 FR-1, FR-8)', () {
       fakeAsync((async) {
         final h = Harness(async)..receive(welcome);
         h.receive(cursor(4, 10, 20));
@@ -827,9 +1233,11 @@ void main() {
         expect(h.status, Status.connected);
         h.elapseMs(1);
         h.expectState(Status.reconnecting, {});
-        expect(h.closed, isTrue);
-        expect(h.board.drawing, isNull);
+        expect(h.attempts.first.closed, isTrue);
+        expect(h.startsMs, [0, 5000]);
+        expect(h.board.drawing, 1);
         expect(h.board.strokes.single.local, 1); // kept on the own board
+        expect(h.board.strokes.single.done, isFalse);
         h.elapseMs(60000);
         expect(h.sentMessages, [
           '{"color":2,"points":[1.0,1.0],"type":"start","width":4.0}',
@@ -856,21 +1264,673 @@ void main() {
       });
     });
 
-    test('loss mid-erase ends it, keeps every removal on the own board and '
-        'sends nothing more (FR-9, FR-22)', () {
+    test('an erase in progress survives the loss and goes on erasing while '
+        'Reconnecting, sending nothing then (004 FR-7, FR-8)', () {
       fakeAsync((async) {
         final h = twoStrokes(async)..client.toggleEraser();
         h.client.strokeDown(const Offset(10, 10)); // erase [0] at t = 0
         h.elapseMs(10);
-        h.client.strokeMove(const Offset(100, 100)); // erase [1] waits
-        h.elapseMs(10);
-        h.controller.foreign.sink.addError('reset');
-        async.flushMicrotasks();
+        h.lose();
         expect(h.status, Status.reconnecting);
+        expect(h.board.erase, isNotNull);
+        expect(h.board.strokes.single.number, 1);
+        h.client.strokeMove(const Offset(100, 100)); // erases [1]
         expect(h.board.strokes, isEmpty);
+        h.client.strokeUp(const Offset(100, 100));
         expect(h.board.erase, isNull);
         h.elapseMs(60000);
         expect(h.sentMessages, ['{"strokes":[0],"type":"erase"}']);
+      });
+    });
+  });
+
+  group('sending across losses and readmissions (004 T7)', () {
+    test('changes made while Reconnecting and during the download go out only '
+        'after ready, the first at once and then every 50 ms in order; nothing '
+        'of the visible board vanishes during the download (004 FR-12, FR-15; '
+        'D7)', () {
+      fakeAsync((async) {
+        final h = Harness(async)..receive(welcomeIn(1));
+        h.receive(sStart(0, 4, 2, [10, 10]));
+        h.receive(sEnd(0));
+        h.receive(sStart(9, 5, 2, [100, 100])); // erased by someone meanwhile
+        h.receive(sEnd(9));
+        h.elapseMs(1000);
+        h.lose(); // at 1000; the next attempt at once
+        expect(h.attempts, hasLength(2));
+        h.client.strokeDown(const Offset(1, 1));
+        h.elapseMs(20);
+        h.client.strokeMove(const Offset(2, 2));
+        h.client.strokeUp(null);
+        h.elapseMs(1000); // 2020
+        h.receive(welcomeIn(1, 7)); // readmitted: the download starts
+        final kept = view(h.board);
+        expect(kept, [
+          [
+            0,
+            null,
+            4,
+            2.0,
+            [10.0, 10.0],
+            true,
+          ],
+          [
+            9,
+            null,
+            5,
+            2.0,
+            [100.0, 100.0],
+            true,
+          ],
+          [
+            null,
+            0,
+            2,
+            4.0,
+            [1.0, 1.0, 2.0, 2.0],
+            true,
+          ],
+        ]);
+        h.receive(sStart(0, 4, 2, [10, 10]));
+        h.receive(sEnd(0));
+        h.receive(sStart(1, 6, 2, [50, 50])); // drawn by someone meanwhile
+        h.receive(sEnd(1));
+        expect(view(h.board), kept); // built aside: nothing shown or gone yet
+        h.client.strokeDown(const Offset(5, 5)); // during the download
+        h.client.strokeUp(null);
+        expect(view(h.board), [
+          ...kept,
+          [
+            null,
+            1,
+            2,
+            4.0,
+            [5.0, 5.0],
+            true,
+          ],
+        ]);
+        h.elapseMs(1000); // 3020
+        expect(h.sent, isEmpty);
+        expect(h.status, Status.connected);
+        h.receive(ready());
+        h.elapseMs(1000);
+        expect(h.sent, [
+          (3020, cStart(1, 1)),
+          (3070, cPoints([2, 2])),
+          (3120, cEnd),
+          (3170, cStart(5, 5)),
+          (3220, cEnd),
+        ]);
+        expect(view(h.board), [
+          [
+            0,
+            null,
+            4,
+            2.0,
+            [10.0, 10.0],
+            true,
+          ],
+          [
+            1,
+            null,
+            6,
+            2.0,
+            [50.0, 50.0],
+            true,
+          ],
+          [
+            null,
+            0,
+            2,
+            4.0,
+            [1.0, 1.0, 2.0, 2.0],
+            true,
+          ],
+          [
+            null,
+            1,
+            2,
+            4.0,
+            [5.0, 5.0],
+            true,
+          ],
+        ]);
+        expect(h.board.color, 2);
+      });
+    });
+
+    /// Server strokes 5 at (100, 100) and 6 at (200, 200); an own stroke at
+    /// (1, 1) (start at 0, end at 50) and erases of 5 (at 100) and 6 (at
+    /// 150), all in flight when the connection is lost at 1000; readmitted
+    /// in the same room life at once.
+    Harness inFlightThenLost(FakeAsync async) {
+      final h = Harness(async)..receive(welcomeIn(1));
+      h.receive(sStart(5, 4, 2, [100, 100]));
+      h.receive(sEnd(5));
+      h.receive(sStart(6, 4, 2, [200, 200]));
+      h.receive(sEnd(6));
+      h.client.strokeDown(const Offset(1, 1));
+      h.client.strokeUp(null);
+      h.client.toggleEraser();
+      h.client.strokeDown(const Offset(100, 100));
+      h.client.strokeUp(null);
+      h.elapseMs(100);
+      h.client.strokeDown(const Offset(200, 200));
+      h.client.strokeUp(null);
+      h.client.toggleEraser();
+      h.elapseMs(900);
+      expect(h.sent, [
+        (0, cStart(1, 1)),
+        (50, cEnd),
+        (100, cErase([5])),
+        (150, cErase([6])),
+      ]);
+      h.lose();
+      h.receive(welcomeIn(1));
+      return h;
+    }
+
+    test('in-flight changes of the lost connection are resent after ready '
+        'when the replay and the board show them not applied (004 FR-12, '
+        'FR-13; D6)', () {
+      fakeAsync((async) {
+        final h = inFlightThenLost(async);
+        h.receive(sStart(5, 4, 2, [100, 100]));
+        h.receive(sEnd(5));
+        h.receive(sStart(6, 4, 2, [200, 200]));
+        h.receive(sEnd(6));
+        h.receive(ready());
+        h.elapseMs(1000);
+        expect(h.sent.sublist(4), [
+          (1000, cStart(1, 1)),
+          (1050, cEnd),
+          (1100, cErase([5, 6])),
+        ]);
+        // The own stroke shows; the strokes its removals name stay hidden.
+        expect(view(h.board), [
+          [
+            null,
+            0,
+            2,
+            4.0,
+            [1.0, 1.0],
+            true,
+          ],
+        ]);
+      });
+    });
+
+    test('in-flight changes the replay and the board show applied are not '
+        'resent (004 FR-13; Definitions: applied)', () {
+      fakeAsync((async) {
+        final h = inFlightThenLost(async);
+        h.receive(sAccepted(7)); // replayed
+        h.receive(sStart(6, 4, 2, [200, 200])); // 5 is gone: erased
+        h.receive(sEnd(6));
+        h.receive(sStart(7, 2, 4, [1, 1]));
+        h.receive(sEnd(7));
+        h.receive(ready());
+        h.elapseMs(1000);
+        expect(h.sent.sublist(4), [(1000, cErase([6]))]);
+        expect(view(h.board), [
+          [
+            7,
+            null,
+            2,
+            4.0,
+            [1.0, 1.0],
+            true,
+          ],
+        ]);
+      });
+    });
+
+    test('a cut stroke\'s second part goes on the wire as a new start at the '
+        'last applied point, right before its first point and ahead of an '
+        'erase made after it; two strokes on the board from ready (004 '
+        'FR-12, FR-14)', () {
+      fakeAsync((async) {
+        final h = Harness(async)..receive(welcomeIn(1));
+        h.receive(sStart(0, 4, 2, [100, 100]));
+        h.receive(sEnd(0));
+        h.client.strokeDown(const Offset(1, 1)); // start at 0
+        h.elapseMs(16);
+        h.client.strokeMove(const Offset(2, 2)); // sent at 50
+        h.elapseMs(50);
+        h.client.strokeMove(const Offset(3, 3)); // due at 100
+        h.receive(sAccepted(1));
+        h.elapseMs(4);
+        expect(h.sentMessages, [cStart(1, 1), cPoints([2, 2])]);
+        h.lose(); // at 70; the next attempt at 1000
+        h.elapseMs(16);
+        h.client.strokeMove(const Offset(4, 4));
+        h.client.strokeUp(null);
+        h.client.toggleEraser();
+        h.client.strokeDown(const Offset(100, 100)); // erases stroke 0
+        h.client.strokeUp(null);
+        h.elapseMs(914); // 1000
+        expect(h.attempts, hasLength(2));
+        h.receive(welcomeIn(1));
+        h.receive(sStart(0, 4, 2, [100, 100]));
+        h.receive(sEnd(0));
+        // The server applied the first two points and ended the stroke.
+        h.receive(sStart(1, 2, 4, [1, 1]));
+        h.receive(sPoints(1, [2, 2]));
+        h.receive(sEnd(1));
+        // One stroke on the drawer's board until ready.
+        expect(view(h.board), [
+          [
+            1,
+            0,
+            2,
+            4.0,
+            [1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0],
+            true,
+          ],
+        ]);
+        h.receive(ready(1, 2));
+        h.elapseMs(1000);
+        expect(h.sent.sublist(2), [
+          (1000, cStart(2, 2)),
+          (1050, cPoints([3, 3, 4, 4])),
+          (1100, cEnd),
+          (1150, cErase([0])),
+        ]);
+        expect(view(h.board), [
+          [
+            1,
+            null,
+            2,
+            4.0,
+            [1.0, 1.0, 2.0, 2.0],
+            true,
+          ],
+          [
+            null,
+            1,
+            2,
+            4.0,
+            [2.0, 2.0, 3.0, 3.0, 4.0, 4.0],
+            true,
+          ],
+        ]);
+      });
+    });
+
+    test('a cut stroke whose first part someone erased meanwhile: its second '
+        'part is still sent from ready\'s count (004 FR-14; D5)', () {
+      fakeAsync((async) {
+        final h = Harness(async)..receive(welcomeIn(1));
+        h.client.strokeDown(const Offset(1, 1)); // start at 0
+        h.elapseMs(16);
+        h.client.strokeMove(const Offset(2, 2)); // sent at 50
+        h.elapseMs(50);
+        h.client.strokeMove(const Offset(3, 3)); // due at 100
+        h.receive(sAccepted(0));
+        h.elapseMs(4);
+        h.lose(); // at 70
+        h.client.strokeUp(null);
+        h.elapseMs(930);
+        h.receive(welcomeIn(1));
+        h.receive(ready(0, 2)); // stroke 0 is no longer on the room's board
+        h.elapseMs(1000);
+        expect(h.attempts.last.sent, [cStart(2, 2), cPoints([3, 3]), cEnd]);
+        expect(view(h.board), [
+          [
+            null,
+            1,
+            2,
+            4.0,
+            [2.0, 2.0, 3.0, 3.0],
+            true,
+          ],
+        ]);
+      });
+    });
+
+    test('after a readmission into a new room life, that life is the tab\'s: '
+        'the next readmission into it is in the same life (004 FR-13, '
+        'FR-17)', () {
+      fakeAsync((async) {
+        final h = Harness(async)..receive(welcomeIn(1));
+        h.elapseMs(1000);
+        h.lose();
+        h.receive(welcomeIn(2));
+        h.receive(ready());
+        h.client.strokeDown(const Offset(1, 1)); // start at 1000
+        h.elapseMs(16);
+        h.client.strokeMove(const Offset(2, 2)); // sent at 1050
+        h.client.strokeUp(null); // end at 1100
+        h.receive(sAccepted(0));
+        h.elapseMs(984); // 2000
+        h.lose();
+        h.receive(welcomeIn(2));
+        h.receive(sStart(0, 2, 4, [1, 1, 2, 2]));
+        h.receive(sEnd(0));
+        h.receive(ready());
+        h.elapseMs(1000);
+        expect(h.attempts.last.sent, isEmpty); // all applied: nothing resent
+        expect([for (final s in h.board.strokes) s.number], [0]);
+      });
+    });
+
+    test('a stroke in progress across a readmission continues as the second '
+        'part and ends at 500 points across both parts (004 FR-8, FR-14)', () {
+      fakeAsync((async) {
+        final h = Harness(async)..receive(welcomeIn(1));
+        var x = 0;
+        void move() {
+          h.elapseMs(16);
+          h.client.strokeMove(Offset((++x).toDouble(), 0));
+        }
+
+        h.client.strokeDown(Offset.zero); // start at 0
+        h.elapseMs(1);
+        h.onConnect = unreachable;
+        h.lose(); // at 1: only the start reached the server
+        for (var i = 0; i < 100; i++) {
+          move();
+        }
+        h.onConnect = null;
+        h.elapseMs(2000 - 1601); // the attempt at 2000 stays
+        expect(h.startsMs.last, 2000);
+        h.receive(welcomeIn(1));
+        h.receive(sAccepted(0)); // replayed
+        h.receive(sStart(0, 2, 4, [0, 0]));
+        h.receive(sEnd(0));
+        for (var i = 0; i < 50; i++) {
+          move(); // during the download
+        }
+        expect(h.board.strokes.single.points, hasLength(2 * 151));
+        h.receive(ready(0, 1));
+        expect(h.board.strokes, hasLength(2));
+        expect(h.board.drawing, 1);
+        for (var i = 0; i < 349; i++) {
+          move(); // the 500th point across both parts ends it
+        }
+        expect(h.board.drawing, isNull);
+        move(); // draws nothing more
+        h.client.strokeUp(null);
+        h.elapseMs(5000);
+        final second = h.board.strokes.last;
+        expect((second.number, second.local, second.done), (null, 1, true));
+        expect(second.points, [
+          for (var k = 0; k < 500; k++) ...[k.toDouble(), 0.0],
+        ]);
+        final wire = h.sentMessages.sublist(1);
+        expect(wire.first, cStart(0, 0));
+        expect(wire.last, cEnd);
+        expect(
+          [
+            for (final m in wire.sublist(1, wire.length - 1))
+              ...(jsonDecode(m)['points'] as List),
+          ],
+          [
+            for (var k = 1; k < 500; k++) ...[k.toDouble(), 0.0],
+          ],
+        );
+      });
+    });
+
+    test('replayed accepted and refused are applied before the board, then '
+        'counted in seen (004 FR-13, FR-16; D4)', () {
+      fakeAsync((async) {
+        final h = Harness(async)..receive(welcomeIn(1));
+        h.client.strokeDown(const Offset(1, 1)); // start at 0, end at 50
+        h.client.strokeUp(null);
+        h.elapseMs(100);
+        h.client.strokeDown(const Offset(5, 5)); // start at 100, end at 150
+        h.client.strokeUp(null);
+        h.elapseMs(900);
+        h.lose(); // at 1000
+        h.receive(welcomeIn(1));
+        h.receive(sAccepted(3));
+        h.receive(sRefused);
+        expect(view(h.board), [
+          [
+            3,
+            0,
+            2,
+            4.0,
+            [1.0, 1.0],
+            true,
+          ],
+        ]);
+        expect(h.board.notice, isTrue);
+        h.receive(sStart(3, 2, 4, [1, 1]));
+        h.receive(sEnd(3));
+        h.receive(ready());
+        h.elapseMs(1000);
+        expect(h.sent, hasLength(4)); // nothing resent
+        expect(view(h.board), [
+          [
+            3,
+            null,
+            2,
+            4.0,
+            [1.0, 1.0],
+            true,
+          ],
+        ]);
+        h.lose();
+        expect((h.attempts.last.conn, h.attempts.last.seen), (2, 2));
+      });
+    });
+
+    test('a new room life: own strokes not fully applied are sent whole, '
+        'numbers cleared, every removal dropped, fully applied ones gone (004 '
+        'FR-17 to FR-19)', () {
+      fakeAsync((async) {
+        final h = Harness(async)..receive(welcomeIn(1));
+        h.receive(sStart(0, 4, 2, [100, 100]));
+        h.receive(sEnd(0));
+        h.client.strokeDown(const Offset(1, 1)); // A: start 0, end 50
+        h.client.strokeUp(null);
+        h.receive(sAccepted(1));
+        h.elapseMs(100);
+        h.client.strokeDown(const Offset(5, 5)); // B: start 100
+        h.elapseMs(20);
+        h.client.strokeMove(const Offset(6, 6)); // points 150
+        h.client.strokeUp(null); // end 200
+        h.elapseMs(100);
+        h.receive(sAccepted(2)); // B's points and end still in flight
+        h.client.toggleEraser();
+        h.client.strokeDown(const Offset(100, 100)); // erase [0] at 220
+        h.client.strokeUp(null);
+        h.client.toggleEraser();
+        h.elapseMs(780);
+        expect(h.sent, hasLength(6));
+        h.lose(); // at 1000
+        h.client.strokeDown(const Offset(10, 10)); // C, while Reconnecting
+        h.client.strokeUp(null);
+        h.receive(welcomeIn(2)); // a new room life
+        h.receive(sStart(0, 9, 2, [50, 50]));
+        h.receive(sEnd(0));
+        h.receive(ready());
+        h.elapseMs(1000);
+        expect(h.sent.sublist(6), [
+          (1000, cStart(5, 5)),
+          (1050, cPoints([6, 6])),
+          (1100, cEnd),
+          (1150, cStart(10, 10)),
+          (1200, cEnd),
+        ]);
+        expect(view(h.board), [
+          [
+            0,
+            null,
+            9,
+            2.0,
+            [50.0, 50.0],
+            true,
+          ],
+          [
+            null,
+            1,
+            2,
+            4.0,
+            [5.0, 5.0, 6.0, 6.0],
+            true,
+          ],
+          [
+            null,
+            2,
+            2,
+            4.0,
+            [10.0, 10.0],
+            true,
+          ],
+        ]);
+      });
+    });
+
+    test('the same room life is kept from the first admission: a readmission '
+        'into it splits rather than resends whole (004 FR-14, FR-17)', () {
+      fakeAsync((async) {
+        for (final (int life, bool same) in [(1, true), (2, false)]) {
+          final h = Harness(async)..receive(welcomeIn(1));
+          h.client.strokeDown(const Offset(1, 1)); // start at 0
+          h.elapseMs(16);
+          h.client.strokeMove(const Offset(2, 2)); // due at 50
+          h.receive(sAccepted(0));
+          h.elapseMs(1000);
+          h.lose();
+          h.receive(welcomeIn(life));
+          if (same) {
+            h.receive(sStart(0, 2, 4, [1, 1]));
+            h.receive(sEnd(0));
+          }
+          h.receive(ready(same ? 0 : null, same ? 1 : null));
+          h.elapseMs(1000);
+          // Same life: the second part from the applied point (1, 1); a new
+          // life: the stroke whole. The same messages either way.
+          expect(h.attempts.last.sent, [cStart(1, 1), cPoints([2, 2])]);
+          expect(
+            [for (final s in h.board.strokes) s.number],
+            same ? [0, null] : [null],
+          );
+        }
+      });
+    });
+
+    test('a server-ended connection (002 FR-27) is a loss: what it carried is '
+        'resent after readmission (004 FR-21)', () {
+      fakeAsync((async) {
+        final h = Harness(async)..receive(welcomeIn(1));
+        h.client.strokeDown(const Offset(1, 1));
+        h.elapseMs(16);
+        h.client.strokeMove(const Offset(2, 2));
+        h.client.strokeUp(null);
+        h.elapseMs(984);
+        expect(h.sentMessages, [cStart(1, 1), cPoints([2, 2]), cEnd]);
+        h.controller.foreign.sink.close(); // the server ends it, at 1000
+        async.flushMicrotasks();
+        expect(h.status, Status.reconnecting);
+        h.receive(welcomeIn(1));
+        h.receive(ready());
+        h.elapseMs(1000);
+        expect(h.attempts.last.sent, [cStart(1, 1), cPoints([2, 2]), cEnd]);
+        expect(h.sent.sublist(3).map((s) => s.$1), [1000, 1050, 1100]);
+      });
+    });
+
+    test('hasUnsent: false with nothing or only in-flight changes; true with '
+        'queued or held ones while Connected, and with changes while '
+        'Reconnecting, those in flight at the loss included (004 FR-20, '
+        'Q29, Q31)', () {
+      fakeAsync((async) {
+        final h = Harness(async);
+        expect(h.client.hasUnsent, isFalse);
+        h.receive(welcomeIn(1));
+        expect(h.client.hasUnsent, isFalse);
+        h.client.strokeDown(const Offset(1, 1)); // start in flight at 0
+        expect(h.client.hasUnsent, isFalse);
+        h.elapseMs(16);
+        h.client.strokeMove(const Offset(2, 2)); // queued until 50
+        expect(h.client.hasUnsent, isTrue);
+        h.elapseMs(34);
+        expect(h.client.hasUnsent, isFalse);
+        h.client.strokeUp(null); // end queued until 100
+        expect(h.client.hasUnsent, isTrue);
+        h.elapseMs(50);
+        expect(h.client.hasUnsent, isFalse);
+        h.client.toggleEraser();
+        h.client.strokeDown(const Offset(1, 1)); // held removal
+        h.client.strokeUp(null);
+        h.elapseMs(1000);
+        expect(h.client.hasUnsent, isTrue);
+        h.receive(sAccepted(0)); // released and sent at once
+        expect(h.sentMessages.last, cErase([0]));
+        expect(h.client.hasUnsent, isFalse);
+        h.lose(); // the points, end and erase in flight are unsent again
+        expect(h.status, Status.reconnecting);
+        expect(h.client.hasUnsent, isTrue);
+      });
+    });
+
+    test('nothing is pumped during the download: a held removal whose 5 s '
+        'clock ran before the loss ends nothing, and its unknown stroke is '
+        'dropped at ready (T6 interim items 1 to 3; 003 FR-32; 004 FR-12, '
+        'FR-23, FR-24)', () {
+      fakeAsync((async) {
+        final h = Harness(async)..receive(welcomeIn(1));
+        h.client.strokeDown(const Offset(1, 1)); // start 0, end 50
+        h.client.strokeUp(null);
+        h.client.toggleEraser();
+        h.client.strokeDown(const Offset(1, 1)); // removal held
+        h.client.strokeUp(null);
+        h.client.toggleEraser();
+        h.elapseMs(1000);
+        h.lose(); // at 1000
+        h.receive(welcomeIn(1));
+        h.elapseMs(6000);
+        h.receive(ping);
+        h.client.strokeDown(const Offset(5, 5)); // at 7000, during download
+        h.client.strokeUp(null);
+        expect(h.status, Status.connected);
+        expect(h.attempts, hasLength(2));
+        expect(h.attempts.last.sent, ['{"type":"pong"}']);
+        h.receive(ready()); // no replay: the start was never applied
+        h.elapseMs(10000);
+        h.receive(ping);
+        expect(h.status, Status.connected);
+        expect(h.attempts.last.sent, [
+          '{"type":"pong"}',
+          cStart(5, 5),
+          cEnd,
+          '{"type":"pong"}',
+        ]);
+        expect(view(h.board), [
+          [
+            null,
+            1,
+            2,
+            4.0,
+            [5.0, 5.0],
+            true,
+          ],
+        ]);
+      });
+    });
+
+    test('a loss during the download: the next readmission downloads the '
+        'room\'s board anew and merges only that (004 D7)', () {
+      fakeAsync((async) {
+        final h = Harness(async)..receive(welcomeIn(1));
+        h.client.strokeDown(const Offset(1, 1));
+        h.client.strokeUp(null);
+        h.elapseMs(1000);
+        h.lose();
+        h.receive(welcomeIn(1));
+        h.receive(sStart(4, 6, 2, [70, 70]));
+        h.elapseMs(1000);
+        h.lose(); // mid-download
+        expect(h.status, Status.reconnecting);
+        h.receive(welcomeIn(1));
+        h.receive(ready());
+        h.elapseMs(1000);
+        expect(h.board.strokes.map((s) => s.number), [null]);
+        expect(h.attempts.last.sent, [cStart(1, 1), cEnd]);
       });
     });
   });

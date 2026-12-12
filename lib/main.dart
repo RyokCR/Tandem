@@ -56,15 +56,16 @@ void main() {
   final scheme = location.protocol == 'https:' ? 'wss' : 'ws';
   int nowMs() => web.window.performance.now().round();
   final measure = Uri.base.queryParameters.containsKey('measure');
-  final channel = WebSocketChannel.connect(
-    Uri.parse('$scheme://${location.host}/ws/$id'),
-  );
-  final client = RoomClient(
-    measure ? _timed(channel) : channel,
-    // The 10 s of FR-7 count from the navigation start.
-    Duration(milliseconds: 10000 - nowMs()),
-    nowMs,
-  );
+  // One socket per join attempt (spec 004 plan D8); the room address as
+  // before until the keyed join (spec 004 T8).
+  StreamChannel<dynamic> connect(int conn, int seen) {
+    final channel = WebSocketChannel.connect(
+      Uri.parse('$scheme://${location.host}/ws/$id'),
+    );
+    return measure ? _timed(channel) : channel;
+  }
+
+  final client = RoomClient(connect, nowMs);
   BoardScreen screen(
     ValueChanged<Offset?> onPointer, {
     ValueChanged<Offset>? onStrokeDown,

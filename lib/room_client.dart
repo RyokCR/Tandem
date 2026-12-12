@@ -15,35 +15,47 @@ import 'throttle.dart';
 /// the server pings every 10 s).
 const watchdogTimeout = Duration(seconds: 25);
 
-/// Thin I/O around the room connection (plan: RoomClient). Never retries:
-/// once the status ends, the channel is closed for good (FR-7).
+/// Opens join attempt [conn] (0, 1, 2 … since page load) of this tab,
+/// telling the server the [seen] start answers received so far (004 plan
+/// D1, D8).
+typedef Connect = StreamChannel<dynamic> Function(int conn, int seen);
+
+/// Thin I/O around the room connection (plan: RoomClient; 004 plan D8):
+/// makes join attempts one at a time through [Connect], keeps trying while
+/// Connecting or Reconnecting at the pace of the retry run (004 FR-2, FR-5),
+/// and stops only at the room-full message.
 class RoomClient {
-  /// [connectDeadline]: what is left of the 10 s to join (FR-7); at most zero
-  /// means Reconnecting at once (spec 004 T3 interim, see [_lost]). [nowMs]: a monotonic millisecond clock.
-  RoomClient(this._channel, Duration connectDeadline, this._nowMs) {
-    if (connectDeadline <= Duration.zero) {
-      _lost();
-      return;
-    }
-    _deadline = Timer(connectDeadline, () {
-      if (_state.value.status == Status.connecting) _lost();
-    });
-    _sub = _channel.stream.listen(
-      _onMessage,
-      onError: (Object _) => _lost(),
-      onDone: _lost,
-    );
-    _restartWatchdog();
+  /// [nowMs]: a monotonic millisecond clock.
+  RoomClient(this._connect, this._nowMs) {
+    _attempt();
   }
 
-  final StreamChannel<dynamic> _channel;
+  final Connect _connect;
   final int Function() _nowMs;
   final _state = ValueNotifier<RoomState>(connecting);
+
+  /// The current attempt's socket (null between attempts and after the
+  /// room-full message), its number and start, and whether a first admission
+  /// happened (004 FR-11).
+  StreamChannel<dynamic>? _channel;
   StreamSubscription<dynamic>? _sub;
-  Timer? _deadline, _watchdog, _wake;
+  var _conn = 0;
+  var _attemptStartMs = 0;
+  var _admitted = false;
+
+  /// The retry run's start and when the tab last showed Connected (004
+  /// Definitions: retry run).
+  int? _runStartMs;
+  var _connectedSinceMs = 0;
+  Timer? _attemptTimer, _watchdog, _wake;
   ThrottleState<Message> _throttle = (lastSentMs: null, pending: null);
 
   ValueListenable<RoomState> get state => _state;
+
+  /// Own changes unsent: queued or held, while Connected or Reconnecting;
+  /// in-flight ones don't count (004 FR-20, Q29, Q31). For the leave-page
+  /// confirmation.
+  bool get hasUnsent => _outboxHasUnsent(_outbox);
 
   /// The strokes and the selection (spec 002 plan D9).
   ValueListenable<Board> get board => _board;
@@ -51,33 +63,45 @@ class RoomClient {
   StrokeOutbox _outbox = emptyOutbox;
   Timer? _strokeWake;
 
+  /// The tab's room life, and the one a readmission's `welcome` names; the
+  /// room's board built aside from a readmission's `welcome` to its `ready`
+  /// (null when no download is in progress; 004 D3, D7).
+  int? _life, _newLife;
+  Board? _incoming;
+
   /// A primary press / move / release at a board position; null when the
-  /// pointer is not over the board. Draws or erases by the tool; ignored
-  /// unless Connected (FR-1 to FR-3, FR-5; 003 FR-7 to FR-9, FR-11).
+  /// pointer is not over the board. Draws or erases by the tool while
+  /// Connected or Reconnecting; ignored otherwise (FR-1 to FR-3, FR-5; 003
+  /// FR-7 to FR-9, FR-11; 004 FR-7, FR-9).
   void strokeDown(Offset pos) => _draw((b, now) => pressBoard(b, pos, now));
   void strokeMove(Offset? pos) => _draw((b, now) => moveBoard(b, pos, now));
   void strokeUp(Offset? pos) => _draw((b, now) => releaseBoard(b, pos, now));
 
   /// Changes the selection for the next strokes; ignored unless Connected
-  /// (FR-9, FR-13).
+  /// or Reconnecting (FR-9, FR-13; 004 FR-7, FR-9).
   void selectColor(int color) =>
       _select(withSelection(_board.value, color: color));
   void selectWidth(double width) =>
       _select(withSelection(_board.value, width: width));
 
   /// The eraser control and the eraser size controls; ignored unless
-  /// Connected (003 FR-3, FR-4, FR-25).
+  /// Connected or Reconnecting (003 FR-3, FR-4, FR-25; 004 FR-7, FR-9).
   void toggleEraser() =>
       _select(withEraser(_board.value, erasing: !_board.value.erasing));
   void selectEraserSize(double hit) =>
       _select(withEraser(_board.value, hit: hit));
 
+  /// Admitted at least once and not stopped: Connected or Reconnecting.
+  bool get _working =>
+      _state.value.status == Status.connected ||
+      _state.value.status == Status.reconnecting;
+
   void _select(Board b) {
-    if (_state.value.status == Status.connected) _board.value = b;
+    if (_working) _board.value = b;
   }
 
   void _draw(BoardStep Function(Board, int) f) {
-    if (_state.value.status != Status.connected) return;
+    if (!_working) return;
     final before = _board.value;
     final step = f(before, _nowMs());
     _board.value = step.board;
@@ -92,9 +116,11 @@ class RoomClient {
   }
 
   /// Sends what the outbox allows now and wakes when it allows more (FR-15,
-  /// FR-16); an own start unanswered for 5 s with its removal held ends the
-  /// connection (003 FR-32).
+  /// FR-16); only while Connected and not downloading a readmission's board
+  /// (004 FR-12). An own start unanswered for 5 s with its removal held ends
+  /// the connection, a loss (003 FR-32; 004 FR-1, FR-23).
   void _pump() {
+    if (_state.value.status != Status.connected || _incoming != null) return;
     final now = _nowMs();
     final r = nextStrokeSend(_outbox, now);
     if (r.expired) return _lost();
@@ -108,25 +134,48 @@ class RoomClient {
   }
 
   /// The pointer's board position, or null when it left the board. Throttled
-  /// (FR-8, FR-19); ignored unless Connected.
+  /// (FR-8, FR-19); ignored unless Connected, so nothing is queued while
+  /// Reconnecting (004 FR-10).
   void pointer(Offset? pos) => _step(
     pos == null
         ? Message(type: MessageType.HIDE)
         : Message(type: MessageType.CURSOR, x: pos.dx, y: pos.dy),
   );
 
+  /// Starts the next join attempt, with [attemptTimeoutMs] to be admitted
+  /// (004 Definitions: join attempt).
+  void _attempt() {
+    _attemptStartMs = _nowMs();
+    final ch = _channel = _connect(_conn++, _outbox.seen);
+    _sub = ch.stream.listen(
+      _onMessage,
+      onError: (Object _) => _ended(),
+      onDone: _ended,
+    );
+    _attemptTimer = Timer(
+      const Duration(milliseconds: attemptTimeoutMs),
+      _fail,
+    );
+  }
+
+  /// The socket ended: before admission the attempt failed; after it the
+  /// connection is lost (004 FR-1, FR-5).
+  void _ended() =>
+      _state.value.status == Status.connected ? _lost() : _fail();
+
   void _onMessage(dynamic raw) {
     final m = _parse(raw);
     if (m == null) return;
-    _restartWatchdog();
-    if (m.type == MessageType.PING && _state.value.status == Status.connected) {
-      _send(Message(type: MessageType.PONG));
-    }
     final was = _state.value.status;
+    if (was == Status.connected) {
+      _restartWatchdog();
+      if (m.type == MessageType.PING) _send(Message(type: MessageType.PONG));
+    }
     _state.value = applyServerMessage(_state.value, m);
     if (was == Status.connected) {
       if (m.type == MessageType.ACCEPTED || m.type == MessageType.REFUSED) {
-        // The answer for the oldest start awaiting one (003 FR-13; 004 D6).
+        // The answer for the oldest start awaiting one, live or replayed
+        // after a readmission's welcome (003 FR-13; 004 FR-13, FR-16, D6).
         final number = m.type == MessageType.ACCEPTED ? m.stroke : null;
         final r = takeAnswer(_outbox, number);
         _outbox = r.outbox;
@@ -134,13 +183,60 @@ class RoomClient {
           _board.value = answerStroke(_board.value, r.local!, number);
           _pump();
         }
+      } else if (_incoming == null) {
+        // Live, or the first admission's board (FR-17, FR-19); a `ready`
+        // with no download in progress changes nothing.
+        _board.value = applyStrokeMessage(_board.value, m);
+      } else if (m.type == MessageType.READY) {
+        _readmitted(m);
       } else {
-        _board.value = applyStrokeMessage(_board.value, m); // FR-17
+        _incoming = applyStrokeMessage(_incoming!, m); // aside (004 D7)
       }
     } else if (_state.value.status == Status.connected) {
-      _board.value = admittedBoard(m.color!); // FR-8, FR-12
+      _admit(m);
+    } else if (_state.value.status == Status.roomFull) {
+      _closeAttempt(); // no more attempts (004 FR-5, FR-6)
+    } else if (m.type == MessageType.FULL) {
+      _fail(); // while Reconnecting: keep trying (004 FR-4)
     }
-    if (_state.value.status == Status.roomFull) _shutdown();
+  }
+
+  /// `welcome` on the current attempt. Only the first admission selects the
+  /// own color, Medium and drawing (FR-8, FR-12; 003 FR-2, FR-24); a
+  /// readmission keeps the board and the selection (004 FR-7, FR-11).
+  void _admit(Message welcome) {
+    _attemptTimer?.cancel();
+    _connectedSinceMs = _nowMs();
+    _restartWatchdog();
+    if (!_admitted) {
+      _admitted = true;
+      _board.value = admittedBoard(welcome.color!);
+      _life = welcome.life;
+    } else {
+      // The room's board is built aside until `ready`; the visible board
+      // stays and takes the participant's input (004 D7).
+      _incoming = emptyBoard;
+      _newLife = welcome.life;
+    }
+  }
+
+  /// A readmission's `ready`: the room's board and the visible one merged,
+  /// the outbox fixed, then sending starts, the first send at once (004
+  /// FR-8, FR-12 to FR-19, FR-23, FR-24; plan Algorithm: readmit).
+  void _readmitted(Message ready) {
+    final r = readmit(
+      _board.value,
+      _incoming!,
+      _outbox,
+      sameLife: _newLife == _life,
+      cutStroke: ready.stroke,
+      cutCount: ready.count,
+    );
+    _incoming = null;
+    _life = _newLife;
+    _board.value = r.board;
+    _outbox = r.outbox;
+    _pump();
   }
 
   void _step(Message? event) {
@@ -161,37 +257,62 @@ class RoomClient {
     _watchdog = Timer(watchdogTimeout, _lost);
   }
 
-  /// Until spec 004 T6 adds retrying, the old Disconnected path shows
-  /// Reconnecting, from Connecting too, and the channel stays closed.
-  void _lost() {
-    _state.value = _state.value.status == Status.connecting
-        ? (status: Status.reconnecting, cursors: const {})
-        : applyConnectionLost(_state.value);
-    _shutdown();
+  /// The current attempt failed before admission: it is closed, so anything
+  /// arriving on it later is ignored (a late admission is left at once), and
+  /// the next one starts at FR-2's pace. A failed first attempt starts the
+  /// retry run (004 Definitions: join attempt, retry run; FR-5; Q33).
+  void _fail() {
+    final now = _nowMs();
+    _closeAttempt();
+    final run = _runStartMs ??= _attemptStartMs;
+    _schedule(nextAttemptAtMs(run, _attemptStartMs, now));
   }
 
-  /// Also ends the own stroke or erase and drops unsent stroke and erase
-  /// messages (FR-3, FR-6; 003 FR-9, FR-22).
-  void _shutdown() {
-    _board.value = endErase(endOwnStroke(_board.value));
-    _outbox = emptyOutbox;
-    _strokeWake?.cancel();
-    _deadline?.cancel();
+  /// The connection is lost (watchdog, error, close, 003 FR-32): Reconnecting
+  /// at once with cursors hidden; the stroke or erase in progress goes on and
+  /// nothing is sent until readmitted, no cursor update included; what was
+  /// in flight is unsent again and 003 FR-32's clocks stop; a board being
+  /// downloaded is dropped; the next attempt in the retry run (004 FR-1,
+  /// FR-2, FR-8, FR-10, FR-13, FR-23).
+  void _lost() {
+    final now = _nowMs();
+    _closeAttempt();
+    _outbox = lostConnection(_outbox);
+    _incoming = null;
+    // Pending wakes then do nothing: no pump or cursor send unless Connected,
+    // and nothing left in the throttle.
+    _throttle = (lastSentMs: null, pending: null);
+    _state.value = applyConnectionLost(_state.value);
+    final run = _runStartMs = runAfterLoss(_runStartMs, _connectedSinceMs, now);
+    _schedule(nextAttemptAtMs(run, _attemptStartMs, now));
+  }
+
+  void _schedule(int atMs) {
+    final wait = atMs - _nowMs();
+    if (wait <= 0) return _attempt();
+    Timer(Duration(milliseconds: wait), _attempt);
+  }
+
+  void _closeAttempt() {
+    _attemptTimer?.cancel();
     _watchdog?.cancel();
-    _wake?.cancel();
     _sub?.cancel();
-    _channel.sink.close();
+    _channel?.sink.close();
+    _channel = null;
   }
 
   /// The server rejects any key it doesn't expect, so absent fields (written
   /// as null by the generated code, or as `[]` for `points`) are dropped. No
   /// valid client message carries an empty list.
-  void _send(Message m) => _channel.sink.add(
+  void _send(Message m) => _channel!.sink.add(
     jsonEncode(
       m.toJson()..removeWhere((_, v) => v == null || (v is List && v.isEmpty)),
     ),
   );
 }
+
+/// [hasUnsent] of the outbox (the getter's name hides it in the class).
+bool _outboxHasUnsent(StrokeOutbox o) => hasUnsent(o);
 
 /// Null for anything that isn't a known message (binary, bad JSON, unknown
 /// type, wrong field types): such messages are ignored.
