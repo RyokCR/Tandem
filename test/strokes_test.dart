@@ -3,6 +3,7 @@ import 'dart:ui';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tandem/protocol.g.dart';
+import 'package:tandem/stroke_outbox.dart';
 import 'package:tandem/strokes.dart';
 
 // Server messages (plan: Protocol).
@@ -76,6 +77,7 @@ Board removeLocally(Board b, List<Stroke> gone) => (
   erasing: b.erasing,
   eraser: b.eraser,
   erase: b.erase,
+  unstarted: b.unstarted,
 );
 
 /// A board with finished numbered strokes 0, 1, … through [points] (flat
@@ -99,6 +101,7 @@ Stroke strokeOf(List<double> points, double width) => (
   width: width,
   points: points,
   done: true,
+  before: 0,
 );
 
 /// Test model of the Room's stroke handling (server/src/index.ts, D3, 003
@@ -250,6 +253,304 @@ class Sim {
       expect(held[tab], isEmpty, reason: 'tab $tab');
     }
   }
+}
+
+/// One room connection in the extended P3 model (spec 004): [alive] while
+/// the network carries it; [up]/[down] the messages not yet served or
+/// delivered; [drawing] the server's stroke in progress over it.
+class Conn {
+  Conn(this.tab, this.conn);
+  final int tab;
+  final int conn;
+  bool alive = true;
+  final up = <Message>[];
+  final down = <Message>[];
+  int? drawing;
+}
+
+class TabLogModel {
+  TabLogModel(this.first);
+  final int first;
+  final answers = <int?>[];
+  int? cutStroke, cutCount;
+}
+
+/// Model of the keyed Room (server/src/index.ts; 004 plan Algorithm: Join,
+/// D2 to D5): a join removes the tab's earlier connections first (a stroke
+/// in progress there ends at its last applied point and is logged as the
+/// tab's cut), then sends `welcome` with the room life, the replayed answers
+/// from `seen`, the board and `ready` with the cut. Nothing that arrives over
+/// a removed connection is applied. The life ends when the last participant
+/// is removed (not by a join's removal) or at a restart. It also checks P3/P4
+/// within a room life: every point coordinate the test draws is unique, so a
+/// coordinate applied twice is an own change applied twice, except a second
+/// part's start at a cut stroke's last applied point (FR-13, FR-14).
+class LifeRoom {
+  final participants = <Conn>[];
+  final conns = <Conn>[];
+  final strokes = <int, ({int color, double width, List<double> points})>{};
+  final done = <int>{};
+  final logs = <int, TabLogModel>{};
+  final applied = <(double, double)>{};
+  final cutPoints = <(double, double)>{};
+  var next = 0;
+  int? life;
+  var lives = 0;
+  var twice = 0;
+  var cuts = 0;
+  var earlierRemoved = 0;
+  var restarts = 0;
+  var emptied = 0;
+
+  Conn join(int tab, int conn, int seen) {
+    final c = Conn(tab, conn);
+    conns.add(c);
+    for (final e in [
+      for (final p in participants)
+        if (p.tab == tab && p.conn < conn) p,
+    ]) {
+      earlierRemoved++;
+      remove(e, keepLife: true);
+    }
+    life ??= ++lives;
+    participants.add(c);
+    c.down.add(Message(type: MessageType.WELCOME, color: tab, life: life));
+    final log = logs.putIfAbsent(tab, () => TabLogModel(seen));
+    for (var i = max(seen, log.first) - log.first; i < log.answers.length; i++) {
+      final a = log.answers[i];
+      c.down.add(a == null ? refused : accepted(a));
+    }
+    for (final MapEntry(key: n, value: s) in strokes.entries) {
+      c.down.add(start(n, s.color, s.width, [...s.points]));
+      if (done.contains(n)) c.down.add(end(n));
+    }
+    c.down.add(
+      Message(type: MessageType.READY, stroke: log.cutStroke, count: log.cutCount),
+    );
+    return c;
+  }
+
+  void _others(Conn from, Message m) {
+    for (final p in participants) {
+      if (p != from && p.alive) p.down.add(m);
+    }
+  }
+
+  void _apply(List<double> ps, {required bool isStart}) {
+    for (var i = 0; i < ps.length; i += 2) {
+      final pt = (ps[i], ps[i + 1]);
+      if (!applied.add(pt) && !(isStart && cutPoints.contains(pt))) twice++;
+    }
+  }
+
+  void serve(Conn c) {
+    final m = c.up.removeAt(0);
+    if (!participants.contains(c)) return; // removed: never applied (FR-22)
+    switch (m.type) {
+      case MessageType.START:
+        if (c.drawing != null) return;
+        final n = next++;
+        _apply(m.points!, isStart: true);
+        strokes[n] = (color: m.color!, width: m.width!, points: [...m.points!]);
+        c.drawing = n;
+        logs[c.tab]!.answers.add(n);
+        if (c.alive) c.down.add(accepted(n));
+        _others(c, start(n, m.color!, m.width!, [...m.points!]));
+      case MessageType.POINTS:
+        final n = c.drawing;
+        if (n == null) return;
+        _apply(m.points!, isStart: false);
+        strokes[n]!.points.addAll(m.points!);
+        _others(c, pointsMsg(n, [...m.points!]));
+      case MessageType.END:
+        if (c.drawing == null) return;
+        _finish(c);
+      case MessageType.ERASE:
+        final gone = [
+          for (final n in m.strokes!)
+            if (done.contains(n) && strokes.containsKey(n)) n,
+        ];
+        for (final n in gone) {
+          strokes.remove(n);
+          done.remove(n);
+        }
+        if (gone.isNotEmpty) _others(c, erase(gone));
+      default:
+        fail('unexpected ${m.type}');
+    }
+  }
+
+  void _finish(Conn c) {
+    final n = c.drawing!;
+    done.add(n);
+    c.drawing = null;
+    _others(c, end(n));
+  }
+
+  void remove(Conn c, {bool keepLife = false}) {
+    if (!participants.remove(c)) return;
+    final n = c.drawing;
+    if (n != null) {
+      final ps = strokes[n]!.points;
+      cuts++;
+      logs[c.tab]!
+        ..cutStroke = n
+        ..cutCount = ps.length ~/ 2;
+      cutPoints.add((ps[ps.length - 2], ps[ps.length - 1]));
+      _finish(c);
+    }
+    if (participants.isEmpty && !keepLife) {
+      emptied++;
+      _endLife();
+    }
+  }
+
+  void _endLife() {
+    strokes.clear();
+    done.clear();
+    logs.clear();
+    applied.clear();
+    cutPoints.clear();
+    next = 0;
+    life = null;
+  }
+
+  /// Every connection is lost and the room keeps nothing (Q20).
+  void restart() {
+    restarts++;
+    for (final p in conns) {
+      p
+        ..alive = false
+        ..up.clear()
+        ..down.clear();
+    }
+    participants.clear();
+    _endLife();
+  }
+}
+
+/// A tab driven as the plan's RoomClient drives its board and outbox (004
+/// plan Algorithm: RoomClient): one attempt at a time with `conn` and
+/// `seen`; the first admission takes the board directly; a readmission
+/// builds the room's board aside and merges it with [readmit] at `ready`;
+/// answers through [takeAnswer] and [answerStroke]; sends only while
+/// Connected and not downloading; a loss puts in-flight sends back.
+class LossTab {
+  LossTab(this.tab, this.room);
+  final int tab;
+  final LifeRoom room;
+  Board board = emptyBoard;
+  Board? incoming;
+  StrokeOutbox o = emptyOutbox;
+  Conn? conn;
+  var conns = 0;
+  var admitted = false;
+  var connected = false;
+  int? life, newLife;
+  var sameLife = 0, newLives = 0, splits = 0, unstarted = 0, losses = 0;
+
+  void join() {
+    conn = room.join(tab, conns++, o.seen);
+    connected = false;
+  }
+
+  /// The tab notices its connection is gone (watchdog, close, 003 FR-32):
+  /// it closes it; what it already sent may still be served until the
+  /// server removes it.
+  void notice() {
+    final c = conn;
+    if (c == null) return;
+    c
+      ..alive = false
+      ..down.clear();
+    if (connected) o = lostConnection(o);
+    connected = false;
+    incoming = null;
+    conn = null;
+    losses++;
+  }
+
+  void deliver() {
+    final m = conn!.down.removeAt(0);
+    switch (m.type) {
+      case MessageType.WELCOME:
+        connected = true;
+        if (!admitted) {
+          admitted = true;
+          board = admittedBoard(tab);
+          life = m.life;
+        } else {
+          incoming = emptyBoard;
+          newLife = m.life;
+        }
+      case MessageType.ACCEPTED || MessageType.REFUSED:
+        final n = m.type == MessageType.ACCEPTED ? m.stroke : null;
+        final r = takeAnswer(o, n);
+        o = r.outbox;
+        if (r.local != null) board = answerStroke(board, r.local!, n);
+      case MessageType.READY:
+        final into = incoming;
+        if (into == null) return; // the first admission's
+        final same = newLife == life;
+        final r = readmit(
+          board,
+          into,
+          o,
+          sameLife: same,
+          cutStroke: m.stroke,
+          cutCount: m.count,
+        );
+        if (same) {
+          sameLife++;
+          if (r.board.nextLocal > board.nextLocal) splits++;
+          if (r.board.unstarted != null && board.unstarted == null) unstarted++;
+        } else {
+          newLives++;
+        }
+        board = r.board;
+        o = r.outbox;
+        life = newLife;
+        incoming = null;
+      default:
+        if (incoming != null) {
+          incoming = applyStrokeMessage(incoming!, m);
+        } else {
+          board = applyStrokeMessage(board, m);
+        }
+    }
+  }
+
+  void pump(int now) {
+    final c = conn;
+    if (c == null || !connected || incoming != null) return;
+    final r = nextStrokeSend(o, now);
+    if (r.expired) return notice();
+    o = r.outbox;
+    if (r.send != null && c.alive) c.up.add(r.send!);
+  }
+
+  void draw(StrokeStep Function(Board) f) {
+    final before = board.drawing;
+    final r = f(board);
+    board = r.board;
+    o = queueStroke(o, r.send, before ?? r.board.drawing);
+  }
+
+  void eraseStrokes(List<Stroke> gone) {
+    if (gone.isEmpty) return;
+    board = removeLocally(board, gone);
+    o = queueRemovals(o, gone);
+  }
+
+  bool get settled =>
+      connected &&
+      conn!.alive &&
+      incoming == null &&
+      o.queue.isEmpty &&
+      o.held.isEmpty &&
+      o.awaiting.isEmpty &&
+      conn!.up.isEmpty &&
+      conn!.down.isEmpty;
 }
 
 void main() {
@@ -827,6 +1128,176 @@ void main() {
     });
   });
 
+  group('second parts (004 FR-8, FR-14, D7)', () {
+    /// A board whose numbered stroke 7 is followed by the own second part 1
+    /// in progress, at [points] with [before] points in the first part;
+    /// [unstarted]: its start is not made yet.
+    Board part(List<double> points, {int before = 0, bool unstarted = true}) =>
+        (
+          strokes: [
+            (
+              number: 7,
+              local: null,
+              color: 2,
+              width: 4,
+              points: const [0, 0, 5, 5],
+              done: true,
+              before: 0,
+            ),
+            (
+              number: null,
+              local: 1,
+              color: 2,
+              width: 8,
+              points: points,
+              done: false,
+              before: before,
+            ),
+          ],
+          drawing: 1,
+          lastPointMs: 0,
+          nextLocal: 2,
+          color: 6,
+          width: 2,
+          notice: false,
+          erasing: false,
+          eraser: defaultEraserHit,
+          erase: null,
+          unstarted: unstarted ? 1 : null,
+        );
+
+    test('new strokes have before 0, from a press and from the server', () {
+      final b = pressStroke(admittedBoard(1), Offset.zero, 0).board;
+      expect(b.strokes.single.before, 0);
+      expect(b.unstarted, isNull);
+      expect(finished(1).strokes.single.before, 0);
+      expect(admittedBoard(1).unstarted, isNull);
+      expect(emptyBoard.unstarted, isNull);
+    });
+
+    test('a second part ends where 500 points across both parts end: before '
+        '+ its points reaching 500 (FR-8)', () {
+      // 497 earlier + 2 here: the next point is the 500th.
+      var r = moveStroke(
+        part([5, 5, 6, 6], before: 497, unstarted: false),
+        const Offset(7, 7),
+        16,
+      );
+      expect(wire(r.send), [
+        pointsWire([7, 7]),
+        endWire,
+      ]);
+      expect(r.board.drawing, isNull);
+      expect(r.board.strokes.last.done, isTrue);
+      // 496 earlier: the stroke goes on.
+      r = moveStroke(
+        part([5, 5, 6, 6], before: 496, unstarted: false),
+        const Offset(7, 7),
+        16,
+      );
+      expect(wire(r.send), [
+        pointsWire([7, 7]),
+      ]);
+      expect(r.board.drawing, 1);
+      // A release that gives the 500th point ends it once.
+      r = releaseStroke(
+        part([5, 5, 6, 6], before: 497, unstarted: false),
+        const Offset(7, 7),
+        16,
+      );
+      expect(wire(r.send), [
+        pointsWire([7, 7]),
+        endWire,
+      ]);
+      expect(r.board.strokes.last.before, 497);
+    });
+
+    test('unstarted: a move within 16 ms records nothing; the first new point '
+        'emits start at the part\'s point, in its color and width, then '
+        'points (D7)', () {
+      expect(wire(moveStroke(part([5, 5]), const Offset(9, 9), 15).send), []);
+      final r = moveStroke(part([5, 5]), const Offset(9, 9), 16);
+      expect(wire(r.send), [
+        startWire(2, 8, [5, 5]),
+        pointsWire([9, 9]),
+      ]);
+      expect(r.board.unstarted, isNull);
+      expect(r.board.drawing, 1);
+      expect(view(r.board).last, [
+        null,
+        1,
+        2,
+        8.0,
+        [5, 5, 9, 9],
+        false,
+      ]);
+      final e = releaseStroke(r.board, null, 30);
+      expect(wire(e.send), [endWire]);
+      expect(e.board.strokes.last.done, isTrue);
+    });
+
+    test('unstarted: a release with a new point emits start, points and end; '
+        'the 500th point as the first new one too', () {
+      var r = releaseStroke(part([5, 5]), const Offset(9, 9), 3);
+      expect(wire(r.send), [
+        startWire(2, 8, [5, 5]),
+        pointsWire([9, 9]),
+        endWire,
+      ]);
+      expect(r.board.unstarted, isNull);
+      expect(r.board.drawing, isNull);
+      expect(r.board.strokes.last.done, isTrue);
+      r = moveStroke(part([5, 5], before: 498), const Offset(9, 9), 16);
+      expect(wire(r.send), [
+        startWire(2, 8, [5, 5]),
+        pointsWire([9, 9]),
+        endWire,
+      ]);
+      expect(r.board.unstarted, isNull);
+      expect(r.board.drawing, isNull);
+    });
+
+    test('unstarted: a release with no new point, or leaving the board, '
+        'removes the one-point part and emits nothing (FR-14)', () {
+      for (final r in [
+        releaseStroke(part([5, 5]), null, 30),
+        releaseStroke(part([5, 5]), const Offset(5, 5), 30),
+        releaseStroke(part([5, 5]), const Offset(5.04, 5), 30),
+        moveStroke(part([5, 5]), null, 30),
+      ]) {
+        expect(r.send, isEmpty);
+        expect(view(r.board), [
+          [
+            7,
+            null,
+            2,
+            4.0,
+            [0, 0, 5, 5],
+            true,
+          ],
+        ]);
+        expect(r.board.drawing, isNull);
+        expect(r.board.unstarted, isNull);
+        expect(r.board.nextLocal, 2);
+      }
+      final e = endOwnStroke(part([5, 5]));
+      expect(e.strokes, hasLength(1));
+      expect(e.unstarted, isNull);
+      expect(e.drawing, isNull);
+    });
+
+    test('a started second part ends as any stroke: release at its last '
+        'point sends only the end', () {
+      final r = releaseStroke(
+        part([5, 5, 6, 6], unstarted: false),
+        const Offset(6, 6),
+        30,
+      );
+      expect(wire(r.send), [endWire]);
+      expect(r.board.strokes, hasLength(2));
+    });
+  });
+
   test('withSelection changes only the selection given and selects drawing '
       '(FR-9, FR-13; 003 FR-4, FR-25)', () {
     final b = (
@@ -840,6 +1311,7 @@ void main() {
       erasing: true,
       eraser: 24.0,
       erase: null,
+      unstarted: null,
     );
     final c = withSelection(b, color: 9);
     expect((c.color, c.width), (9, 4.0));
@@ -1619,6 +2091,203 @@ void main() {
           }
           // The interleavings did erase (not a vacuous pass).
           expect(erasedTotal, greaterThan(300));
+        },
+      );
+
+      test(
+        'extended (004): random losses, readmissions before and after the '
+        'server noticed, and restarts; every board ends equal to the '
+        'server\'s and no own change is applied twice in a room life (P3, '
+        'P4, FR-8, FR-12 to FR-19, FR-23, FR-24)',
+        () {
+          var losses = 0, before = 0, same = 0, lives = 0, restarts = 0;
+          var cuts = 0, splits = 0, unstarted = 0, emptied = 0, strokes = 0;
+          for (var seed = 0; seed < 300; seed++) {
+            final random = Random(seed);
+            final room = LifeRoom();
+            final tabs = [for (var t = 0; t < 4; t++) LossTab(t, room)];
+            for (final t in tabs.take(3)) {
+              t.join();
+            }
+            final joinAt = random.nextInt(200);
+            // Some runs draw slowly, so a loss can find every point applied.
+            final pace = 1 + random.nextInt(6);
+            var now = 0;
+            var x = 0.0;
+            Offset? pos() => random.nextInt(10) == 0
+                ? null
+                : Offset(++x, (random.nextDouble() * 600 * 10).round() / 10);
+
+            void drawOn(LossTab t) {
+              if (!t.admitted) return;
+              final b = t.board;
+              if (b.drawing != null && random.nextInt(pace) != 0) return;
+              if (b.drawing == null) {
+                final width = [2.0, 4.0, 8.0][random.nextInt(3)];
+                t.draw(
+                  (b) => pressStroke(
+                    withSelection(b, width: width),
+                    Offset(++x, random.nextDouble() * 600),
+                    now,
+                  ),
+                );
+              } else if (random.nextInt(6) == 0) {
+                t.draw((b) => releaseStroke(b, pos(), now));
+              } else {
+                t.draw((b) => moveStroke(b, pos(), now));
+              }
+            }
+
+            void eraseOn(LossTab t) {
+              // A press while a stroke is in progress is ignored (003 FR-6).
+              if (!t.admitted || t.board.drawing != null) return;
+              final done = [
+                for (final s in t.board.strokes)
+                  if (s.done) s,
+              ]..shuffle(random);
+              t.eraseStrokes(done.take(1 + random.nextInt(2)).toList());
+            }
+
+            for (var step = 0; step < 200; step++) {
+              if (step == joinAt) tabs[3].join();
+              now += random.nextInt(30);
+              final t = tabs[random.nextInt(2)];
+              final any = tabs[random.nextInt(tabs.length)];
+              switch (random.nextInt(24)) {
+                case 0 || 1 || 2 || 3 || 4 || 5:
+                  drawOn(t);
+                case 6:
+                  eraseOn(t);
+                case 7 || 8:
+                  t.pump(now);
+                case 9 || 22:
+                  any.pump(now);
+                case 10 || 11 || 12:
+                  final ready = [
+                    for (final c in room.conns)
+                      if (c.up.isNotEmpty) c,
+                  ];
+                  if (ready.isNotEmpty) {
+                    room.serve(ready[random.nextInt(ready.length)]);
+                  }
+                case 13 || 14 || 15:
+                  final ready = [
+                    for (final t in tabs)
+                      if (t.conn != null && t.conn!.down.isNotEmpty) t,
+                  ];
+                  if (ready.isNotEmpty) {
+                    ready[random.nextInt(ready.length)].deliver();
+                  }
+                case 16:
+                  // The network drops the connection: what it carries is
+                  // lost; the server sometimes notices at once.
+                  final c = any.conn;
+                  if (c != null && c.alive) {
+                    c
+                      ..alive = false
+                      ..up.clear()
+                      ..down.clear();
+                    if (random.nextInt(3) == 0) room.remove(c);
+                  }
+                case 17:
+                  final dead = [
+                    for (final c in room.participants)
+                      if (!c.alive) c,
+                  ];
+                  if (dead.isNotEmpty) {
+                    room.remove(dead[random.nextInt(dead.length)]);
+                  }
+                case 18 || 19:
+                  // The tab notices (or, its connection still up, ends it
+                  // itself, 003 FR-32).
+                  if (any.conn != null &&
+                      (!any.conn!.alive || random.nextInt(4) == 0)) {
+                    any.notice();
+                  }
+                case 20 || 21:
+                  if (any.conn == null && (any.tab < 3 || step > joinAt)) {
+                    any.join();
+                  }
+                default:
+                  if (random.nextInt(16) == 0) room.restart();
+              }
+            }
+            // Settle: strokes released, every tab back in, everything sent.
+            for (final t in tabs.take(2)) {
+              if (t.board.drawing != null) {
+                t.draw((b) => releaseStroke(b, null, now));
+              }
+            }
+            if (tabs[3].conn == null && !tabs[3].admitted) tabs[3].join();
+            var rounds = 0;
+            while (!tabs.every((t) => t.settled)) {
+              if (++rounds > 5000) fail('seed $seed never settles');
+              for (final t in tabs) {
+                if (t.conn != null && !t.conn!.alive) t.notice();
+                if (t.conn == null) t.join();
+              }
+              for (final c in [...room.conns]) {
+                while (c.up.isNotEmpty) {
+                  room.serve(c);
+                }
+              }
+              for (final t in tabs) {
+                while (t.conn != null && t.conn!.down.isNotEmpty) {
+                  t.deliver();
+                }
+              }
+              now += strokeSpacingMs;
+              for (final t in tabs) {
+                t.pump(now);
+              }
+            }
+            final server = [
+              for (final MapEntry(key: n, value: s) in room.strokes.entries)
+                [n, s.color, s.width, s.points, true],
+            ];
+            for (final t in tabs) {
+              expect(
+                [
+                  for (final s in t.board.strokes)
+                    [s.number, s.color, s.width, s.points, s.done],
+                ],
+                server,
+                reason: 'seed $seed, tab ${t.tab}',
+              );
+              expect(t.board.drawing, isNull, reason: 'seed $seed');
+              expect(t.board.unstarted, isNull, reason: 'seed $seed');
+            }
+            expect(room.twice, 0, reason: 'seed $seed: applied twice');
+            for (final t in tabs) {
+              losses += t.losses;
+              same += t.sameLife;
+              lives += t.newLives;
+              splits += t.splits;
+              unstarted += t.unstarted;
+            }
+            before += room.earlierRemoved;
+            restarts += room.restarts;
+            cuts += room.cuts;
+            emptied += room.emptied;
+            strokes += room.strokes.length;
+          }
+          // ignore: avoid_print
+          print(
+            'P3 extended: losses $losses, readmissions $same same life '
+            '($before before the server noticed), $lives into a new life; '
+            'restarts $restarts, lives emptied $emptied; cuts $cuts, split '
+            '$splits, unstarted $unstarted; strokes at the end $strokes',
+          );
+          // Not a vacuous pass: each kind of event happened many times.
+          expect(losses, greaterThan(300));
+          expect(same, greaterThan(300));
+          expect(before, greaterThan(100));
+          expect(lives, greaterThan(50));
+          expect(restarts, greaterThan(20));
+          expect(cuts, greaterThan(50));
+          expect(splits, greaterThan(20));
+          expect(unstarted, greaterThan(2));
+          expect(strokes, greaterThan(300));
         },
       );
     },

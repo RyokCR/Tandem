@@ -41,6 +41,7 @@ Change queue(List<Message> ms, [int? local]) =>
     (o) => queueStroke(o, ms, local);
 Change remove(List<Stroke> ss) =>
     (o) => queueRemovals(o, ss);
+
 /// The next answer, which must be for own stroke [local] (004 D6).
 Change answer(int local, int? number) => (o) {
   final r = takeAnswer(o, number);
@@ -57,6 +58,7 @@ Stroke other(int number) => (
   width: 4,
   points: const [0, 0],
   done: true,
+  before: 0,
 );
 Stroke own(int local, [int? number]) => (
   number: number,
@@ -65,6 +67,7 @@ Stroke own(int local, [int? number]) => (
   width: 4,
   points: const [0, 0],
   done: true,
+  before: 0,
 );
 
 /// Drives [nextStrokeSend] like RoomClient's pump: each change is applied at
@@ -404,6 +407,41 @@ void main() {
     expect(wire(r.sent), [(0, startJson), (50, endJson), (6000, startJson)]);
   });
 
+  test("a refused stroke's queued points and end are dropped, not sent, with "
+      'its held removal; other strokes still go (004 FR-12, Definitions: '
+      'dropped change; 002 FR-24)', () {
+    final r = drive([
+      (0, queue([start(0, 0)], 0)),
+      (10, queue([pt(1, 1), pt(2, 2)], 0)),
+      (15, remove([own(0)])),
+      (20, queue([end], 0)),
+      (30, queue([start(5, 5), end], 1)),
+      (40, answer(0, null)),
+    ]);
+    expect(r.expiredAt, isNull);
+    expect(wire(r.sent), [
+      (0, startJson),
+      (50, '{"color":3,"points":[5.0,5.0],"type":"start","width":4.0}'),
+      (100, endJson),
+    ]);
+    var o = queueStroke(emptyOutbox, [start(0, 0)], 0);
+    o = nextStrokeSend(o, 0).outbox;
+    o = queueStroke(o, [pt(1, 1), end], 0);
+    o = queueRemovals(o, [other(9)]);
+    o = queueStroke(o, [start(5, 5)], 1);
+    final t = takeAnswer(o, null);
+    expect(t.local, 0);
+    expect(
+      [for (final i in t.outbox.queue) encode(i.message)],
+      [
+        eraseJson([9]),
+        '{"color":3,"points":[5.0,5.0],"type":"start","width":4.0}',
+      ],
+    );
+    // Accepted: its queued items stay.
+    expect(takeAnswer(o, 7).outbox.queue, hasLength(4));
+  });
+
   test('a stroke started behind a held removal sends nothing until it is '
       'released and sent, then within 50 ms (FR-30)', () {
     final r = drive([
@@ -521,13 +559,14 @@ void main() {
       'within 50 ms of the later of its oldest removal and the previous send; '
       'own removals after their end and acceptance, dropped on refusal; an own '
       'stroke erased before its start was sent never sent, nor its removal; '
-      'the other stroke messages all out once in order; no stroke send ahead '
-      'of a removal pending when it started, its start within 50 ms of the '
-      'later of their sending or dropping and the previous send (FR-12, '
-      'FR-13, FR-30; 004 FR-24, Q26)', () {
+      "the other stroke messages all out once in order, a refused stroke's "
+      'only those sent before its refusal; no stroke send ahead of a removal '
+      'pending when it started, its start within 50 ms of the later of their '
+      'sending or dropping and the previous send (FR-12, FR-13, FR-30; 004 '
+      'FR-12, FR-24, Q26)', () {
     final random = Random(3);
     var heldAccepted = 0, heldDropped = 0, blockedStarts = 0, erases = 0;
-    var unsentDropped = 0;
+    var unsentDropped = 0, refusedCut = 0;
     for (var round = 0; round < 300; round++) {
       var o = emptyOutbox;
       int? wake;
@@ -541,6 +580,9 @@ void main() {
       final queuedAt = <int, int>{}, endAt = <int, int>{};
       final numberOf = <int, int>{};
       final refused = <int>{}, erased = <int>{}, done = <int>[];
+      // Tokens of each own stroke sent, and how many went out before its
+      // refusal: the rest are dropped changes, never sent (004 FR-12).
+      final sentTokens = <int, int>{}, cutAt = <int, int>{};
       final others = [for (var i = 0; i < 30; i++) 1000 + i];
       final answers = <(int, int, int?)>[]; // time, local, number
       var lastAnswer = 0;
@@ -603,6 +645,8 @@ void main() {
               ));
             }
             if (m.type == MessageType.END) endAt[sending!] = now;
+            sentTokens[sending!] =
+                (sentTokens[sending!] ?? 0) + tokens([m]).length;
           }
         }
         final w = r.wakeAtMs;
@@ -613,6 +657,7 @@ void main() {
       void onAnswer(int t, int l, int? n) {
         if (n == null) {
           refused.add(l);
+          cutAt[l] = sentTokens[l] ?? 0;
         } else {
           numberOf[l] = n;
         }
@@ -667,6 +712,9 @@ void main() {
       }
 
       void draw(List<Message> ms, int l) {
+        // A refusal ends the stroke in progress (answerStroke clears
+        // `drawing`), so nothing more of it is queued.
+        if (refused.contains(l)) return;
         queuedStroke.addAll([for (final m in ms) (l, m)]);
         o = queueStroke(o, ms, l);
       }
@@ -736,21 +784,34 @@ void main() {
       );
       expect(
         tokens(sent.map((s) => s.$2).where((m) => m.type != MessageType.ERASE)),
-        tokens([
-          for (final (l, m) in queuedStroke)
-            if (!dropped.contains(l)) m,
-        ]),
+        [
+          for (final l in {for (final (l, _) in queuedStroke) l})
+            if (!dropped.contains(l))
+              ...tokens([
+                for (final (k, m) in queuedStroke)
+                  if (k == l) m,
+              ]).take(cutAt[l] ?? 1 << 30),
+        ],
       );
+      for (final MapEntry(key: l, value: c) in cutAt.entries) {
+        final all = tokens([
+          for (final (k, m) in queuedStroke)
+            if (k == l) m,
+        ]).length;
+        if (c < all) refusedCut++;
+      }
     }
     // ignore: avoid_print
     print(
       'held accepted $heldAccepted, dropped $heldDropped, blocked starts '
-      '$blockedStarts, erase sends $erases, dropped unsent $unsentDropped',
+      '$blockedStarts, erase sends $erases, dropped unsent $unsentDropped, '
+      'refused with items dropped $refusedCut',
     );
     expect(heldAccepted, greaterThan(50));
     expect(heldDropped, greaterThan(10));
     expect(blockedStarts, greaterThan(50));
     expect(unsentDropped, greaterThan(5));
+    expect(refusedCut, greaterThan(5));
   });
 
   // Spec 004 (plan D6).
@@ -820,7 +881,7 @@ void main() {
       expect(o.awaiting, isEmpty);
       expect(o.seen, 2);
       expect(o.startSentMs, isEmpty);
-      expect(encoded(o.inFlight), ['{"points":[2.0,2.0],"type":"points"}']);
+      expect(o.inFlight, isEmpty); // the refused stroke's point is dropped
       final stray = takeAnswer(o, 8);
       expect(stray.local, isNull);
       expect(identical(stray.outbox, o), isTrue);
@@ -866,6 +927,33 @@ void main() {
       ]);
     });
 
+    test("a refused stroke's in-flight items are dropped: after a loss they "
+        'are not queued again and do not count as unsent; another stroke\'s '
+        'in-flight items are put back (FR-12, FR-20)', () {
+      var o = queueStroke(emptyOutbox, [start(0, 0), pt(1, 1), pt(2, 2)], 0);
+      o = sendAt(o, 0); // start of 0
+      o = sendAt(o, 50); // both points of 0
+      expect(o.queue, isEmpty);
+      var lost = lostConnection(takeAnswer(o, null).outbox);
+      expect(lost.queue, isEmpty);
+      expect(hasUnsent(lost), isFalse);
+
+      o = queueStroke(o, [start(5, 5), pt(6, 6)], 1);
+      o = sendAt(o, 100); // start of 1
+      o = sendAt(o, 150); // point of 1
+      expect(o.awaiting, [0, 1]);
+      final t = takeAnswer(o, null);
+      expect(t.local, 0);
+      expect([for (final i in t.outbox.inFlight) i.local], [1, 1]);
+      lost = lostConnection(t.outbox);
+      expect([for (final i in lost.queue) i.local], [1, 1]);
+      expect(encoded(lost.queue), [
+        '{"color":3,"points":[5.0,5.0],"type":"start","width":4.0}',
+        '{"points":[6.0,6.0],"type":"points"}',
+      ]);
+      expect(hasUnsent(lost), isTrue);
+    });
+
     test("003 FR-32's 5 s stop at a loss and count again from the resend "
         '(FR-23)', () {
       var o = queueStroke(emptyOutbox, [start(0, 0), end], 0);
@@ -895,11 +983,11 @@ void main() {
       ]);
       expect(wire(r.sent), [(0, startJson), (50, endJson)]);
       final o = queueRemovals(
-        queueStroke(
-          queueStroke(emptyOutbox, [start(0, 0)], 0),
-          [start(1, 1), pt(2, 2), end],
-          1,
-        ),
+        queueStroke(queueStroke(emptyOutbox, [start(0, 0)], 0), [
+          start(1, 1),
+          pt(2, 2),
+          end,
+        ], 1),
         [own(1)],
       );
       expect(encoded(o.queue), [startJson]); // the other stroke's start stays
@@ -974,6 +1062,746 @@ void main() {
       expect(hasUnsent(lostConnection(o)), isTrue);
     });
   });
+
+  group('readmit (004 D7, Algorithm: readmit)', () {
+    Message sStart(int n, List<double> p, [double width = 4]) => Message(
+      type: MessageType.START,
+      stroke: n,
+      color: 1,
+      width: width,
+      points: p,
+    );
+    Message sEnd(int n) => Message(type: MessageType.END, stroke: n);
+
+    /// The room's board as a readmission downloads it: finished strokes by
+    /// identity with their points.
+    Board room(Map<int, List<double>> strokes) {
+      var b = withSelection(emptyBoard, color: 3, width: 4);
+      for (final MapEntry(key: n, value: p) in strokes.entries) {
+        b = applyStrokeMessage(applyStrokeMessage(b, sStart(n, p)), sEnd(n));
+      }
+      return b;
+    }
+
+    String startAt(List<double> p, [int color = 3, double width = 4]) => encode(
+      Message(type: MessageType.START, color: color, width: width, points: p),
+    );
+    String ptJson(double x, double y) =>
+        '{"points":[${x.toStringAsFixed(1)},${y.toStringAsFixed(1)}],'
+        '"type":"points"}';
+    List<String> encoded(List<OutboxItem> items) => [
+      for (final i in items) encode(i.message),
+    ];
+
+    test('same life: a known stroke\'s items are dropped, an unknown start is '
+        'resent with its points and end; awaiting is emptied, so the resend '
+        'awaits once (FR-13, Q32)', () {
+      final t = _Tab();
+      t.draw([0, 1, 2]); // local 0: start (0,0), points (1,1) (2,2), end
+      t.sendAll();
+      t.answer(7);
+      t.draw([10, 11]); // local 1
+      t.send(); // its start, unanswered
+      t.lose();
+      expect(t.o.awaiting, [1]);
+      final r = t.rejoin(
+        room({
+          7: [0, 0, 1, 1, 2, 2],
+        }),
+      );
+      expect(encoded(r.outbox.queue), [
+        startAt([10, 10]),
+        ptJson(11, 11),
+        endJson,
+      ]);
+      expect([for (final i in r.outbox.queue) i.local], [1, 1, 1]);
+      expect(r.outbox.awaiting, isEmpty);
+      expect(r.outbox.held, isEmpty);
+      expect(r.outbox.inFlight, isEmpty);
+      expect(
+        [for (final s in r.board.strokes) (s.number, s.local)],
+        [(7, null), (null, 1)],
+      );
+      t.board = r.board;
+      t.o = r.outbox;
+      t.send();
+      expect(t.o.awaiting, [1]);
+      // Erased before the resend went out (here: after it): held, as any
+      // start awaiting an answer.
+      t.erase((s) => s.local == 1);
+      expect(t.o.held.map((h) => h.local), [1]);
+    });
+
+    test('same life: an unknown start erased before it goes out again is '
+        'never sent, nor its removal (FR-24, Q32)', () {
+      final t = _Tab();
+      t.draw([0, 1]);
+      t.send(); // start, unanswered
+      t.lose();
+      final r = t.rejoin(room({}));
+      t.board = r.board;
+      t.o = r.outbox;
+      t.erase((s) => s.local == 0);
+      expect(t.o.queue, isEmpty);
+      expect(t.o.held, isEmpty);
+      expect(t.board.strokes, isEmpty);
+    });
+
+    test('same life: the cut stroke is split; the second part\'s start is at '
+        'the last applied point, right before its first point and ahead of an '
+        'erase made after it; the board shows both parts (FR-14, FR-12)', () {
+      final t = _Tab();
+      t.board = room({
+        4: [50, 50],
+      });
+      t.draw([0, 1, 2], release: false);
+      t.send(); // start
+      t.answer(7);
+      t.send(); // points 1 and 2
+      t.move(3);
+      t.move(4);
+      t.move(5);
+      t.release();
+      t.lose();
+      t.erase((s) => s.number == 4); // after the release
+      final r = t.rejoin(
+        room({
+          4: [50, 50],
+          7: [0, 0, 1, 1, 2, 2],
+        }),
+        cutStroke: 7,
+        cutCount: 3,
+      );
+      expect(encoded(r.outbox.queue), [
+        startAt([2, 2]),
+        ptJson(3, 3),
+        ptJson(4, 4),
+        ptJson(5, 5),
+        endJson,
+        eraseJson([4]),
+      ]);
+      expect([for (final i in r.outbox.queue) i.local], [1, 1, 1, 1, 1, null]);
+      expect([for (final i in r.outbox.queue) i.seq], [0, 0, 0, 0, 0, 0]);
+      expect(
+        [
+          for (final s in r.board.strokes)
+            [s.number, s.local, s.points, s.done, s.before],
+        ],
+        [
+          [
+            7,
+            null,
+            [0, 0, 1, 1, 2, 2],
+            true,
+            0,
+          ],
+          [
+            null,
+            1,
+            [2, 2, 3, 3, 4, 4, 5, 5],
+            true,
+            2,
+          ],
+        ],
+      );
+      expect(r.board.nextLocal, 2);
+      expect(r.board.drawing, isNull);
+      expect(r.board.unstarted, isNull);
+    });
+
+    test('same life: the cut stroke still in progress continues as the second '
+        'part, ending at 500 points across both parts (FR-8, FR-14)', () {
+      final t = _Tab();
+      t.draw(List.generate(300, (i) => i.toDouble()), release: false);
+      t.send();
+      t.answer(7);
+      for (var i = 0; i < 20; i++) {
+        t.send(); // 10 points each: 201 applied with the start
+      }
+      t.lose();
+      final r = t.rejoin(
+        room({7: List.generate(402, (i) => (i ~/ 2).toDouble())}),
+        cutStroke: 7,
+        cutCount: 201,
+      );
+      t.board = r.board;
+      t.o = r.outbox;
+      expect(t.board.drawing, 1);
+      expect(t.board.strokes.last.before, 200);
+      expect(t.board.strokes.last.points.length, 2 * 100);
+      expect(encoded(t.o.queue).first, startAt([200, 200]));
+      expect(t.o.queue, hasLength(1 + 99));
+      var ended = 0;
+      for (var i = 300; i < 600 && t.board.drawing != null; i++) {
+        t.move(i.toDouble());
+        ended = i;
+      }
+      expect(ended, 499); // the 500th point since the press
+      expect(t.board.drawing, isNull);
+      expect(encoded(t.o.queue).last, endJson);
+    });
+
+    test(
+      'same life: only the end unsent -> nothing is sent; a stroke in '
+      'progress with every point applied continues unstarted (FR-14, D7)',
+      () {
+        var t = _Tab();
+        t.draw([0, 1, 2]);
+        t.send();
+        t.answer(7);
+        t.send(); // the points; the end still queued
+        t.lose();
+        var r = t.rejoin(
+          room({
+            7: [0, 0, 1, 1, 2, 2],
+          }),
+          cutStroke: 7,
+          cutCount: 3,
+        );
+        expect(r.outbox.queue, isEmpty);
+        expect(
+          [for (final s in r.board.strokes) (s.number, s.local)],
+          [(7, null)],
+        );
+        t = _Tab();
+        t.draw([0, 1, 2], release: false);
+        t.send();
+        t.answer(7);
+        t.send();
+        t.lose();
+        r = t.rejoin(
+          room({
+            7: [0, 0, 1, 1, 2, 2],
+          }),
+          cutStroke: 7,
+          cutCount: 3,
+        );
+        expect(r.outbox.queue, isEmpty);
+        expect(
+          [
+            for (final s in r.board.strokes)
+              [s.number, s.local, s.points, s.done, s.before],
+          ],
+          [
+            [
+              7,
+              null,
+              [0, 0, 1, 1, 2, 2],
+              true,
+              0,
+            ],
+            [
+              null,
+              1,
+              [2, 2],
+              false,
+              2,
+            ],
+          ],
+        );
+        expect(r.board.drawing, 1);
+        expect(r.board.unstarted, 1);
+        // Also when only the start went out and was answered: nothing queued.
+        t = _Tab();
+        t.draw([0], release: false);
+        t.send();
+        t.answer(7);
+        expect(t.o.queue, isEmpty);
+        t.lose();
+        r = t.rejoin(
+          room({
+            7: [0, 0],
+          }),
+          cutStroke: 7,
+          cutCount: 1,
+        );
+        expect(r.board.unstarted, 1);
+        expect(r.board.strokes.last.points, [0, 0]);
+        expect(r.board.strokes.last.before, 0);
+      },
+    );
+
+    test('same life: the first part erased by another -> the second part is '
+        'still sent, from cutCount (FR-14, D5)', () {
+      final t = _Tab();
+      t.draw([0, 1, 2, 3]);
+      t.send();
+      t.answer(7);
+      t.send();
+      t.lose();
+      final r = t.rejoin(room({}), cutStroke: 7, cutCount: 2);
+      expect(encoded(r.outbox.queue), [
+        startAt([1, 1]),
+        ptJson(2, 2),
+        ptJson(3, 3),
+        endJson,
+      ]);
+      expect(
+        [
+          for (final s in r.board.strokes) [s.number, s.local, s.points],
+        ],
+        [
+          [
+            null,
+            1,
+            [1, 1, 2, 2, 3, 3],
+          ],
+        ],
+      );
+    });
+
+    test('same life: with no cut named, an own numbered stroke\'s applied '
+        'points are its points on the room\'s board (plan: a = incoming has '
+        'n ? its points)', () {
+      final t = _Tab();
+      t.draw([0, 1, 2, 3]);
+      t.send();
+      t.answer(7);
+      t.send();
+      t.lose();
+      final r = t.rejoin(
+        room({
+          7: [0, 0, 1, 1],
+        }),
+        cutStroke: 5,
+        cutCount: 1,
+      );
+      expect(encoded(r.outbox.queue), [
+        startAt([1, 1]),
+        ptJson(2, 2),
+        ptJson(3, 3),
+        endJson,
+      ]);
+      // Not on the room's board and not cut: every point was applied.
+      final gone = t.rejoin(room({}));
+      expect(gone.outbox.queue, isEmpty);
+      expect(gone.board.strokes, isEmpty);
+    });
+
+    test('same life: erased while one stroke -> only the removal of the first '
+        'part goes out; erased after the split -> each part on its own '
+        '(FR-14, Q25, FR-24)', () {
+      var t = _Tab();
+      t.draw([0, 1, 2, 3]);
+      t.send();
+      t.answer(7);
+      t.send();
+      t.lose();
+      t.erase((s) => s.local == 0);
+      var r = t.rejoin(
+        room({
+          7: [0, 0, 1, 1],
+        }),
+        cutStroke: 7,
+        cutCount: 2,
+      );
+      expect(encoded(r.outbox.queue), [
+        eraseJson([7]),
+      ]);
+      expect(r.board.strokes, isEmpty);
+      // After the split: the second part, never sent, is dropped with its
+      // removal; the first part is removed as a numbered stroke.
+      t = _Tab();
+      t.draw([0, 1, 2, 3]);
+      t.send();
+      t.answer(7);
+      t.send();
+      t.lose();
+      r = t.rejoin(
+        room({
+          7: [0, 0, 1, 1],
+        }),
+        cutStroke: 7,
+        cutCount: 2,
+      );
+      t.board = r.board;
+      t.o = r.outbox;
+      t.erase((s) => s.local == 1);
+      expect(t.o.queue, isEmpty);
+      expect(t.o.held, isEmpty);
+      expect(t.board.strokes.map((s) => s.number), [7]);
+      t.erase((s) => s.number == 7);
+      expect(encoded(t.o.queue), [
+        eraseJson([7]),
+      ]);
+    });
+
+    test('same life: a held removal released by a replayed accepted goes out; '
+        'one whose start is unknown is dropped with every item of its stroke '
+        '(FR-23, FR-24, Q32)', () {
+      var t = _Tab();
+      t.draw([0, 1]);
+      t.sendAll(); // start, point, end; unanswered
+      t.erase((s) => s.local == 0); // held
+      t.lose();
+      t.answer(7); // replayed
+      expect(t.o.held, isEmpty);
+      var r = t.rejoin(
+        room({
+          7: [0, 0, 1, 1],
+        }),
+      );
+      expect(encoded(r.outbox.queue), [
+        eraseJson([7]),
+      ]);
+      expect(r.board.strokes, isEmpty); // hidden until applied
+      t = _Tab();
+      t.draw([0, 1]);
+      t.draw([5, 6]);
+      t.sendAll(); // both strokes; unanswered
+      t.erase((s) => s.local == 0);
+      t.lose();
+      r = t.rejoin(room({}));
+      expect(r.outbox.held, isEmpty);
+      expect(encoded(r.outbox.queue), [
+        startAt([5, 5]),
+        ptJson(6, 6),
+        endJson,
+      ]);
+      expect([for (final i in r.outbox.queue) i.local], [1, 1, 1]);
+      expect(r.board.strokes.map((s) => s.local), [1]);
+    });
+
+    test('same life: a start refused in the replay is never sent again, nor '
+        'its points and end (002 FR-24, FR-16: a dropped change)', () {
+      final t = _Tab();
+      t.draw([0, 1]);
+      t.sendAll();
+      t.lose();
+      t.answer(null); // replayed refusal: removed from the board
+      final r = t.rejoin(room({}));
+      expect(r.outbox.queue, isEmpty);
+      expect(r.board.strokes, isEmpty);
+      expect(r.board.notice, isTrue);
+    });
+
+    test('same life: removals applied before the loss are dropped, unsent '
+        'ones kept and their strokes hidden; others\' new strokes and '
+        'removals show (Definitions: applied, FR-15)', () {
+      final t = _Tab();
+      t.board = room({
+        1: [1, 1],
+        2: [2, 2],
+        3: [3, 3],
+      });
+      t.erase((s) => s.number == 1);
+      t.send(); // erase [1], applied
+      t.erase((s) => s.number == 2); // not sent
+      t.lose();
+      final r = t.rejoin(
+        room({
+          2: [2, 2],
+          5: [5, 5],
+        }),
+      );
+      expect(encoded(r.outbox.queue), [
+        eraseJson([2]),
+      ]);
+      expect(r.board.strokes.map((s) => s.number), [5]);
+    });
+
+    test('same life: changes made during the download go out after the '
+        'backlog; the first send at once, then every 50 ms (FR-12)', () {
+      final t = _Tab();
+      t.board = room({
+        4: [4, 4],
+      });
+      t.draw([0, 1]); // backlog, never sent
+      t.lose();
+      t.erase((s) => s.number == 4); // while Reconnecting
+      t.draw([20, 21]); // during the download
+      final r = t.rejoin(
+        room({
+          4: [4, 4],
+        }),
+      );
+      expect(encoded(r.outbox.queue), [
+        startJson,
+        ptJson(1, 1),
+        endJson,
+        eraseJson([4]),
+        startAt([20, 20]),
+        ptJson(21, 21),
+        endJson,
+      ]);
+      expect(r.board.strokes.map((s) => s.local), [0, 1]);
+      // lastSentMs cleared even if the outbox still had one.
+      final o = (
+        queue: r.outbox.queue,
+        inFlight: r.outbox.inFlight,
+        held: r.outbox.held,
+        awaiting: r.outbox.awaiting,
+        startSentMs: r.outbox.startSentMs,
+        nextSeq: r.outbox.nextSeq,
+        seen: r.outbox.seen,
+        lastSentMs: 1000,
+      );
+      final again = readmit(
+        r.board,
+        room({
+          4: [4, 4],
+        }),
+        o,
+        sameLife: true,
+      );
+      expect(again.outbox.lastSentMs, isNull);
+      final sent = <int>[];
+      var x = again.outbox;
+      int? at = 1001;
+      while (at != null) {
+        final step = nextStrokeSend(x, at);
+        x = step.outbox;
+        if (step.send != null) sent.add(at);
+        at = step.wakeAtMs;
+      }
+      expect(sent, [1001, 1051, 1101, 1151, 1201, 1251, 1301]);
+    });
+
+    test(
+      'same life: selection, notice, tool and erase in progress are kept',
+      () {
+        final t = _Tab();
+        t.draw([0, 1]);
+        t.lose();
+        final v = withEraser(
+          withSelection(t.board, color: 9, width: 8),
+          erasing: true,
+          hit: 24,
+        );
+        final b = (
+          strokes: v.strokes,
+          drawing: null,
+          lastPointMs: 77,
+          nextLocal: v.nextLocal,
+          color: v.color,
+          width: v.width,
+          notice: true,
+          erasing: v.erasing,
+          eraser: v.eraser,
+          erase: (at: const Offset(3, 3), hit: 12.0),
+          unstarted: null,
+        );
+        final r = readmit(b, room({}), t.o, sameLife: true).board;
+        expect(
+          (r.color, r.width, r.notice, r.erasing, r.eraser),
+          (9, 8.0, true, true, 24.0),
+        );
+        expect(r.erase, (at: const Offset(3, 3), hit: 12.0));
+        expect(r.lastPointMs, 77);
+      },
+    );
+
+    test('new life: own unsent strokes sent whole, a partly applied one '
+        'included; erased ones and every removal dropped; numbers cleared; '
+        'fully applied ones gone (FR-17, FR-18, FR-19, Q15, Q27)', () {
+      final t = _Tab();
+      t.board = room({
+        4: [4, 4],
+      });
+      t.draw([0, 1]); // local 0: fully applied as 7
+      t.sendAll();
+      t.answer(7);
+      t.draw([10, 11, 12]); // local 1: applied as 8, its end not known
+      t.send();
+      t.answer(8); // the server applied all of local 0
+      t.send();
+      t.draw([20, 21]); // local 2: start sent, unanswered
+      t.sendAll();
+      t.draw([30, 31]); // local 3: start sent, erased (held)
+      t.send();
+      t.erase((s) => s.local == 3);
+      expect(t.o.held.map((h) => h.local), [3]);
+      t.draw([40, 41]); // local 4: never sent
+      t.erase((s) => s.number == 4);
+      t.lose();
+      final r = t.rejoin(
+        room({
+          0: [99, 99],
+        }),
+        sameLife: false,
+      );
+      expect(encoded(r.outbox.queue), [
+        startAt([10, 10]),
+        ptJson(11, 11),
+        ptJson(12, 12),
+        endJson,
+        startAt([20, 20]),
+        ptJson(21, 21),
+        endJson,
+        startAt([40, 40]),
+        ptJson(41, 41),
+        endJson,
+      ]);
+      expect(
+        [for (final i in r.outbox.queue) i.local],
+        [
+          1, 1, 1, 1, 2, 2, 2, 4, 4, 4, //
+        ],
+      );
+      expect(r.outbox.held, isEmpty);
+      expect(r.outbox.awaiting, isEmpty);
+      expect(r.outbox.inFlight, isEmpty);
+      expect(r.outbox.lastSentMs, isNull);
+      final o = (
+        queue: t.o.queue,
+        inFlight: t.o.inFlight,
+        held: t.o.held,
+        awaiting: t.o.awaiting,
+        startSentMs: t.o.startSentMs,
+        nextSeq: t.o.nextSeq,
+        seen: t.o.seen,
+        lastSentMs: 1000,
+      );
+      expect(
+        readmit(t.board, room({}), o, sameLife: false).outbox.lastSentMs,
+        isNull,
+      );
+      expect(
+        [for (final s in r.board.strokes) (s.number, s.local, s.points.length)],
+        [(0, null, 2), (null, 1, 6), (null, 2, 4), (null, 4, 4)],
+      );
+    });
+
+    test('new life: a stroke in progress continues, sent whole so far; an '
+        'unstarted second part is started at its point (FR-8, FR-17)', () {
+      var t = _Tab();
+      t.draw([0, 1, 2], release: false);
+      t.send();
+      t.answer(7);
+      t.send();
+      t.lose();
+      var r = t.rejoin(room({}), sameLife: false);
+      expect(encoded(r.outbox.queue), [startJson, ptJson(1, 1), ptJson(2, 2)]);
+      expect(r.board.drawing, 0);
+      expect(r.board.strokes.single.number, isNull);
+      t.board = r.board;
+      t.o = r.outbox;
+      t.move(3);
+      expect(encoded(t.o.queue).last, ptJson(3, 3));
+      expect(t.o.queue.last.local, 0);
+      // An unstarted second part from an earlier readmission.
+      t = _Tab();
+      t.draw([0, 1], release: false);
+      t.sendAll();
+      t.answer(7);
+      t.lose();
+      r = t.rejoin(
+        room({
+          7: [0, 0, 1, 1],
+        }),
+        cutStroke: 7,
+        cutCount: 2,
+      );
+      expect(r.board.unstarted, 1);
+      t.board = r.board;
+      t.o = r.outbox;
+      t.lose();
+      r = t.rejoin(room({}), sameLife: false);
+      expect(r.board.unstarted, isNull);
+      expect(r.board.drawing, 1);
+      expect(encoded(r.outbox.queue), [
+        startAt([1, 1]),
+      ]);
+      expect(r.outbox.queue.single.local, 1);
+    });
+  });
+}
+
+/// A tab's board and outbox driven as RoomClient drives them (004 plan:
+/// RoomClient), for the readmit cases: strokes along the diagonal (x, x),
+/// one send per call 50 ms apart.
+class _Tab {
+  Board board = withSelection(admittedBoard(3), color: 3, width: 4);
+  StrokeOutbox o = emptyOutbox;
+  int now = 0;
+
+  void _step(StrokeStep Function(Board) f) {
+    final before = board.drawing;
+    final r = f(board);
+    board = r.board;
+    o = queueStroke(o, r.send, before ?? r.board.drawing);
+  }
+
+  /// A stroke through (x, x) for each x, 16 ms apart, released unless
+  /// [release] is false.
+  void draw(List<double> xs, {bool release = true}) {
+    _step((b) => pressStroke(b, Offset(xs.first, xs.first), now));
+    for (final x in xs.skip(1)) {
+      move(x);
+    }
+    if (release) this.release();
+  }
+
+  void release() => _step((b) => releaseStroke(b, null, now));
+
+  void move(double x) {
+    now += 16;
+    _step((b) => moveStroke(b, Offset(x, x), now));
+  }
+
+  void erase(bool Function(Stroke) pick) {
+    final gone = [
+      for (final s in board.strokes)
+        if (s.done && pick(s)) s,
+    ];
+    board = (
+      strokes: [
+        for (final s in board.strokes)
+          if (!gone.contains(s)) s,
+      ],
+      drawing: board.drawing,
+      lastPointMs: board.lastPointMs,
+      nextLocal: board.nextLocal,
+      color: board.color,
+      width: board.width,
+      notice: board.notice,
+      erasing: board.erasing,
+      eraser: board.eraser,
+      erase: board.erase,
+      unstarted: board.unstarted,
+    );
+    o = queueRemovals(o, gone);
+  }
+
+  /// One send, which must happen.
+  void send() {
+    now += strokeSpacingMs;
+    final r = nextStrokeSend(o, now);
+    expect(r.send, isNotNull, reason: 'a send at $now');
+    o = r.outbox;
+  }
+
+  void sendAll() {
+    while (true) {
+      now += strokeSpacingMs;
+      final r = nextStrokeSend(o, now);
+      if (r.send == null) return;
+      o = r.outbox;
+    }
+  }
+
+  /// The next answer, live or replayed.
+  void answer(int? number) {
+    final r = takeAnswer(o, number);
+    o = r.outbox;
+    if (r.local != null) board = answerStroke(board, r.local!, number);
+  }
+
+  void lose() => o = lostConnection(o);
+
+  ({Board board, StrokeOutbox outbox}) rejoin(
+    Board incoming, {
+    bool sameLife = true,
+    int? cutStroke,
+    int? cutCount,
+  }) => readmit(
+    board,
+    incoming,
+    o,
+    sameLife: sameLife,
+    cutStroke: cutStroke,
+    cutCount: cutCount,
+  );
 }
 
 /// A removal in the random test: [number] its identity (an own stroke's once

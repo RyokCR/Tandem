@@ -101,6 +101,7 @@ Stroke stroke(
   width: width,
   points: points,
   done: done,
+  before: 0,
 );
 
 Board boardOf(
@@ -121,6 +122,7 @@ Board boardOf(
   erasing: erasing,
   eraser: eraser,
   erase: null,
+  unstarted: null,
 );
 
 /// The 13 controls' names, in Tab order (Definitions, NFR-3).
@@ -1431,6 +1433,7 @@ void main() {
       erasing: true,
       eraser: b.eraser,
       erase: null,
+      unstarted: null,
     ));
     await mouse.moveTo(o + const Offset(300, 300));
     await mouse.down(o + const Offset(300, 300));

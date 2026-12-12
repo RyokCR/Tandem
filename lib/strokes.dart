@@ -4,7 +4,9 @@ import 'protocol.g.dart';
 
 /// [number]: the stroke's identity given by the server (003 D2), null while
 /// the tab's own stroke is unanswered; [local]: an id for the tab's own strokes; [points]: flat
-/// `[x0, y0, x1, y1, …]` board positions.
+/// `[x0, y0, x1, y1, …]` board positions; [before]: points drawn in an
+/// earlier part of the same press (0, or k − 1 for the second part of a
+/// stroke cut after its k-th point, 004 FR-8, FR-14).
 typedef Stroke = ({
   int? number,
   int? local,
@@ -12,6 +14,7 @@ typedef Stroke = ({
   double width,
   List<double> points,
   bool done,
+  int before,
 });
 
 /// [strokes] in paint order: numbered strokes by ascending identity (gaps
@@ -21,7 +24,9 @@ typedef Stroke = ({
 /// selection; [notice]: the stroke-limit notice shows (FR-23,
 /// FR-24); [erasing]: the tool (003 FR-3); [eraser]: the selected hit distance
 /// (003 FR-25); [erase]: the erase in progress, its path's last position and
-/// its hit distance (003 D8).
+/// its hit distance (003 D8); [unstarted]: the local of a second part in
+/// progress whose start is not made yet: its first new point makes it (004
+/// D7).
 typedef Board = ({
   List<Stroke> strokes,
   int? drawing,
@@ -33,6 +38,7 @@ typedef Board = ({
   bool erasing,
   double eraser,
   ({Offset at, double hit})? erase,
+  int? unstarted,
 });
 
 /// [send]: the messages to queue, each `points` carrying one point.
@@ -59,6 +65,7 @@ const Board emptyBoard = (
   erasing: false,
   eraser: defaultEraserHit,
   erase: null,
+  unstarted: null,
 );
 
 /// No strokes; the own cursor color and Medium selected (FR-8, FR-12);
@@ -74,6 +81,7 @@ Board admittedBoard(int ownColor) => (
   erasing: false,
   eraser: defaultEraserHit,
   erase: null,
+  unstarted: null,
 );
 
 /// The selection changed (RoomClient's selectColor/selectWidth); strokes
@@ -115,6 +123,7 @@ Board applyStrokeMessage(Board b, Message m) {
             width: m.width!,
             points: ps!,
             done: false,
+            before: 0,
           )),
       ),
     MessageType.POINTS when s != null && !s.done && pointsOk() => _copy(
@@ -340,6 +349,7 @@ StrokeStep pressStroke(Board b, Offset p, int nowMs) {
     width: b.width,
     points: pt,
     done: false,
+    before: 0,
   );
   return (
     board: _copy(
@@ -388,10 +398,19 @@ StrokeStep releaseStroke(Board b, Offset? p, int nowMs) {
 }
 
 /// The own stroke in progress ends; nothing to send (connection lost, FR-3,
-/// FR-6).
+/// FR-6). An unstarted second part, which has no new point, is removed
+/// (004 FR-14, D7).
 Board endOwnStroke(Board b) {
   if (b.drawing == null) return b;
   final i = _own(b);
+  if (b.unstarted != null) {
+    return _copy(
+      b,
+      strokes: [...b.strokes]..removeAt(i),
+      drawing: null,
+      unstarted: null,
+    );
+  }
   return _copy(
     b,
     strokes: _replace(b.strokes, i, _stroke(b.strokes[i], done: true)),
@@ -420,8 +439,10 @@ List<double> _round(Offset p) => [
 /// Index of the own stroke in progress; only while [Board.drawing] is set.
 int _own(Board b) => b.strokes.indexWhere((s) => s.local == b.drawing);
 
-/// Appends [pt] to the own stroke in progress; the 500th point ends it
-/// (FR-22).
+/// Appends [pt] to the own stroke in progress; the 500th point since the
+/// press, counting an earlier part's ([Stroke.before]), ends it (FR-22; 004
+/// FR-8). An unstarted second part's first new point makes its start first,
+/// at the part's single point (004 D7).
 StrokeStep _record(Board b, List<double> pt, int nowMs) {
   final i = _own(b);
   final s = b.strokes[i];
@@ -430,20 +451,33 @@ StrokeStep _record(Board b, List<double> pt, int nowMs) {
     b,
     strokes: _replace(b.strokes, i, _stroke(s, points: points)),
     lastPointMs: nowMs,
+    unstarted: null,
   );
-  final send = [Message(type: MessageType.POINTS, points: pt)];
-  return points.length < 2 * maxStrokePoints
+  final send = [
+    if (b.unstarted != null)
+      Message(
+        type: MessageType.START,
+        color: s.color,
+        width: s.width,
+        points: s.points.sublist(0, 2),
+      ),
+    Message(type: MessageType.POINTS, points: pt),
+  ];
+  return points.length ~/ 2 + s.before < maxStrokePoints
       ? (board: next, send: send)
       : _end(next, send);
 }
 
-/// Ends the own stroke in progress after [send].
+/// Ends the own stroke in progress after [send]; an unstarted second part
+/// (no new point) is removed and sends nothing (004 FR-14).
 StrokeStep _end(Board b, List<Message> send) => (
   board: endOwnStroke(b),
-  send: [
-    ...send,
-    Message(type: MessageType.END),
-  ],
+  send: b.unstarted != null
+      ? const []
+      : [
+          ...send,
+          Message(type: MessageType.END),
+        ],
 );
 
 List<Stroke> _replace(List<Stroke> l, int i, Stroke s) => [...l]..[i] = s;
@@ -455,6 +489,7 @@ Stroke _stroke(Stroke s, {int? number, List<double>? points, bool? done}) => (
   width: s.width,
   points: points ?? s.points,
   done: done ?? s.done,
+  before: s.before,
 );
 
 const _keep = Object();
@@ -471,6 +506,7 @@ Board _copy(
   bool? erasing,
   double? eraser,
   Object? erase = _keep,
+  Object? unstarted = _keep,
 }) => (
   strokes: strokes ?? b.strokes,
   drawing: identical(drawing, _keep) ? b.drawing : drawing as int?,
@@ -484,4 +520,5 @@ Board _copy(
   erase: identical(erase, _keep)
       ? b.erase
       : erase as ({Offset at, double hit})?,
+  unstarted: identical(unstarted, _keep) ? b.unstarted : unstarted as int?,
 );
