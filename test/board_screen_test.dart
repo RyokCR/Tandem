@@ -579,7 +579,7 @@ void main() {
   });
 
   testWidgets('strokes stay on the board, unchanged, when the tab shows '
-      'Disconnected (FR-6)', (t) async {
+      'Reconnecting (FR-6; 004 FR-7)', (t) async {
     final h = Harness(
       state(Status.connected),
       boardOf([
@@ -818,8 +818,9 @@ void main() {
     await t.pump();
   });
 
-  testWidgets('the 13 controls show only while Connected; the notice also '
-      'when not (FR-7, FR-11, FR-24, edge cases)', (t) async {
+  testWidgets('the 13 controls show only while Connected or Reconnecting, '
+      'not while Connecting; the notice also when not (FR-7, FR-11, FR-24, '
+      'edge cases; 004 FR-7, FR-9)', (t) async {
     final semantics = t.ensureSemantics();
     for (final notice in [false, true]) {
       final h = Harness(connecting, boardOf(const [], notice: notice));
@@ -830,7 +831,9 @@ void main() {
         for (final n in controlNames) {
           expect(
             control(n),
-            s == Status.connected ? findsOneWidget : findsNothing,
+            s == Status.connected || s == Status.reconnecting
+                ? findsOneWidget
+                : findsNothing,
             reason: '$n, $s',
           );
         }
@@ -1060,7 +1063,7 @@ void main() {
   });
 
   testWidgets('the stroke-limit notice: its exact text below the toolbar, '
-      'exposed, announced once without moving focus, kept when Disconnected; '
+      'exposed, announced once without moving focus, kept when Reconnecting; '
       'pressing on it draws nothing (FR-23, FR-24, NFR-3)', (t) async {
     final semantics = t.ensureSemantics();
     final h = Harness(state(Status.connected));
@@ -1108,7 +1111,7 @@ void main() {
     await g.up();
     expect(h.drawn.where((d) => d.$1 == 'down'), isEmpty, reason: '${h.drawn}');
 
-    // More board changes, then Disconnected: no second announcement.
+    // More board changes, then Reconnecting: no second announcement.
     await h.draw(
       t,
       boardOf([
@@ -1137,9 +1140,10 @@ void main() {
     expect(announced(t), isEmpty);
   });
 
-  testWidgets('003: the eraser control right after Thick while Connected; the '
-      'size controls right after it only while erasing, 64 px, top-aligned; '
-      'two white rows (FR-1, FR-23, Interface)', (t) async {
+  testWidgets('003: the eraser control right after Thick while Connected or '
+      'Reconnecting; the size controls right after it only while erasing, '
+      '64 px, top-aligned; two white rows (FR-1, FR-23, Interface; 004 FR-7, '
+      'FR-9)', (t) async {
     final semantics = t.ensureSemantics();
     for (final erasing in [false, true]) {
       final h = Harness(connecting, boardOf(const [], erasing: erasing));
@@ -1147,8 +1151,12 @@ void main() {
       await h.pump(t);
       for (final s in Status.values) {
         await h.set(t, state(s));
-        final on = s == Status.connected;
-        expect(control('Eraser'), on ? findsOneWidget : findsNothing);
+        final on = s == Status.connected || s == Status.reconnecting;
+        expect(
+          control('Eraser'),
+          on ? findsOneWidget : findsNothing,
+          reason: '$s',
+        );
         for (final n in sizeNames) {
           expect(
             control(n),
@@ -1183,6 +1191,67 @@ void main() {
       );
       expect(t.widget<ColoredBox>(row(n)).color, boardBackground);
     }
+    semantics.dispose();
+  });
+
+  testWidgets('004: "Reconnecting…" in the status colors, announced once '
+      'without moving focus; the controls stay, keep their selection and '
+      'keep focus, and pressing still draws (FR-6, FR-7, NFR-3)', (t) async {
+    final semantics = t.ensureSemantics();
+    final h = Harness(
+      state(Status.connected, {3: const Offset(10, 10)}),
+      boardOf(const [], color: 5, erasing: true, eraser: 24),
+    );
+    await h.pump(t);
+    await key(t, LogicalKeyboardKey.tab); // focus on the first control
+    expect(focusedControl(t), 'red');
+    final focusBefore = FocusManager.instance.primaryFocus;
+    announced(t);
+
+    await h.set(t, state(Status.reconnecting));
+    expect(announced(t), [statusText(Status.reconnecting)]);
+    expect(statusText(Status.reconnecting), 'Reconnecting…');
+    final text = find.text('Reconnecting…');
+    expect(text, findsOneWidget);
+    expect(find.bySemanticsLabel('Reconnecting…'), findsOneWidget);
+    expect(t.widget<Text>(text).style?.color, statusForeground);
+    expect(
+      t
+          .widget<ColoredBox>(
+            find.ancestor(of: text, matching: find.byType(ColoredBox)).first,
+          )
+          .color,
+      statusBackground,
+    );
+    expect(FocusManager.instance.primaryFocus, focusBefore);
+    expect(focusedControl(t), 'red');
+    for (final n in erasingNames) {
+      expect(control(n), findsOneWidget, reason: n);
+    }
+    expect(
+      t.getSemantics(control(strokeColorNames[5])),
+      isSemantics(isSelected: true, isButton: true, hasTapAction: true),
+    );
+    expect(
+      t.getSemantics(control('Large eraser')),
+      isSemantics(isSelected: true, isButton: true, hasTapAction: true),
+    );
+
+    // The state notified again with the same status: no second announcement.
+    await h.set(t, state(Status.reconnecting, <int, Offset>{}));
+    expect(announced(t), isEmpty);
+    expect(FocusManager.instance.primaryFocus, focusBefore);
+
+    // A control and a press on the board still work (FR-7).
+    await key(t, LogicalKeyboardKey.enter);
+    expect(h.selected, [('color', 0)]);
+    final g = await t.startGesture(t.getTopLeft(board) + const Offset(300, 300));
+    await g.up();
+    expect(h.drawn.first, ('down', const Offset(300, 300)));
+
+    await h.set(t, state(Status.connected));
+    expect(announced(t), ['Connected']);
+    expect(FocusManager.instance.primaryFocus, focusBefore);
     semantics.dispose();
   });
 

@@ -234,7 +234,10 @@ class _BoardScreenState extends State<BoardScreen> {
                   ),
                 ],
               ),
-              if (room.status == Status.connected)
+              // Not while Connecting (004 FR-9); while Reconnecting as while
+              // Connected (004 FR-7).
+              if (room.status == Status.connected ||
+                  room.status == Status.reconnecting)
                 Positioned(
                   left: 8,
                   top: 8,

@@ -1,5 +1,5 @@
 // Browser glue (plan: main.dart): the only file that imports package:web
-// (P13). Not unit tested; checked in the browser (T7, T10).
+// (P13). Not unit tested; checked in the browser (T7, T10; spec 004 T8).
 import 'dart:async';
 import 'dart:js_interop';
 import 'dart:math';
@@ -56,16 +56,30 @@ void main() {
   final scheme = location.protocol == 'https:' ? 'wss' : 'ws';
   int nowMs() => web.window.performance.now().round();
   final measure = Uri.base.queryParameters.containsKey('measure');
-  // One socket per join attempt (spec 004 plan D8); the room address as
-  // before until the keyed join (spec 004 T8).
+  // This tab's secret key, made at page load and kept in memory only (spec
+  // 004 D1, FR-22): a reload is a new tab.
+  final tab = newRoomId(Random.secure());
+  // One socket per join attempt (spec 004 D8), a keyed join: the attempt's
+  // number and the answers received since page load (P7: the schema's join
+  // query).
   StreamChannel<dynamic> connect(int conn, int seen) {
     final channel = WebSocketChannel.connect(
-      Uri.parse('$scheme://${location.host}/ws/$id'),
+      Uri.parse(
+        '$scheme://${location.host}/ws/$id?tab=$tab&conn=$conn&seen=$seen',
+      ),
     );
     return measure ? _timed(channel) : channel;
   }
 
   final client = RoomClient(connect, nowMs);
+  // The browser's own leave dialog while anything is unsent (spec 004 D9,
+  // FR-20); in-flight changes don't count.
+  web.window.addEventListener(
+    'beforeunload',
+    (web.Event e) {
+      if (client.hasUnsent) e.preventDefault();
+    }.toJS,
+  );
   BoardScreen screen(
     ValueChanged<Offset?> onPointer, {
     ValueChanged<Offset>? onStrokeDown,
