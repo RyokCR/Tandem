@@ -889,7 +889,8 @@ void main() {
 
     test('lostConnection puts inFlight back in front in send order with its '
         'seqs; a held stroke still waits and later removals still pass it; '
-        'the next send goes at once (FR-12, FR-13; 003 FR-30, Q17)', () {
+        'the next send goes 50 ms after the last one before the loss (FR-12, '
+        'FR-13; 003 FR-30, Q17)', () {
       var o = queueStroke(emptyOutbox, [start(0, 0), end], 0); // seq 0
       o = sendAt(o, 0);
       o = queueRemovals(o, [own(0)]); // held, seq 0
@@ -900,7 +901,7 @@ void main() {
       expect(o.queue.map((i) => i.local), [1, 1]);
       o = lostConnection(o);
       expect(o.inFlight, isEmpty);
-      expect(o.lastSentMs, isNull);
+      expect(o.lastSentMs, 100);
       expect(o.startSentMs, isEmpty);
       expect(o.awaiting, [0]);
       expect(o.held, [(local: 0, seq: 0)]);
@@ -918,9 +919,9 @@ void main() {
         (1000, answer(0, 7)),
       ]);
       expect(wire(r.sent), [
-        (0, startJson),
-        (50, endJson),
-        (100, eraseJson([3, 4])),
+        (150, startJson),
+        (200, endJson),
+        (250, eraseJson([3, 4])),
         (1000, eraseJson([7])),
         (1050, '{"color":3,"points":[5.0,5.0],"type":"start","width":4.0}'),
         (1100, endJson),
@@ -1501,7 +1502,8 @@ void main() {
     });
 
     test('same life: changes made during the download go out after the '
-        'backlog; the first send at once, then every 50 ms (FR-12)', () {
+        'backlog; the first send 50 ms after the last one before the '
+        'readmission, then every 50 ms (FR-12)', () {
       final t = _Tab();
       t.board = room({
         4: [4, 4],
@@ -1525,7 +1527,7 @@ void main() {
         endJson,
       ]);
       expect(r.board.strokes.map((s) => s.local), [0, 1]);
-      // lastSentMs cleared even if the outbox still had one.
+      // The same with a stroke send at 1000, less than 50 ms before.
       final o = (
         queue: r.outbox.queue,
         inFlight: r.outbox.inFlight,
@@ -1544,7 +1546,7 @@ void main() {
         o,
         sameLife: true,
       );
-      expect(again.outbox.lastSentMs, isNull);
+      expect(again.outbox.lastSentMs, 1000);
       final sent = <int>[];
       var x = again.outbox;
       int? at = 1001;
@@ -1554,7 +1556,7 @@ void main() {
         if (step.send != null) sent.add(at);
         at = step.wakeAtMs;
       }
-      expect(sent, [1001, 1051, 1101, 1151, 1201, 1251, 1301]);
+      expect(sent, [1050, 1100, 1150, 1200, 1250, 1300, 1350]);
     });
 
     test(
@@ -1613,6 +1615,8 @@ void main() {
       expect(t.o.held.map((h) => h.local), [3]);
       t.draw([40, 41]); // local 4: never sent
       t.erase((s) => s.number == 4);
+      final lastSentMs = t.o.lastSentMs;
+      expect(lastSentMs, isNotNull);
       t.lose();
       final r = t.rejoin(
         room({
@@ -1641,7 +1645,7 @@ void main() {
       expect(r.outbox.held, isEmpty);
       expect(r.outbox.awaiting, isEmpty);
       expect(r.outbox.inFlight, isEmpty);
-      expect(r.outbox.lastSentMs, isNull);
+      expect(r.outbox.lastSentMs, lastSentMs); // FR-12
       final o = (
         queue: t.o.queue,
         inFlight: t.o.inFlight,
@@ -1654,7 +1658,7 @@ void main() {
       );
       expect(
         readmit(t.board, room({}), o, sameLife: false).outbox.lastSentMs,
-        isNull,
+        1000,
       );
       expect(
         [for (final s in r.board.strokes) (s.number, s.local, s.points.length)],

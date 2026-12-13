@@ -14,7 +14,7 @@ typedef OutboxItem = ({Message message, int seq, int? local});
 /// kept across losses; [startSentMs]: when each own unanswered start was
 /// sent on the current connection, by local (003 FR-32); [nextSeq]: the next
 /// removal's number; [seen]: answers taken since page load; [lastSentMs]:
-/// when the last stroke send went out.
+/// when the tab's last stroke send went out, on any connection (004 FR-12).
 typedef StrokeOutbox = ({
   List<OutboxItem> queue,
   List<OutboxItem> inFlight,
@@ -166,8 +166,9 @@ StrokeOutbox queueRemovals(StrokeOutbox o, List<Stroke> removed) {
 
 /// The connection is lost (004 FR-13, FR-23): what was sent on it goes back
 /// in front of the queue in send order, with its seqs; 003 FR-32's clocks
-/// stop; the next send may go at once. [StrokeOutbox.awaiting] and
-/// [StrokeOutbox.held] are kept.
+/// stop. [StrokeOutbox.awaiting], [StrokeOutbox.held] and
+/// [StrokeOutbox.lastSentMs] are kept: the next send is still at least 50 ms
+/// after the last one (FR-12).
 StrokeOutbox lostConnection(StrokeOutbox o) => (
   queue: [...o.inFlight, ...o.queue],
   inFlight: const [],
@@ -176,7 +177,7 @@ StrokeOutbox lostConnection(StrokeOutbox o) => (
   startSentMs: const {},
   nextSeq: o.nextSeq,
   seen: o.seen,
-  lastSentMs: null,
+  lastSentMs: o.lastSentMs,
 );
 
 /// Unsent changes: queued or held; in-flight ones don't count (004 FR-20,
@@ -292,7 +293,8 @@ OutboxStep nextStrokeSend(StrokeOutbox o, int nowMs) {
 /// removal, held or queued, is dropped; the board is [incoming] plus those
 /// strokes (FR-17 to FR-19, FR-24, Q15, Q27).
 ///
-/// Either way the outbox's first send may go at once (FR-12).
+/// Either way [StrokeOutbox.lastSentMs] is kept: the outbox's first send goes
+/// at once, or 50 ms after the tab's last one if that is later (FR-12).
 ({Board board, StrokeOutbox outbox}) readmit(
   Board visible,
   Board incoming,
@@ -326,7 +328,7 @@ OutboxStep nextStrokeSend(StrokeOutbox o, int nowMs) {
         startSentMs: const {},
         nextSeq: o.nextSeq,
         seen: o.seen,
-        lastSentMs: null,
+        lastSentMs: o.lastSentMs,
       ),
     );
   }
@@ -469,7 +471,7 @@ OutboxStep nextStrokeSend(StrokeOutbox o, int nowMs) {
       startSentMs: const {},
       nextSeq: o.nextSeq,
       seen: o.seen,
-      lastSentMs: null,
+      lastSentMs: o.lastSentMs,
     ),
   );
 }

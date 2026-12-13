@@ -221,8 +221,9 @@ class RoomClient {
   }
 
   /// A readmission's `ready`: the room's board and the visible one merged,
-  /// the outbox fixed, then sending starts, the first send at once (004
-  /// FR-8, FR-12 to FR-19, FR-23, FR-24; plan Algorithm: readmit).
+  /// the outbox fixed, then sending starts, still at least 50 ms after the
+  /// tab's last stroke send (004 FR-8, FR-12 to FR-19, FR-23, FR-24; plan
+  /// Algorithm: readmit).
   void _readmitted(Message ready) {
     final r = readmit(
       _board.value,

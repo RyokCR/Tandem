@@ -1933,5 +1933,203 @@ void main() {
         expect(h.attempts.last.sent, [cStart(1, 1), cEnd]);
       });
     });
+
+    for (final (String name, int life) in [
+      ('the same room life', 1),
+      ('a new room life', 2),
+    ]) {
+      test('a stroke send, the loss and ready within 50 ms, $name: the next '
+          'stroke send is 50 ms after that one, then every 50 ms; at once '
+          'when 50 ms have passed (004 FR-12)', () {
+        fakeAsync((async) {
+          for (final (int readyAt, int first) in [
+            (5056, 5100),
+            (5099, 5100),
+            (5100, 5100),
+            (5130, 5130),
+          ]) {
+            final t0 = async.elapsed.inMilliseconds;
+            final h = Harness(async)..receive(welcomeIn(1));
+            h.elapseMs(5000);
+            h.client.strokeDown(const Offset(1, 1)); // start at 5000
+            h.client.strokeUp(null); // end at 5050: nothing left queued
+            h.elapseMs(51);
+            h.lose(); // at 5051; the next attempt at once
+            h.receive(welcomeIn(life));
+            h.client.strokeDown(const Offset(5, 5)); // during the download
+            h.client.strokeUp(null);
+            h.elapseMs(readyAt - 5051);
+            h.receive(ready()); // the first stroke was never applied
+            h.elapseMs(1000);
+            expect(
+              [for (final (at, m) in h.sent) (at - t0, m)],
+              [
+                (5000, cStart(1, 1)),
+                (5050, cEnd),
+                (first, cStart(1, 1)),
+                (first + 50, cEnd),
+                (first + 100, cStart(5, 5)),
+                (first + 150, cEnd),
+              ],
+              reason: 'ready at $readyAt',
+            );
+          }
+        });
+      });
+    }
+
+    /// An own stroke through (1, 1) and (2, 2), both applied as stroke 0,
+    /// then lost at 70 and drawn on through (3, 3) … (14, 14) and ended while
+    /// Reconnecting, and another own stroke at (50, 50) after it; the next
+    /// attempt is at 1000.
+    Harness cutThenDrawn(FakeAsync async) {
+      final h = Harness(async)..receive(welcomeIn(1));
+      h.client.strokeDown(const Offset(1, 1)); // start at 0
+      h.elapseMs(16);
+      h.client.strokeMove(const Offset(2, 2)); // sent at 50
+      h.receive(sAccepted(0));
+      h.elapseMs(54);
+      h.lose(); // at 70
+      for (var i = 3; i <= 14; i++) {
+        h.elapseMs(16);
+        h.client.strokeMove(Offset(i.toDouble(), i.toDouble()));
+      }
+      h.client.strokeUp(null);
+      h.client.strokeDown(const Offset(50, 50));
+      h.client.strokeUp(null);
+      h.elapseMs(930 - 12 * 16); // 1000
+      expect(h.attempts, hasLength(2));
+      return h;
+    }
+
+    test('the start of a cut stroke\'s second part refused after ready, with '
+        'points of it still queued: only that part leaves the board, the '
+        'notice shows, nothing more of it is sent; the next stroke is (004 '
+        'FR-16, FR-14, Q16)', () {
+      fakeAsync((async) {
+        final h = cutThenDrawn(async);
+        h.receive(welcomeIn(1));
+        h.receive(sStart(0, 2, 4, [1, 1, 2, 2]));
+        h.receive(sEnd(0));
+        h.receive(ready(0, 2));
+        h.elapseMs(60); // 1060: its last two points and its end are queued
+        final sent = [
+          (1000, cStart(2, 2)),
+          (
+            1050,
+            cPoints([
+              for (var i = 3; i <= 12; i++) ...[i, i],
+            ]),
+          ),
+        ];
+        expect(h.sent.sublist(2), sent);
+        final first = [
+          0,
+          null,
+          2,
+          4.0,
+          [1.0, 1.0, 2.0, 2.0],
+          true,
+        ];
+        final next = [
+          null,
+          1,
+          2,
+          4.0,
+          [50.0, 50.0],
+          true,
+        ];
+        expect(view(h.board), [
+          first,
+          [
+            null,
+            2,
+            2,
+            4.0,
+            [
+              for (var i = 2; i <= 14; i++) ...[i.toDouble(), i.toDouble()],
+            ],
+            true,
+          ],
+          next,
+        ]);
+        expect(h.board.notice, isFalse);
+        h.receive(sRefused);
+        expect(view(h.board), [first, next]);
+        expect(h.board.notice, isTrue);
+        h.elapseMs(1000);
+        expect(h.sent.sublist(2), [
+          ...sent,
+          (1100, cStart(50, 50)),
+          (1150, cEnd),
+        ]);
+        expect(view(h.board), [first, next]);
+      });
+    });
+
+    test('an own stroke sent whole into a new room life, its start refused '
+        'with points and its end still queued: it leaves the board, the new '
+        'life\'s strokes stay, the notice shows, nothing more of it is sent; '
+        'the next stroke is (004 FR-16, FR-17)', () {
+      fakeAsync((async) {
+        final h = cutThenDrawn(async);
+        h.receive(welcomeIn(2));
+        h.receive(sStart(0, 9, 2, [70, 70])); // another's, the same number
+        h.receive(sEnd(0));
+        h.receive(ready());
+        h.elapseMs(60); // 1060: its last three points and its end are queued
+        final sent = [
+          (1000, cStart(1, 1)),
+          (
+            1050,
+            cPoints([
+              for (var i = 2; i <= 11; i++) ...[i, i],
+            ]),
+          ),
+        ];
+        expect(h.sent.sublist(2), sent);
+        final others = [
+          0,
+          null,
+          9,
+          2.0,
+          [70.0, 70.0],
+          true,
+        ];
+        final next = [
+          null,
+          1,
+          2,
+          4.0,
+          [50.0, 50.0],
+          true,
+        ];
+        expect(view(h.board), [
+          others,
+          [
+            null,
+            0,
+            2,
+            4.0,
+            [
+              for (var i = 1; i <= 14; i++) ...[i.toDouble(), i.toDouble()],
+            ],
+            true,
+          ],
+          next,
+        ]);
+        expect(h.board.notice, isFalse);
+        h.receive(sRefused);
+        expect(view(h.board), [others, next]);
+        expect(h.board.notice, isTrue);
+        h.elapseMs(1000);
+        expect(h.sent.sublist(2), [
+          ...sent,
+          (1100, cStart(50, 50)),
+          (1150, cEnd),
+        ]);
+        expect(view(h.board), [others, next]);
+      });
+    });
   });
 }
