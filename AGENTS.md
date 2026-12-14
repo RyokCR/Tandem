@@ -4,7 +4,7 @@ A collaborative whiteboard: users share a canvas, draw on it, and see each other
 
 ## Status
 
-Spec 001 (walking skeleton: shared room with live cursors) implemented, validated and deployed at https://tandem.ryokwr.workers.dev. Spec 002 (freehand strokes with colors) implemented, validated, deployed and merged to `main`. Spec 003 (eraser) implemented, validated, deployed (live build `4cfcc2ce-…`) and merged to `main`; the OpenCode SDD tooling (commit 74e686c) came into `main` with it. Spec 004 (reconnecting) implemented and deployed from the branch `spec/004-reconnecting` (live build `16f80c88-…`, without the fixes from validation); validation fixes (T11 to T13) approved by the reviewer; a deploy and a new measurement run remain; not merged yet. The SDD tooling is shared by Claude Code and OpenCode: the procedure lives in `.claude/skills/`, Claude Code's entry points stay in `.claude/`, and OpenCode's agents and commands live in `.opencode/`.
+Spec 001 (walking skeleton: shared room with live cursors) implemented, validated and deployed at https://tandem.ryokwr.workers.dev. Spec 002 (freehand strokes with colors) implemented, validated, deployed and merged to `main`. Spec 003 (eraser) implemented, validated, deployed (live build `4cfcc2ce-…`) and merged to `main`; the OpenCode SDD tooling (commit 74e686c) came into `main` with it. Spec 004 (reconnecting) implemented, validated, deployed (live build `19396aa8-…`), accepted by the user 2026-12-14 and to be merged to `main` (branch `spec/004-reconnecting`). The SDD tooling is shared by Claude Code and OpenCode: the procedure lives in `.claude/skills/`, Claude Code's entry points stay in `.claude/`, and OpenCode's agents and commands live in `.opencode/`.
 
 ## How we work
 

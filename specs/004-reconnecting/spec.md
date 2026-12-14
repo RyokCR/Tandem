@@ -1,5 +1,5 @@
 # Spec 004 — Reconnecting
-Status: approved (2026-12-09)
+Status: implemented (2026-12-14; validated FR by FR, verdict APPROVED; approved 2026-12-09)
 
 ## Context and objective
 Specs 001 to 003 (implemented) give a shared room by link with live cursors, freehand strokes and an eraser. Today, when a tab loses its room connection it shows "Disconnected. Reload the page to try again." and stops: it cannot draw or erase until the user reloads, and every stroke, point, stroke end and removal of theirs that the server never accepted is lost. This spec makes a tab that loses its connection keep working and reconnect by itself: the participant goes on drawing and erasing while the connection is down, the tab joins the room again as soon as it can, and everything they did that the server has not applied is sent then, once, so every board ends up the same.
