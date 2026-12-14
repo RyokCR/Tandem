@@ -1,5 +1,6 @@
 // Spec 001 NFR-1 and NFR-2 (001 plan D15), spec 002 NFR-1, NFR-2 and NFR-4
-// (002 plan D10, D11) and spec 003 NFR-1 and NFR-4 (003 plan D9, D11): drives
+// (002 plan D10, D11), spec 003 NFR-1 and NFR-4 (003 plan D9, D11) and spec
+// 004 NFR-1 and NFR-2 (004 plan D10, tab A's room sockets routed): drives
 // the installed Chrome with playwright-core (downloads no browsers) against a
 // base URL, reading the app's `?measure` console lines; seeds the full rooms
 // over raw WebSockets. Exit 1 on any FAIL.
@@ -136,6 +137,12 @@ export function gridStrokeMessages(i) {
   return out;
 }
 
+/** Spec 004 NFR-1, NFR-2 (plan D10): one sample per trial, each within [limit]
+ *  (a missing sample is Infinity). */
+export function trialVerdict(samples, limit, trials) {
+  return samples.length === trials && samples.every((s) => s <= limit);
+}
+
 export function median(values) {
   const v = [...values].sort((a, b) => a - b);
   const m = v.length >> 1;
@@ -167,6 +174,7 @@ async function main(base) {
     await strokeLatency(browser, base);
     await fullRoom(browser, base);
     await eraseRun(browser, base);
+    await reconnectRun(browser, base);
   } finally {
     await browser.close();
   }
@@ -519,6 +527,173 @@ async function eraseRun(browser, base) {
     eraseLatency("003 NFR-4", url, "own-board removals", from, a.lines.filter((l) => l.kind === "erased-shown"), 100);
   } finally {
     for (const s of seeders) s.ws.close();
+    await Promise.all(contexts.map((c) => c.close()));
+  }
+}
+
+export const RECONNECT_TRIALS = 5; // 004 NFR-1, NFR-2: each of 5 trials
+export const CUT_MS = 60_000; // A's room connection cut for 60 s
+export const RECONNECTED_MAX_MS = 15_000; // 004 NFR-1: Connected within 15 s of the restore
+export const SYNCED_MAX_MS = 3000; // 004 NFR-2: shown on B within 3 s of A's Connected
+const B_MOVES = 19; // B's stroke: the press and 19 moves, up to 20 points along y = 300
+const A_MOVES = 99; // A's stroke while Reconnecting: the press and 99 moves, at most 100 points along y = 500
+const RECONNECT_MOVE_GAP_MS = 25; // moves at least 20 ms apart (plan: measure 004)
+
+// Spec 004 NFR-1 and NFR-2 (plan D10, Q22): per trial a fresh room; B draws one
+// stroke; A, whose context routes its room sockets through this tool, joins at
+// its first attempt; A's socket is closed both ways (the cut) and every new A
+// socket is closed at once until the restore 60 s later; meanwhile A (in front)
+// draws one stroke and erases B's. NFR-1 = A's Connected after the restore;
+// NFR-2 = B's first frame with only A's stroke, all its points, after that.
+// Any other Reconnecting (A after the restore, B at any time) is printed as an
+// unexpected loss with A's join addresses and the routed pings and pongs.
+async function reconnectRun(browser, base) {
+  const nfr1 = [];
+  const nfr2 = [];
+  const losses = [];
+  for (let k = 1; k <= RECONNECT_TRIALS; k++) {
+    const r = await reconnectTrial(browser, base, k).catch((e) => ({ error: e.message, nfr1: Infinity, nfr2: Infinity, losses: [] }));
+    if (r.error) console.log(`  trial ${k}: FAIL setup: ${r.error}`);
+    nfr1.push(r.nfr1);
+    nfr2.push(r.nfr2);
+    losses.push(...r.losses.map((l) => `trial ${k}: ${l}`));
+  }
+  const f = (v) => (Number.isFinite(v) ? v.toFixed(0) : "none");
+  for (const [label, samples, limit, what] of [
+    ["004 NFR-1", nfr1, RECONNECTED_MAX_MS, "Connected after the restore"],
+    ["004 NFR-2", nfr2, SYNCED_MAX_MS, "the other tab showing the stroke and the erase after Connected"],
+  ]) {
+    const ok = trialVerdict(samples, limit, RECONNECT_TRIALS);
+    console.log(`${label} ${base}`);
+    console.log(`  ${what}: ${samples.map(f).join(", ")} ms`);
+    console.log(`  ${ok ? "PASS" : "FAIL"} (target: each of ${RECONNECT_TRIALS} trials <= ${limit} ms)`);
+    if (!ok) process.exitCode = 1;
+  }
+  console.log(`  unexpected losses: ${losses.length === 0 ? "none" : losses.length}`);
+  for (const l of losses) console.log(`    ${l}`);
+}
+
+// A route's close() is a promise that may reject once the other side is gone.
+const quiet = (p) => Promise.resolve(p).catch(() => {});
+
+async function reconnectTrial(browser, base, k) {
+  const url = roomLink(base);
+  const now = () => performance.timeOrigin + performance.now(); // the tabs' clock (Q22)
+  const contexts = [];
+  try {
+    console.log(`004 trial ${k} ${url}`);
+    contexts.push(await browser.newContext());
+    const b = await open(contexts[0], url);
+    await connected(b);
+    await b.page.bringToFront();
+    await b.page.mouse.move(100, 300);
+    await b.page.mouse.down();
+    for (let i = 1; i <= B_MOVES; i++) {
+      await b.page.mouse.move(100 + 10 * i, 300);
+      await b.page.waitForTimeout(RECONNECT_MOVE_GAP_MS);
+    }
+    await b.page.mouse.up();
+    await sleep(300); // the last point's console line
+    const bPoints = b.lines.filter((l) => l.kind === "point");
+    // The app may record one point fewer than the moves (the first move after a press, seen since spec 002).
+    if (bPoints.length < 2) throw new Error(`B's stroke has ${bPoints.length} points`);
+    const ox = 100 - bPoints[0].x; // the board's offset in the window (same layout in both tabs)
+    const oy = 300 - bPoints[0].y;
+
+    // A's room sockets, proxied while not cut; their pings and pongs kept for the loss log.
+    const sockets = [];
+    let cut = false;
+    contexts.push(await browser.newContext());
+    await contexts[1].routeWebSocket(/\/ws\//, (ws) => {
+      const q = new URL(ws.url()).searchParams;
+      const s = { conn: q.get("conn"), seen: q.get("seen"), at: now(), cut, pings: [], pongs: [], closed: null };
+      sockets.push(s);
+      if (cut) return quiet(ws.close()); // as if the server could not be reached
+      const server = ws.connectToServer();
+      ws.onMessage((m) => {
+        if (String(m).startsWith('{"type":"pong"')) s.pongs.push(now());
+        server.send(m);
+      });
+      server.onMessage((m) => {
+        if (String(m).startsWith('{"type":"ping"')) s.pings.push(now());
+        ws.send(m);
+      });
+      ws.onClose(() => {
+        s.closed ??= { by: "page", at: now() };
+        quiet(server.close());
+      });
+      server.onClose(() => {
+        s.closed ??= { by: "server", at: now() };
+        quiet(ws.close());
+      });
+      s.close = () => {
+        s.closed ??= { by: "cut", at: now() };
+        quiet(ws.close());
+        quiet(server.close());
+      };
+    });
+    const a = await open(contexts[1], url);
+    await connected(a);
+    if (sockets.length !== 1 || sockets[0].conn !== "0") throw new Error(`A was not admitted at its first attempt (${sockets.length} attempts)`);
+    if (!(await waitFor(a.lines, (l) => l.kind === "board" && l.strokes === 1 && l.points === bPoints.length, 10_000)))
+      throw new Error("A does not show B's stroke");
+
+    await a.page.bringToFront();
+    cut = true;
+    const cutAt = now();
+    sockets[0].close();
+    const rec = await waitFor(a.lines, (l) => l.kind === "status" && l.status === "reconnecting" && l.t >= cutAt, 5000);
+    if (!rec) throw new Error("A did not show Reconnecting within 5 s of the cut");
+    await a.page.mouse.move(100, 500);
+    await a.page.mouse.down();
+    for (let i = 1; i <= A_MOVES; i++) {
+      await a.page.mouse.move(100 + 8 * i, 500);
+      await a.page.waitForTimeout(RECONNECT_MOVE_GAP_MS);
+    }
+    await a.page.mouse.up();
+    await a.page.mouse.click(ERASER_CONTROL.x + ox, ERASER_CONTROL.y + oy); // the eraser
+    await sleep(200);
+    await a.page.mouse.click(150, 300); // on B's stroke
+    await sleep(200);
+    await a.page.mouse.click(ERASER_CONTROL.x + ox, ERASER_CONTROL.y + oy); // back to drawing
+    await sleep(200);
+    const aPoints = a.lines.filter((l) => l.kind === "point" && l.t >= cutAt).length;
+    const erased = a.lines.filter((l) => l.kind === "erase" && l.t >= cutAt).map((l) => l.identity);
+    const stillCut = a.lines.filter((l) => l.kind === "status" && l.t >= cutAt).every((l) => l.status === "reconnecting");
+    if (aPoints < 2 || aPoints > A_MOVES + 1 || erased.length !== 1 || !stillCut)
+      throw new Error(`while cut A drew ${aPoints} points (expected 2 to ${A_MOVES + 1}), erased ${JSON.stringify(erased)} (expected B's stroke only), statuses ${stillCut ? "Reconnecting" : "not only Reconnecting"}`);
+
+    await sleep(cutAt + CUT_MS - now());
+    cut = false;
+    const restoreAt = now();
+    const back = await waitFor(a.lines, (l) => l.kind === "status" && l.status === "connected" && l.t >= restoreAt, 60_000);
+    const nfr1 = back ? back.t - restoreAt : Infinity;
+    const shown = back ? await waitFor(b.lines, (l) => l.kind === "board" && l.strokes === 1 && l.points === aPoints && l.t >= back.t, 30_000) : null;
+    const nfr2 = shown ? shown.t - back.t : Infinity;
+    await sleep(1000); // a loss right after is still seen
+    const attempts = sockets.filter((s) => s.cut).length;
+    const f = (v) => (Number.isFinite(v) ? `${v.toFixed(0)} ms` : "never");
+    console.log(
+      `  A Reconnecting ${(rec.t - cutAt).toFixed(0)} ms after the cut; drew ${aPoints} points and erased stroke ${erased[0]}; ${attempts} attempts closed while cut; ` +
+        `NFR-1 ${f(nfr1)}, NFR-2 ${f(nfr2)}`,
+    );
+
+    // Unexpected losses: A Reconnecting after the restore, B Reconnecting at all.
+    const rel = (t) => `${((t - restoreAt) / 1000).toFixed(1)} s`;
+    const losses = [];
+    for (const l of a.lines.filter((l) => l.kind === "status" && l.status === "reconnecting" && l !== rec)) {
+      const before = sockets.filter((s) => !s.cut && s.at <= l.t).at(-1);
+      const after = sockets.filter((s) => s.at > l.t).map((s) => `conn ${s.conn} seen ${s.seen}`);
+      const ps = (ts) => (ts.length ? ts.slice(-2).map(rel).join(", ") : "none");
+      losses.push(
+        `A Reconnecting at ${rel(l.t)} from the restore` +
+          (before ? ` on conn ${before.conn} (closed by ${before.closed?.by ?? "nobody"}${before.closed ? ` at ${rel(before.closed.at)}` : ""}; last pings ${ps(before.pings)}, last pongs ${ps(before.pongs)})` : "") +
+          `; next joins ${after.join(", ") || "none"}`,
+      );
+    }
+    for (const l of b.lines.filter((l) => l.kind === "status" && l.status === "reconnecting")) losses.push(`B Reconnecting at ${rel(l.t)} from the restore`);
+    return { nfr1, nfr2, losses };
+  } finally {
     await Promise.all(contexts.map((c) => c.close()));
   }
 }

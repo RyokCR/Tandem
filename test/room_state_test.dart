@@ -37,7 +37,7 @@ void main() {
       );
     });
 
-    test('connecting + full -> roomFull (FR-4)', () {
+    test('connecting + full -> roomFull (FR-4; 004 FR-5)', () {
       expectState(
         applyServerMessage(state(Status.connecting), full),
         Status.roomFull,
@@ -45,13 +45,29 @@ void main() {
       );
     });
 
-    test('connecting ignores cursor, hide, ping, pong', () {
-      for (final m in [cursor(1, 10, 20), hide(1), ping, pong]) {
-        expectState(
-          applyServerMessage(state(Status.connecting), m),
-          Status.connecting,
-          {},
-        );
+    test('reconnecting + welcome -> connected, no cursors (004 FR-3, '
+        'FR-6)', () {
+      expectState(
+        applyServerMessage(state(Status.reconnecting), welcome),
+        Status.connected,
+        {},
+      );
+    });
+
+    test('reconnecting + full stays reconnecting, never roomFull (004 '
+        'FR-4)', () {
+      expectState(
+        applyServerMessage(state(Status.reconnecting), full),
+        Status.reconnecting,
+        {},
+      );
+    });
+
+    test('connecting and reconnecting ignore cursor, hide, ping, pong', () {
+      for (final status in [Status.connecting, Status.reconnecting]) {
+        for (final m in [cursor(1, 10, 20), hide(1), ping, pong]) {
+          expectState(applyServerMessage(state(status), m), status, {});
+        }
       }
     });
 
@@ -114,12 +130,8 @@ void main() {
       }
     });
 
-    test('roomFull, invalidLink and disconnected never change (FR-20)', () {
-      for (final status in [
-        Status.roomFull,
-        Status.invalidLink,
-        Status.disconnected,
-      ]) {
+    test('roomFull and invalidLink never change (FR-20)', () {
+      for (final status in [Status.roomFull, Status.invalidLink]) {
         for (final m in allMessages) {
           expectState(applyServerMessage(state(status), m), status, {});
         }
@@ -128,33 +140,45 @@ void main() {
   });
 
   group('applyConnectionLost', () {
-    test('connecting -> disconnected (FR-7)', () {
-      expectState(
-        applyConnectionLost(state(Status.connecting)),
-        Status.disconnected,
-        {},
-      );
-    });
-
-    test('connected -> disconnected and all cursors hidden (FR-21)', () {
+    test('connected -> reconnecting and all cursors hidden (004 FR-1, '
+        'FR-6)', () {
       expectState(
         applyConnectionLost(
           state(Status.connected, {3: const Offset(1, 2), 4: Offset.zero}),
         ),
-        Status.disconnected,
+        Status.reconnecting,
         {},
       );
     });
 
-    test('roomFull is never followed by disconnected; invalidLink and '
-        'disconnected stay (FR-20)', () {
+    test('connecting, reconnecting, roomFull and invalidLink stay (004 '
+        'FR-5, FR-6)', () {
       for (final status in [
+        Status.connecting,
+        Status.reconnecting,
         Status.roomFull,
         Status.invalidLink,
-        Status.disconnected,
       ]) {
         expectState(applyConnectionLost(state(status)), status, {});
       }
+    });
+  });
+
+  test('every allowed status transition and no other (004 FR-6)', () {
+    final seen = <(Status, Status)>{};
+    for (final from in Status.values) {
+      for (final m in allMessages) {
+        final to = applyServerMessage(state(from), m).status;
+        if (to != from) seen.add((from, to));
+      }
+      final to = applyConnectionLost(state(from)).status;
+      if (to != from) seen.add((from, to));
+    }
+    expect(seen, {
+      (Status.connecting, Status.connected),
+      (Status.connecting, Status.roomFull),
+      (Status.connected, Status.reconnecting),
+      (Status.reconnecting, Status.connected),
     });
   });
 
@@ -163,21 +187,74 @@ void main() {
     expectState(connecting, Status.connecting, {});
   });
 
-  group('statusText (exact texts, FR-20)', () {
+  group('statusText (exact texts, FR-20; 004 Definitions)', () {
     const texts = {
       Status.connecting: 'Connecting…',
       Status.connected: 'Connected',
-      Status.disconnected: 'Disconnected. Reload the page to try again.',
+      Status.reconnecting: 'Reconnecting…',
       Status.invalidLink: 'This board link is not valid.',
       Status.roomFull:
           'This board is full. Reload the page later to try again, or start '
           'a new board.',
     };
-    test('every status has its text', () {
+    test('every status has its text; there is no disconnected status', () {
       expect(texts.keys.toSet(), Status.values.toSet());
+      expect(Status.values.map((s) => s.name), isNot(contains('disconnected')));
       for (final MapEntry(:key, :value) in texts.entries) {
         expect(statusText(key), value, reason: key.name);
       }
+    });
+  });
+
+  group('retry pacing (004 FR-2, FR-5)', () {
+    test('constants', () {
+      expect(attemptTimeoutMs, 10000);
+      expect(fastPhaseMs, 300000);
+      expect(fastGapMs, 1000);
+      expect(slowGapMs, 60000);
+    });
+
+    group('nextAttemptAtMs, fast phase', () {
+      test('a failure at once -> 1 s after the previous start', () {
+        expect(nextAttemptAtMs(5000, 5000, 5000), 6000);
+        expect(nextAttemptAtMs(5000, 7000, 7300), 8000);
+      });
+      test('a failure at the 10 s timeout -> at once', () {
+        expect(nextAttemptAtMs(5000, 7000, 17000), 17000);
+      });
+      test('after an admission long ago -> at once (Reconnecting shown)', () {
+        expect(nextAttemptAtMs(5000, 7000, 250000), 250000);
+      });
+      test('previous start exactly 299,999 ms into the run -> 1 s gap', () {
+        expect(nextAttemptAtMs(5000, 304999, 304999), 305999);
+        expect(nextAttemptAtMs(5000, 304999, 314999), 314999);
+      });
+    });
+
+    group('nextAttemptAtMs, slow phase', () {
+      test('previous start exactly 300,000 ms into the run -> 60 s gap', () {
+        expect(nextAttemptAtMs(5000, 305000, 305000), 365000);
+      });
+      test('a failure at the 10 s timeout -> 60 s after the previous '
+          'start', () {
+        expect(nextAttemptAtMs(5000, 305000, 315000), 365000);
+      });
+      test('after an admission long ago -> at once (Reconnecting shown)', () {
+        expect(nextAttemptAtMs(5000, 305000, 2000000), 2000000);
+        expect(nextAttemptAtMs(5000, 305000, 364999), 365000);
+      });
+    });
+
+    group('runAfterLoss', () {
+      test('no run -> a new run starting now', () {
+        expect(runAfterLoss(null, 1000, 2000), 2000);
+      });
+      test('Connected 299,999 ms -> the same run', () {
+        expect(runAfterLoss(100, 1000, 300999), 100);
+      });
+      test('Connected 300,000 ms -> a new run starting now', () {
+        expect(runAfterLoss(100, 1000, 301000), 301000);
+      });
     });
   });
 }

@@ -1,6 +1,7 @@
 import 'dart:math' show pi;
 import 'dart:ui' as ui;
 
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
@@ -10,6 +11,8 @@ import 'package:tandem/board_screen.dart';
 import 'package:tandem/colors.dart';
 import 'package:tandem/room_state.dart';
 import 'package:tandem/strokes.dart';
+
+import 'room_client_test.dart' as fake;
 
 RoomState state(Status status, [Map<int, Offset> cursors = const {}]) =>
     (status: status, cursors: cursors);
@@ -101,6 +104,7 @@ Stroke stroke(
   width: width,
   points: points,
   done: done,
+  before: 0,
 );
 
 Board boardOf(
@@ -115,13 +119,13 @@ Board boardOf(
   drawing: null,
   lastPointMs: null,
   nextLocal: 1,
-  answered: 1,
   color: color,
   width: width,
   notice: notice,
   erasing: erasing,
   eraser: eraser,
   erase: null,
+  unstarted: null,
 );
 
 /// The 13 controls' names, in Tab order (Definitions, NFR-3).
@@ -245,6 +249,96 @@ Future<Color> pixel(WidgetTester t, ui.Image image, Offset at) async {
   );
 }
 
+/// What the strokes layer shows: the cached image and the strokes drawn as
+/// paths.
+class LayerPixels {
+  LayerPixels(this.bytes, this.width, this.dpr);
+  final ByteData bytes;
+  final int width;
+  final double dpr;
+
+  /// The color at a board position.
+  Color at(double x, double y) {
+    final i = ((y * dpr).floor() * width + (x * dpr).floor()) * 4;
+    return Color.fromARGB(
+      bytes.getUint8(i + 3),
+      bytes.getUint8(i),
+      bytes.getUint8(i + 1),
+      bytes.getUint8(i + 2),
+    );
+  }
+
+  /// How many pixels differ, leaving out those in [outside] (device pixels).
+  int differsFrom(LayerPixels other, {Rect outside = Rect.zero}) {
+    expect(bytes.lengthInBytes, other.bytes.lengthInBytes);
+    var n = 0;
+    for (var i = 0; i < bytes.lengthInBytes; i += 4) {
+      if (bytes.getUint32(i) == other.bytes.getUint32(i)) continue;
+      final p = i ~/ 4;
+      final c = Offset(p % width + 0.5, p ~/ width + 0.5);
+      if (!outside.contains(c)) n++;
+    }
+    return n;
+  }
+}
+
+Future<LayerPixels> layer(WidgetTester t) async {
+  final strokes = find.descendant(
+    of: board,
+    matching: find.byType(CustomPaint),
+  );
+  final boundary =
+      t.renderObject(strokes.at(0)).parent! as RenderRepaintBoundary;
+  final dpr = t.view.devicePixelRatio;
+  final image = boundary.toImageSync(pixelRatio: dpr);
+  final bytes = (await t.runAsync(image.toByteData))!;
+  final width = image.width;
+  image.dispose();
+  return LayerPixels(bytes, width, dpr);
+}
+
+/// Every pixel of the strokes layer is what a freshly mounted screen shows on
+/// board [b]. Leaves that fresh screen mounted.
+Future<void> expectAsFresh(WidgetTester t, Board b) async {
+  final shown = await layer(t);
+  await t.pumpWidget(const SizedBox());
+  await Harness(state(Status.connected), b).pump(t);
+  expect(shown.differsFrom(await layer(t)), 0, reason: 'not as drawn afresh');
+}
+
+/// The real RoomClient, on the fake server of room_client_test.dart, behind
+/// the real BoardScreen. The client runs in its own fake time, so its timers
+/// don't outlive the widget test.
+class Room {
+  Room() {
+    _async.run((async) => h = fake.Harness(async));
+  }
+
+  final _async = FakeAsync();
+  late final fake.Harness h;
+
+  /// Acts as the server or the participant, in the client's time.
+  void act(void Function(fake.Harness) f) => _async.run((_) => f(h));
+
+  Future<void> pump(WidgetTester t) => t.pumpWidget(
+    MaterialApp(
+      home: BoardScreen(
+        state: h.client.state,
+        board: h.client.board,
+        onPointer: h.client.pointer,
+        onStrokeDown: h.client.strokeDown,
+        onStrokeMove: h.client.strokeMove,
+        onStrokeUp: h.client.strokeUp,
+        onSelectColor: h.client.selectColor,
+        onSelectWidth: h.client.selectWidth,
+        onToggleEraser: h.client.toggleEraser,
+        onSelectEraserSize: h.client.selectEraserSize,
+        onStartNewBoard: () {},
+      ),
+    ),
+  );
+}
+
 List<String> announced(WidgetTester t) =>
     t.takeAnnouncements().map((a) => a.message).toList();
 
@@ -322,8 +416,8 @@ void main() {
     await h.set(t, state(Status.connected, {1: const Offset(1, 2)}));
     await h.set(t, state(Status.connected));
     expect(announced(t), isEmpty);
-    await h.set(t, state(Status.disconnected));
-    expect(announced(t), [statusText(Status.disconnected)]);
+    await h.set(t, state(Status.reconnecting));
+    expect(announced(t), [statusText(Status.reconnecting)]);
 
     final h2 = Harness();
     await t.pumpWidget(const SizedBox());
@@ -364,7 +458,7 @@ void main() {
       paints..circle(x: 60, y: 70, radius: 6, color: cursorColors[5]),
     );
     expect(board, isNot(paints..circle(color: cursorColors[0])));
-    await h.set(t, state(Status.disconnected));
+    await h.set(t, state(Status.reconnecting));
     expect(board, isNot(paints..circle()));
   });
 
@@ -578,7 +672,7 @@ void main() {
   });
 
   testWidgets('strokes stay on the board, unchanged, when the tab shows '
-      'Disconnected (FR-6)', (t) async {
+      'Reconnecting (FR-6; 004 FR-7)', (t) async {
     final h = Harness(
       state(Status.connected),
       boardOf([
@@ -587,7 +681,7 @@ void main() {
       ]),
     );
     await h.pump(t);
-    await h.set(t, state(Status.disconnected));
+    await h.set(t, state(Status.reconnecting));
     final (image, _) = cachedImage();
     expect(await pixel(t, image, const Offset(60, 20)), cursorColors[0]);
     expect(
@@ -622,16 +716,14 @@ void main() {
     final old = (await t.runAsync(image.toByteData))!;
     final w = image.width, hgt = image.height;
 
-    // Stroke 3 comes back recolored under the same identity: only a full
-    // rebuild would repaint it.
-    await h.draw(
-      t,
-      boardOf([
-        under,
-        over,
-        stroke(3, 5, 8, [20, 150, 140, 150]),
-      ]),
-    );
+    final kept = [
+      for (final s in [under, over, outside]) strokeBounds(s),
+    ];
+
+    // Stroke 3's points move inside their own list, which the app never
+    // does: only a full rebuild would draw it at y = 170 (004 D14).
+    outside.points[1] = outside.points[3] = 170;
+    await h.draw(t, boardOf([under, over, outside]));
     (image, _) = cachedImage();
     final b = strokeBounds(erased).inflate(1);
     final region = Rect.fromLTRB(
@@ -640,9 +732,6 @@ void main() {
       (b.right * dpr).ceilToDouble(),
       (b.bottom * dpr).ceilToDouble(),
     );
-    final kept = [
-      for (final s in [under, over, outside]) strokeBounds(s),
-    ];
     final now = (await t.runAsync(image.toByteData))!;
     var changedOutside = 0, residue = 0;
     for (var y = 0; y < hgt; y++) {
@@ -666,13 +755,14 @@ void main() {
     expect(await pixel(t, image, const Offset(80, 65)), cursorColors[2]);
     expect(await pixel(t, image, const Offset(80, 60)), cursorColors[2]);
     expect(await pixel(t, image, const Offset(30, 150)), cursorColors[3]);
+    expect((await pixel(t, image, const Offset(30, 170))).a, 0);
 
     // A removal and an append in one change.
     await h.draw(
       t,
       boardOf([
         under,
-        stroke(3, 5, 8, [20, 150, 140, 150]),
+        outside,
         stroke(4, 4, 8, [20, 180, 140, 180]),
       ]),
     );
@@ -682,6 +772,255 @@ void main() {
     expect(await pixel(t, image, const Offset(30, 150)), cursorColors[3]);
     expect(await pixel(t, image, const Offset(30, 180)), cursorColors[4]);
   });
+
+  group('the picture after a readmission, through the real RoomClient (004 '
+      'D14)', () {
+    testWidgets(
+      'a new room life\'s stroke 0 replaces the ended life\'s (FR-17, '
+      'P3)',
+      (t) async {
+        final r = Room();
+        await r.pump(t);
+        r.act((h) {
+          h.receive(fake.welcomeIn(1));
+          h.receive(fake.sStart(0, 4, 8, [100, 200, 300, 200]));
+          h.receive(fake.sEnd(0));
+          h.elapseMs(1000);
+        });
+        await t.pump();
+        var shown = await layer(t);
+        expect(shown.at(200, 200), cursorColors[4]);
+        expect(shown.at(200, 400).a, 0);
+
+        r.act((h) {
+          h.lose();
+          h.receive(fake.welcomeIn(2));
+          h.receive(fake.sStart(0, 6, 8, [100, 400, 300, 400]));
+          h.receive(fake.sEnd(0));
+          h.receive(fake.ready());
+        });
+        await t.pump();
+        shown = await layer(t);
+        expect(shown.at(200, 200).a, 0);
+        expect(shown.at(200, 400), cursorColors[6]);
+        await expectAsFresh(t, r.h.board);
+      },
+    );
+
+    testWidgets('the same when the new life\'s stroke 0 arrives after ready '
+        'with no frame painted in between (FR-17, P3)', (t) async {
+      final r = Room();
+      await r.pump(t);
+      r.act((h) {
+        h.receive(fake.welcomeIn(1));
+        h.receive(fake.sStart(0, 4, 8, [100, 200, 300, 200]));
+        h.receive(fake.sEnd(0));
+        h.elapseMs(1000);
+      });
+      await t.pump();
+      expect((await layer(t)).at(200, 200), cursorColors[4]);
+
+      r.act((h) {
+        h.lose();
+        h.receive(fake.welcomeIn(2));
+        h.receive(fake.ready());
+        expect(h.board.strokes, isEmpty);
+        h.receive(fake.sStart(0, 6, 8, [100, 400, 300, 400]));
+        h.receive(fake.sEnd(0));
+      });
+      await t.pump();
+      final shown = await layer(t);
+      expect(shown.at(200, 200).a, 0);
+      expect(shown.at(200, 400), cursorColors[6]);
+      await expectAsFresh(t, r.h.board);
+    });
+
+    /// An own stroke along y = 200, accepted, cut by the loss at x = 200 and
+    /// finished while Reconnecting at x = 300, painted whole; then readmitted
+    /// in the same life, its second part's start sent and unanswered.
+    Future<Room> cutAndReadmitted(WidgetTester t) async {
+      final r = Room();
+      await r.pump(t);
+      r.act((h) {
+        h.receive(fake.welcomeIn(1));
+        h.client.strokeDown(const Offset(100, 200)); // start at 0
+        h.elapseMs(16);
+        h.client.strokeMove(const Offset(200, 200)); // sent at 50
+        h.receive(fake.sAccepted(0));
+        h.elapseMs(984);
+        h.lose();
+        h.client.strokeMove(const Offset(300, 200));
+        h.client.strokeUp(null);
+      });
+      await t.pump();
+      final shown = await layer(t);
+      expect(shown.at(150, 200), cursorColors[2]);
+      expect(shown.at(250, 200), cursorColors[2]);
+      expect(finishedPrefix(r.h.board), 1); // painted from the cached image
+      r.act((h) {
+        h.receive(fake.welcomeIn(1));
+        h.receive(fake.sStart(0, 2, 4, [100, 200, 200, 200]));
+        h.receive(fake.sEnd(0));
+        h.receive(fake.ready(0, 2));
+        expect(h.attempts.last.sent, [fake.cStart(200, 200)]);
+      });
+      return r;
+    }
+
+    Future<void> expectFirstPartOnly(WidgetTester t, Room r) async {
+      expect(fake.view(r.h.board), [
+        [
+          0,
+          null,
+          2,
+          4.0,
+          [100.0, 200.0, 200.0, 200.0],
+          true,
+        ],
+      ]);
+      final shown = await layer(t);
+      expect(shown.at(150, 200), cursorColors[2]);
+      expect(shown.at(250, 200).a, 0);
+      await expectAsFresh(t, r.h.board);
+    }
+
+    testWidgets('a cut stroke whose second part is refused shows its first '
+        'part only (FR-14, FR-16)', (t) async {
+      final r = await cutAndReadmitted(t);
+      r.act((h) => h.receive(fake.sRefused));
+      await t.pump();
+      await expectFirstPartOnly(t, r);
+    });
+
+    testWidgets('a cut stroke whose second part is erased before its start is '
+        'accepted shows its first part only, at once (FR-14, FR-15; 003 '
+        'FR-7)', (t) async {
+      final r = await cutAndReadmitted(t);
+      r.act((h) {
+        h.client.toggleEraser();
+        h.client.strokeDown(const Offset(280, 200));
+      });
+      await t.pump();
+      await expectFirstPartOnly(t, r);
+    });
+
+    testWidgets('a same-life readmission that changes nothing keeps the very '
+        'same image (FR-15, NFR-4)', (t) async {
+      final r = Room();
+      await r.pump(t);
+      void others(fake.Harness h, int n, double y) {
+        h.receive(fake.sStart(n, 4, 8, [100, y]));
+        h.receive(fake.sPoints(n, [300, y]));
+        h.receive(fake.sEnd(n));
+      }
+
+      r.act((h) {
+        h.receive(fake.welcomeIn(1));
+        others(h, 0, 200);
+        h.client.strokeDown(const Offset(100, 250));
+        h.elapseMs(16);
+        h.client.strokeUp(const Offset(300, 250));
+        h.receive(fake.sAccepted(1));
+        others(h, 2, 300);
+        h.elapseMs(984);
+      });
+      await t.pump();
+      expect(finishedPrefix(r.h.board), 3);
+      final (before, _) = cachedImage();
+
+      final old = r.h.board.strokes;
+      r.act((h) {
+        h.lose();
+        h.receive(fake.welcomeIn(1));
+        others(h, 0, 200);
+        h.receive(fake.sStart(1, 2, 4, [100, 250, 300, 250]));
+        h.receive(fake.sEnd(1));
+        others(h, 2, 300);
+        h.receive(fake.ready());
+      });
+      await t.pump();
+      for (final (i, s) in r.h.board.strokes.indexed) {
+        expect(s.points, old[i].points);
+        expect(identical(s.points, old[i].points), isFalse); // sent again
+      }
+      final (after, _) = cachedImage();
+      expect(identical(after, before), isTrue);
+      await expectAsFresh(t, r.h.board);
+    });
+  });
+
+  testWidgets('a cached stroke that got shorter redraws only its area, the '
+      'strokes overlapping it whole and in order (004 FR-14, NFR-4, D14)', (
+    t,
+  ) async {
+    final under = stroke(0, 0, 8, [20, 90, 140, 90]);
+    Stroke cut(List<double> rest) =>
+        stroke(1, 1, 8, [80.3, 20.1, 80.3, 60.2, ...rest]);
+    final over = stroke(2, 2, 8, [20, 40, 140, 40]);
+    final separate = stroke(3, 3, 8, [20, 150, 140, 150]);
+    final whole = cut([80.3, 120.4]);
+    final h = Harness(
+      state(Status.connected),
+      boardOf([under, whole, over, separate]),
+    );
+    await h.pump(t);
+    final old = await layer(t);
+    expect(old.at(80, 75), cursorColors[1]);
+    expect(old.at(80, 90), cursorColors[1]);
+
+    // Moved inside its own list: only a full rebuild would draw it there.
+    separate.points[1] = separate.points[3] = 170;
+    await h.draw(t, boardOf([under, cut([]), over, separate]));
+    final now = await layer(t);
+    expect(now.at(80, 30), cursorColors[1]);
+    expect(now.at(80, 40), cursorColors[2]);
+    expect(now.at(80, 75).a, 0);
+    expect(now.at(80, 90), cursorColors[0]);
+    expect(now.at(80, 115).a, 0);
+    expect(now.at(80, 150), cursorColors[3]);
+    expect(now.at(80, 170).a, 0);
+    final b = strokeBounds(whole).inflate(1);
+    final area = Rect.fromLTRB(
+      (b.left * old.dpr).floorToDouble(),
+      (b.top * old.dpr).floorToDouble(),
+      (b.right * old.dpr).ceilToDouble(),
+      (b.bottom * old.dpr).ceilToDouble(),
+    );
+    expect(now.differsFrom(old, outside: area), 0);
+
+    // The same as drawing the new strokes from nothing.
+    separate.points[1] = separate.points[3] = 150;
+    await expectAsFresh(t, h.board.value);
+  });
+
+  testWidgets(
+    'after an equal check the cache keeps the board\'s newest stroke, '
+    'so the next check compares the same list (004 NFR-4, D14)',
+    (t) async {
+      Board b() => boardOf([
+        stroke(0, 0, 8, [20, 60, 140, 60]),
+        stroke(1, 1, 8, [20, 100, 140, 100]),
+      ]);
+      final h = Harness(state(Status.connected), b());
+      await h.pump(t);
+      final newest = b();
+      await h.draw(t, newest);
+      final points = newest.strokes[1].points;
+      points[1] = points[3] = 140;
+      await h.draw(
+        t,
+        boardOf([
+          ...newest.strokes,
+          stroke(2, 2, 8, [20, 180, 140, 180]),
+        ]),
+      );
+      final shown = await layer(t);
+      expect(shown.at(80, 60), cursorColors[0]);
+      expect(shown.at(80, 100), cursorColors[1]);
+      expect(shown.at(80, 140).a, 0);
+      expect(shown.at(80, 180), cursorColors[2]);
+    },
+  );
 
   testWidgets('a primary press over the board starts a stroke at its board '
       'position, then its moves and release; right and middle buttons draw '
@@ -817,8 +1156,9 @@ void main() {
     await t.pump();
   });
 
-  testWidgets('the 13 controls show only while Connected; the notice also '
-      'when not (FR-7, FR-11, FR-24, edge cases)', (t) async {
+  testWidgets('the 13 controls show only while Connected or Reconnecting, '
+      'not while Connecting; the notice also when not (FR-7, FR-11, FR-24, '
+      'edge cases; 004 FR-7, FR-9)', (t) async {
     final semantics = t.ensureSemantics();
     for (final notice in [false, true]) {
       final h = Harness(connecting, boardOf(const [], notice: notice));
@@ -829,7 +1169,9 @@ void main() {
         for (final n in controlNames) {
           expect(
             control(n),
-            s == Status.connected ? findsOneWidget : findsNothing,
+            s == Status.connected || s == Status.reconnecting
+                ? findsOneWidget
+                : findsNothing,
             reason: '$n, $s',
           );
         }
@@ -1059,7 +1401,7 @@ void main() {
   });
 
   testWidgets('the stroke-limit notice: its exact text below the toolbar, '
-      'exposed, announced once without moving focus, kept when Disconnected; '
+      'exposed, announced once without moving focus, kept when Reconnecting; '
       'pressing on it draws nothing (FR-23, FR-24, NFR-3)', (t) async {
     final semantics = t.ensureSemantics();
     final h = Harness(state(Status.connected));
@@ -1107,7 +1449,7 @@ void main() {
     await g.up();
     expect(h.drawn.where((d) => d.$1 == 'down'), isEmpty, reason: '${h.drawn}');
 
-    // More board changes, then Disconnected: no second announcement.
+    // More board changes, then Reconnecting: no second announcement.
     await h.draw(
       t,
       boardOf([
@@ -1116,8 +1458,8 @@ void main() {
     );
     await h.draw(t, withSelection(h.board.value, color: 3));
     expect(announced(t), isEmpty);
-    await h.set(t, state(Status.disconnected));
-    expect(announced(t), [statusText(Status.disconnected)]);
+    await h.set(t, state(Status.reconnecting));
+    expect(announced(t), [statusText(Status.reconnecting)]);
     expect(find.text(strokeLimitNotice), findsOneWidget);
     semantics.dispose();
   });
@@ -1136,9 +1478,10 @@ void main() {
     expect(announced(t), isEmpty);
   });
 
-  testWidgets('003: the eraser control right after Thick while Connected; the '
-      'size controls right after it only while erasing, 64 px, top-aligned; '
-      'two white rows (FR-1, FR-23, Interface)', (t) async {
+  testWidgets('003: the eraser control right after Thick while Connected or '
+      'Reconnecting; the size controls right after it only while erasing, '
+      '64 px, top-aligned; two white rows (FR-1, FR-23, Interface; 004 FR-7, '
+      'FR-9)', (t) async {
     final semantics = t.ensureSemantics();
     for (final erasing in [false, true]) {
       final h = Harness(connecting, boardOf(const [], erasing: erasing));
@@ -1146,8 +1489,12 @@ void main() {
       await h.pump(t);
       for (final s in Status.values) {
         await h.set(t, state(s));
-        final on = s == Status.connected;
-        expect(control('Eraser'), on ? findsOneWidget : findsNothing);
+        final on = s == Status.connected || s == Status.reconnecting;
+        expect(
+          control('Eraser'),
+          on ? findsOneWidget : findsNothing,
+          reason: '$s',
+        );
         for (final n in sizeNames) {
           expect(
             control(n),
@@ -1182,6 +1529,67 @@ void main() {
       );
       expect(t.widget<ColoredBox>(row(n)).color, boardBackground);
     }
+    semantics.dispose();
+  });
+
+  testWidgets('004: "Reconnecting…" in the status colors, announced once '
+      'without moving focus; the controls stay, keep their selection and '
+      'keep focus, and pressing still draws (FR-6, FR-7, NFR-3)', (t) async {
+    final semantics = t.ensureSemantics();
+    final h = Harness(
+      state(Status.connected, {3: const Offset(10, 10)}),
+      boardOf(const [], color: 5, erasing: true, eraser: 24),
+    );
+    await h.pump(t);
+    await key(t, LogicalKeyboardKey.tab); // focus on the first control
+    expect(focusedControl(t), 'red');
+    final focusBefore = FocusManager.instance.primaryFocus;
+    announced(t);
+
+    await h.set(t, state(Status.reconnecting));
+    expect(announced(t), [statusText(Status.reconnecting)]);
+    expect(statusText(Status.reconnecting), 'Reconnecting…');
+    final text = find.text('Reconnecting…');
+    expect(text, findsOneWidget);
+    expect(find.bySemanticsLabel('Reconnecting…'), findsOneWidget);
+    expect(t.widget<Text>(text).style?.color, statusForeground);
+    expect(
+      t
+          .widget<ColoredBox>(
+            find.ancestor(of: text, matching: find.byType(ColoredBox)).first,
+          )
+          .color,
+      statusBackground,
+    );
+    expect(FocusManager.instance.primaryFocus, focusBefore);
+    expect(focusedControl(t), 'red');
+    for (final n in erasingNames) {
+      expect(control(n), findsOneWidget, reason: n);
+    }
+    expect(
+      t.getSemantics(control(strokeColorNames[5])),
+      isSemantics(isSelected: true, isButton: true, hasTapAction: true),
+    );
+    expect(
+      t.getSemantics(control('Large eraser')),
+      isSemantics(isSelected: true, isButton: true, hasTapAction: true),
+    );
+
+    // The state notified again with the same status: no second announcement.
+    await h.set(t, state(Status.reconnecting, <int, Offset>{}));
+    expect(announced(t), isEmpty);
+    expect(FocusManager.instance.primaryFocus, focusBefore);
+
+    // A control and a press on the board still work (FR-7).
+    await key(t, LogicalKeyboardKey.enter);
+    expect(h.selected, [('color', 0)]);
+    final g = await t.startGesture(t.getTopLeft(board) + const Offset(300, 300));
+    await g.up();
+    expect(h.drawn.first, ('down', const Offset(300, 300)));
+
+    await h.set(t, state(Status.connected));
+    expect(announced(t), ['Connected']);
+    expect(FocusManager.instance.primaryFocus, focusBefore);
     semantics.dispose();
   });
 
@@ -1426,13 +1834,13 @@ void main() {
       drawing: 0,
       lastPointMs: null,
       nextLocal: 1,
-      answered: 0,
       color: b.color,
       width: b.width,
       notice: true,
       erasing: true,
       eraser: b.eraser,
       erase: null,
+      unstarted: null,
     ));
     await mouse.moveTo(o + const Offset(300, 300));
     await mouse.down(o + const Offset(300, 300));

@@ -3,6 +3,7 @@ import 'dart:ui';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tandem/protocol.g.dart';
+import 'package:tandem/stroke_outbox.dart';
 import 'package:tandem/strokes.dart';
 
 // Server messages (plan: Protocol).
@@ -70,13 +71,13 @@ Board removeLocally(Board b, List<Stroke> gone) => (
   drawing: b.drawing,
   lastPointMs: b.lastPointMs,
   nextLocal: b.nextLocal,
-  answered: b.answered,
   color: b.color,
   width: b.width,
   notice: b.notice,
   erasing: b.erasing,
   eraser: b.eraser,
   erase: b.erase,
+  unstarted: b.unstarted,
 );
 
 /// A board with finished numbered strokes 0, 1, … through [points] (flat
@@ -100,6 +101,7 @@ Stroke strokeOf(List<double> points, double width) => (
   width: width,
   points: points,
   done: true,
+  before: 0,
 );
 
 /// Test model of the Room's stroke handling (server/src/index.ts, D3, 003
@@ -107,7 +109,9 @@ Stroke strokeOf(List<double> points, double width) => (
 /// answers the drawer with `accepted`, forwards the stroke with its identity
 /// to the others, applies erases to finished strokes on its board (ignoring
 /// the rest) and forwards only what it removed, and sends the board to a
-/// joiner. A tab's removal of its own unanswered stroke is held until its
+/// joiner. A tab matches each `accepted`/`refused` to its oldest start still
+/// awaiting an answer, in send order, and applies it with [answerStroke]
+/// (004 D6). A tab's removal of its own unanswered stroke is held until its
 /// `accepted` (FR-13, as RoomClient with the outbox). Each tab's messages to
 /// and from the server wait in queues that the test delivers one at a time,
 /// in the order it chooses.
@@ -117,6 +121,7 @@ class Sim {
   final down = <int, List<Message>>{};
   final strokes = <int, ({int color, double width, List<double> points})>{};
   final held = <int, Set<int>>{};
+  final awaiting = <int, List<int>>{};
   final _done = <int>{};
   final _drawing = <int, int>{};
   var _next = 0;
@@ -126,6 +131,7 @@ class Sim {
     boards[tab] = admittedBoard(tab);
     up[tab] = [];
     held[tab] = {};
+    awaiting[tab] = [];
     down[tab] = [
       for (final MapEntry(key: n, value: s) in strokes.entries) ...[
         start(n, s.color, s.width, [...s.points]),
@@ -138,6 +144,9 @@ class Sim {
     final r = step(boards[tab]!);
     boards[tab] = r.board;
     up[tab]!.addAll(r.send);
+    if (r.send.any((m) => m.type == MessageType.START)) {
+      awaiting[tab]!.add(r.board.drawing!);
+    }
   }
 
   /// The tab erases its finished strokes that [pick] chooses: removed from
@@ -201,10 +210,15 @@ class Sim {
 
   void deliver(int tab) {
     final m = down[tab]!.removeAt(0);
-    final local = boards[tab]!.answered;
-    boards[tab] = applyStrokeMessage(boards[tab]!, m);
-    if (m.type == MessageType.ACCEPTED && held[tab]!.remove(local)) {
-      up[tab]!.add(erase([m.stroke!]));
+    if (m.type != MessageType.ACCEPTED && m.type != MessageType.REFUSED) {
+      boards[tab] = applyStrokeMessage(boards[tab]!, m);
+      return;
+    }
+    final local = awaiting[tab]!.removeAt(0);
+    final n = m.type == MessageType.ACCEPTED ? m.stroke : null;
+    boards[tab] = answerStroke(boards[tab]!, local, n);
+    if (held[tab]!.remove(local) && n != null) {
+      up[tab]!.add(erase([n]));
     }
   }
 
@@ -235,10 +249,308 @@ class Sim {
         ],
         reason: 'tab $tab',
       );
-      expect(b.answered, b.nextLocal, reason: 'tab $tab');
+      expect(awaiting[tab], isEmpty, reason: 'tab $tab');
       expect(held[tab], isEmpty, reason: 'tab $tab');
     }
   }
+}
+
+/// One room connection in the extended P3 model (spec 004): [alive] while
+/// the network carries it; [up]/[down] the messages not yet served or
+/// delivered; [drawing] the server's stroke in progress over it.
+class Conn {
+  Conn(this.tab, this.conn);
+  final int tab;
+  final int conn;
+  bool alive = true;
+  final up = <Message>[];
+  final down = <Message>[];
+  int? drawing;
+}
+
+class TabLogModel {
+  TabLogModel(this.first);
+  final int first;
+  final answers = <int?>[];
+  int? cutStroke, cutCount;
+}
+
+/// Model of the keyed Room (server/src/index.ts; 004 plan Algorithm: Join,
+/// D2 to D5): a join removes the tab's earlier connections first (a stroke
+/// in progress there ends at its last applied point and is logged as the
+/// tab's cut), then sends `welcome` with the room life, the replayed answers
+/// from `seen`, the board and `ready` with the cut. Nothing that arrives over
+/// a removed connection is applied. The life ends when the last participant
+/// is removed (not by a join's removal) or at a restart. It also checks P3/P4
+/// within a room life: every point coordinate the test draws is unique, so a
+/// coordinate applied twice is an own change applied twice, except a second
+/// part's start at a cut stroke's last applied point (FR-13, FR-14).
+class LifeRoom {
+  final participants = <Conn>[];
+  final conns = <Conn>[];
+  final strokes = <int, ({int color, double width, List<double> points})>{};
+  final done = <int>{};
+  final logs = <int, TabLogModel>{};
+  final applied = <(double, double)>{};
+  final cutPoints = <(double, double)>{};
+  var next = 0;
+  int? life;
+  var lives = 0;
+  var twice = 0;
+  var cuts = 0;
+  var earlierRemoved = 0;
+  var restarts = 0;
+  var emptied = 0;
+
+  Conn join(int tab, int conn, int seen) {
+    final c = Conn(tab, conn);
+    conns.add(c);
+    for (final e in [
+      for (final p in participants)
+        if (p.tab == tab && p.conn < conn) p,
+    ]) {
+      earlierRemoved++;
+      remove(e, keepLife: true);
+    }
+    life ??= ++lives;
+    participants.add(c);
+    c.down.add(Message(type: MessageType.WELCOME, color: tab, life: life));
+    final log = logs.putIfAbsent(tab, () => TabLogModel(seen));
+    for (var i = max(seen, log.first) - log.first; i < log.answers.length; i++) {
+      final a = log.answers[i];
+      c.down.add(a == null ? refused : accepted(a));
+    }
+    for (final MapEntry(key: n, value: s) in strokes.entries) {
+      c.down.add(start(n, s.color, s.width, [...s.points]));
+      if (done.contains(n)) c.down.add(end(n));
+    }
+    c.down.add(
+      Message(type: MessageType.READY, stroke: log.cutStroke, count: log.cutCount),
+    );
+    return c;
+  }
+
+  void _others(Conn from, Message m) {
+    for (final p in participants) {
+      if (p != from && p.alive) p.down.add(m);
+    }
+  }
+
+  void _apply(List<double> ps, {required bool isStart}) {
+    for (var i = 0; i < ps.length; i += 2) {
+      final pt = (ps[i], ps[i + 1]);
+      if (!applied.add(pt) && !(isStart && cutPoints.contains(pt))) twice++;
+    }
+  }
+
+  void serve(Conn c) {
+    final m = c.up.removeAt(0);
+    if (!participants.contains(c)) return; // removed: never applied (FR-22)
+    switch (m.type) {
+      case MessageType.START:
+        if (c.drawing != null) return;
+        final n = next++;
+        _apply(m.points!, isStart: true);
+        strokes[n] = (color: m.color!, width: m.width!, points: [...m.points!]);
+        c.drawing = n;
+        logs[c.tab]!.answers.add(n);
+        if (c.alive) c.down.add(accepted(n));
+        _others(c, start(n, m.color!, m.width!, [...m.points!]));
+      case MessageType.POINTS:
+        final n = c.drawing;
+        if (n == null) return;
+        _apply(m.points!, isStart: false);
+        strokes[n]!.points.addAll(m.points!);
+        _others(c, pointsMsg(n, [...m.points!]));
+      case MessageType.END:
+        if (c.drawing == null) return;
+        _finish(c);
+      case MessageType.ERASE:
+        final gone = [
+          for (final n in m.strokes!)
+            if (done.contains(n) && strokes.containsKey(n)) n,
+        ];
+        for (final n in gone) {
+          strokes.remove(n);
+          done.remove(n);
+        }
+        if (gone.isNotEmpty) _others(c, erase(gone));
+      default:
+        fail('unexpected ${m.type}');
+    }
+  }
+
+  void _finish(Conn c) {
+    final n = c.drawing!;
+    done.add(n);
+    c.drawing = null;
+    _others(c, end(n));
+  }
+
+  void remove(Conn c, {bool keepLife = false}) {
+    if (!participants.remove(c)) return;
+    final n = c.drawing;
+    if (n != null) {
+      final ps = strokes[n]!.points;
+      cuts++;
+      logs[c.tab]!
+        ..cutStroke = n
+        ..cutCount = ps.length ~/ 2;
+      cutPoints.add((ps[ps.length - 2], ps[ps.length - 1]));
+      _finish(c);
+    }
+    if (participants.isEmpty && !keepLife) {
+      emptied++;
+      _endLife();
+    }
+  }
+
+  void _endLife() {
+    strokes.clear();
+    done.clear();
+    logs.clear();
+    applied.clear();
+    cutPoints.clear();
+    next = 0;
+    life = null;
+  }
+
+  /// Every connection is lost and the room keeps nothing (Q20).
+  void restart() {
+    restarts++;
+    for (final p in conns) {
+      p
+        ..alive = false
+        ..up.clear()
+        ..down.clear();
+    }
+    participants.clear();
+    _endLife();
+  }
+}
+
+/// A tab driven as the plan's RoomClient drives its board and outbox (004
+/// plan Algorithm: RoomClient): one attempt at a time with `conn` and
+/// `seen`; the first admission takes the board directly; a readmission
+/// builds the room's board aside and merges it with [readmit] at `ready`;
+/// answers through [takeAnswer] and [answerStroke]; sends only while
+/// Connected and not downloading; a loss puts in-flight sends back.
+class LossTab {
+  LossTab(this.tab, this.room);
+  final int tab;
+  final LifeRoom room;
+  Board board = emptyBoard;
+  Board? incoming;
+  StrokeOutbox o = emptyOutbox;
+  Conn? conn;
+  var conns = 0;
+  var admitted = false;
+  var connected = false;
+  int? life, newLife;
+  var sameLife = 0, newLives = 0, splits = 0, unstarted = 0, losses = 0;
+
+  void join() {
+    conn = room.join(tab, conns++, o.seen);
+    connected = false;
+  }
+
+  /// The tab notices its connection is gone (watchdog, close, 003 FR-32):
+  /// it closes it; what it already sent may still be served until the
+  /// server removes it.
+  void notice() {
+    final c = conn;
+    if (c == null) return;
+    c
+      ..alive = false
+      ..down.clear();
+    if (connected) o = lostConnection(o);
+    connected = false;
+    incoming = null;
+    conn = null;
+    losses++;
+  }
+
+  void deliver() {
+    final m = conn!.down.removeAt(0);
+    switch (m.type) {
+      case MessageType.WELCOME:
+        connected = true;
+        if (!admitted) {
+          admitted = true;
+          board = admittedBoard(tab);
+          life = m.life;
+        } else {
+          incoming = emptyBoard;
+          newLife = m.life;
+        }
+      case MessageType.ACCEPTED || MessageType.REFUSED:
+        final n = m.type == MessageType.ACCEPTED ? m.stroke : null;
+        final r = takeAnswer(o, n);
+        o = r.outbox;
+        if (r.local != null) board = answerStroke(board, r.local!, n);
+      case MessageType.READY:
+        final into = incoming;
+        if (into == null) return; // the first admission's
+        final same = newLife == life;
+        final r = readmit(
+          board,
+          into,
+          o,
+          sameLife: same,
+          cutStroke: m.stroke,
+          cutCount: m.count,
+        );
+        if (same) {
+          sameLife++;
+          if (r.board.nextLocal > board.nextLocal) splits++;
+          if (r.board.unstarted != null && board.unstarted == null) unstarted++;
+        } else {
+          newLives++;
+        }
+        board = r.board;
+        o = r.outbox;
+        life = newLife;
+        incoming = null;
+      default:
+        if (incoming != null) {
+          incoming = applyStrokeMessage(incoming!, m);
+        } else {
+          board = applyStrokeMessage(board, m);
+        }
+    }
+  }
+
+  void pump(int now) {
+    final c = conn;
+    if (c == null || !connected || incoming != null) return;
+    final r = nextStrokeSend(o, now);
+    if (r.expired) return notice();
+    o = r.outbox;
+    if (r.send != null && c.alive) c.up.add(r.send!);
+  }
+
+  void draw(StrokeStep Function(Board) f) {
+    final before = board.drawing;
+    final r = f(board);
+    board = r.board;
+    o = queueStroke(o, r.send, before ?? r.board.drawing);
+  }
+
+  void eraseStrokes(List<Stroke> gone) {
+    if (gone.isEmpty) return;
+    board = removeLocally(board, gone);
+    o = queueRemovals(o, gone);
+  }
+
+  bool get settled =>
+      connected &&
+      conn!.alive &&
+      incoming == null &&
+      o.queue.isEmpty &&
+      o.held.isEmpty &&
+      o.awaiting.isEmpty &&
+      conn!.up.isEmpty &&
+      conn!.down.isEmpty;
 }
 
 void main() {
@@ -249,7 +561,6 @@ void main() {
       expect(b.strokes, isEmpty);
       expect(b.drawing, isNull);
       expect(b.notice, isFalse);
-      expect(b.answered, 0);
       expect(b.erasing, isFalse);
       expect(b.eraser, 12.0);
       expect(b.erase, isNull);
@@ -397,55 +708,50 @@ void main() {
     });
 
     test('accepted numbers the own stroke being answered with an identity '
-        'above the last, gaps allowed (D3, FR-18, FR-28, 003 D4)', () {
+        'above the last, gaps allowed (D3, FR-18, FR-28, 003 D4; 004 D6: '
+        'through answerStroke)', () {
       final two = drawn(drawn(admittedBoard(2)));
-      final b = applyStrokeMessage(two, accepted(0));
+      final b = answerStroke(two, 0, 0);
       expect(b.strokes.map((s) => (s.number, s.local)), [(0, 0), (null, 1)]);
-      expect(b.answered, 1);
-      final gap = applyStrokeMessage(b, accepted(4));
+      final gap = answerStroke(b, 1, 4);
       expect(gap.strokes.map((s) => (s.number, s.local)), [(0, 0), (4, 1)]);
-      expect(gap.answered, 2);
-      final skip = applyStrokeMessage(two, accepted(3));
+      final skip = answerStroke(two, 0, 3);
       expect(skip.strokes.map((s) => (s.number, s.local)), [(3, 0), (null, 1)]);
       final none = finished(1);
-      expect(identical(applyStrokeMessage(none, accepted(1)), none), isTrue);
-      expect(identical(applyStrokeMessage(gap, accepted(5)), gap), isTrue);
+      expect(identical(answerStroke(none, 0, 1), none), isTrue);
+      expect(identical(answerStroke(gap, 2, 5), gap), isTrue);
       // An identity at or below the last numbered one never numbers it.
-      final low = applyStrokeMessage(drawn(finished(3)), accepted(2));
+      final low = answerStroke(drawn(finished(3)), 0, 2);
       expect(low.strokes.map((s) => s.number), [0, 1, 2, null]);
-      expect(low.answered, 1);
     });
 
     test('accepted for an own stroke already erased changes nothing on the '
-        'board but advances answered; the next accepted goes to the next own '
-        'stroke (FR-13, FR-28, 003 D4)', () {
+        'board; the next accepted goes to the next own stroke (FR-13, FR-28, '
+        '003 D4; 004 D6)', () {
       var b = drawn(drawn(admittedBoard(2)));
       b = removeLocally(b, [b.strokes.first]);
       b = applyStrokeMessage(b, start(0, 5, 4, [9, 9]));
-      final a = applyStrokeMessage(b, accepted(1));
+      final a = answerStroke(b, 0, 1);
       expect(a.strokes, b.strokes);
-      expect(a.answered, 1);
-      final c = applyStrokeMessage(a, accepted(2));
+      final c = answerStroke(a, 1, 2);
       expect(c.strokes.map((s) => (s.number, s.local)), [(0, null), (2, 1)]);
-      expect(c.answered, 2);
     });
 
-    test('refused for an own stroke already erased shows the notice and '
-        'advances answered (FR-13, 002 FR-24)', () {
+    test('refused for an own stroke already erased shows the notice (FR-13, '
+        '002 FR-24; 004 D6)', () {
       var b = drawn(drawn(admittedBoard(2)));
       b = removeLocally(b, [b.strokes.first]);
-      final r = applyStrokeMessage(b, refused);
+      final r = answerStroke(b, 0, null);
       expect(r.notice, isTrue);
       expect(r.strokes, b.strokes);
-      expect(r.answered, 1);
-      final c = applyStrokeMessage(r, accepted(0));
+      final c = answerStroke(r, 1, 0);
       expect(c.strokes.map((s) => (s.number, s.local)), [(0, 1)]);
     });
 
     test('accepted while the own stroke is in progress: it keeps growing '
         '(FR-2)', () {
       var b = pressStroke(admittedBoard(2), const Offset(1, 1), 0).board;
-      b = applyStrokeMessage(b, accepted(0));
+      b = answerStroke(b, 0, 0);
       final r = moveStroke(b, const Offset(2, 2), 16);
       expect(wire(r.send), [
         pointsWire([2, 2]),
@@ -464,18 +770,17 @@ void main() {
       ]);
     });
 
-    test('refused removes the oldest own unanswered stroke, even if ended, '
-        'and shows the notice (FR-24)', () {
+    test('refused removes the own stroke, even if ended, and shows the notice '
+        '(FR-24; 004 D6)', () {
       var b = applyStrokeMessage(admittedBoard(2), start(0, 5, 4, [9, 9]));
       b = pressed(drawn(b));
-      b = applyStrokeMessage(b, refused);
+      b = answerStroke(b, 0, null);
       expect(b.notice, isTrue);
       expect(b.strokes.map((s) => (s.number, s.local)), [(0, null), (null, 1)]);
       expect(b.drawing, 1);
-      expect(b.answered, 1);
       // Refusing the stroke in progress ends it there: the held button draws
       // nothing more (FR-28).
-      b = applyStrokeMessage(b, refused);
+      b = answerStroke(b, 1, null);
       expect(b.strokes.map((s) => s.number), [0]);
       expect(b.drawing, isNull);
       final move = moveStroke(b, const Offset(5, 5), 100);
@@ -484,11 +789,56 @@ void main() {
       expect(releaseStroke(b, const Offset(5, 5), 100).send, isEmpty);
     });
 
-    test('refused with no own unanswered stroke changes nothing', () {
+    test('applyStrokeMessage ignores accepted and refused: answers go through '
+        'answerStroke (004 D6)', () {
       final b = finished(1);
       expect(identical(applyStrokeMessage(b, refused), b), isTrue);
-      final a = applyStrokeMessage(drawn(b), accepted(1));
-      expect(identical(applyStrokeMessage(a, refused), a), isTrue);
+      final d = drawn(b);
+      expect(identical(applyStrokeMessage(d, accepted(1)), d), isTrue);
+      expect(identical(applyStrokeMessage(d, refused), d), isTrue);
+    });
+
+    test('answerStroke moves a numbered own stroke right after the numbered '
+        'strokes, even when it is not the oldest own one (004 D6, 002 '
+        'FR-18)', () {
+      var b = applyStrokeMessage(admittedBoard(2), start(0, 5, 4, [9, 9]));
+      b = drawn(drawn(drawn(b))); // own 0, 1, 2
+      final a = answerStroke(b, 1, 3);
+      expect(a.strokes.map((s) => (s.number, s.local)), [
+        (0, null),
+        (3, 1),
+        (null, 0),
+        (null, 2),
+      ]);
+      final c = answerStroke(a, 2, 5);
+      expect(c.strokes.map((s) => (s.number, s.local)), [
+        (0, null),
+        (3, 1),
+        (5, 2),
+        (null, 0),
+      ]);
+      expect(c.drawing, isNull);
+      expect(c.notice, isFalse);
+    });
+
+    test('answerStroke refusal removes that own stroke wherever it is, shows '
+        'the notice and clears drawing only for it; a stroke not on the board '
+        'changes nothing but the notice (004 D6, FR-16; 002 FR-24)', () {
+      var b = drawn(drawn(admittedBoard(2)));
+      b = pressed(b); // own 0, 1 ended, 2 in progress
+      final r = answerStroke(b, 1, null);
+      expect(r.strokes.map((s) => s.local), [0, 2]);
+      expect(r.notice, isTrue);
+      expect(r.drawing, 2);
+      final gone = answerStroke(r, 1, null);
+      expect(gone.strokes, r.strokes);
+      expect(gone.drawing, 2);
+      expect(b.notice, isFalse);
+      final off = answerStroke(b, 7, null);
+      expect(off.notice, isTrue);
+      expect(off.strokes, b.strokes);
+      expect(off.drawing, 2);
+      expect(identical(answerStroke(r, 7, 4), r), isTrue);
     });
 
     test('erase removes the named strokes by identity and keeps the order of '
@@ -506,9 +856,10 @@ void main() {
       ]);
       expect(e.notice, isFalse);
       // Later messages for the remaining ones still find them by identity.
-      final p = applyStrokeMessage(
+      final p = answerStroke(
         applyStrokeMessage(e, start(7, 1, 4, [1, 1])),
-        accepted(8),
+        0,
+        8,
       );
       expect(p.strokes.map((s) => s.number), [0, 2, 3, 7, 8]);
       for (final m in [
@@ -540,7 +891,7 @@ void main() {
       expect(applyStrokeMessage(still, erase([4, 5])).notice, isFalse);
       // A refused stroke's notice with fewer than 500 on the board stays until
       // an erase removes something (FR-19, Q18).
-      final refusedNotice = applyStrokeMessage(drawn(finished(3)), refused);
+      final refusedNotice = answerStroke(drawn(finished(3)), 0, null);
       expect(refusedNotice.notice, isTrue);
       expect(
         identical(applyStrokeMessage(refusedNotice, erase([7])), refusedNotice),
@@ -777,6 +1128,176 @@ void main() {
     });
   });
 
+  group('second parts (004 FR-8, FR-14, D7)', () {
+    /// A board whose numbered stroke 7 is followed by the own second part 1
+    /// in progress, at [points] with [before] points in the first part;
+    /// [unstarted]: its start is not made yet.
+    Board part(List<double> points, {int before = 0, bool unstarted = true}) =>
+        (
+          strokes: [
+            (
+              number: 7,
+              local: null,
+              color: 2,
+              width: 4,
+              points: const [0, 0, 5, 5],
+              done: true,
+              before: 0,
+            ),
+            (
+              number: null,
+              local: 1,
+              color: 2,
+              width: 8,
+              points: points,
+              done: false,
+              before: before,
+            ),
+          ],
+          drawing: 1,
+          lastPointMs: 0,
+          nextLocal: 2,
+          color: 6,
+          width: 2,
+          notice: false,
+          erasing: false,
+          eraser: defaultEraserHit,
+          erase: null,
+          unstarted: unstarted ? 1 : null,
+        );
+
+    test('new strokes have before 0, from a press and from the server', () {
+      final b = pressStroke(admittedBoard(1), Offset.zero, 0).board;
+      expect(b.strokes.single.before, 0);
+      expect(b.unstarted, isNull);
+      expect(finished(1).strokes.single.before, 0);
+      expect(admittedBoard(1).unstarted, isNull);
+      expect(emptyBoard.unstarted, isNull);
+    });
+
+    test('a second part ends where 500 points across both parts end: before '
+        '+ its points reaching 500 (FR-8)', () {
+      // 497 earlier + 2 here: the next point is the 500th.
+      var r = moveStroke(
+        part([5, 5, 6, 6], before: 497, unstarted: false),
+        const Offset(7, 7),
+        16,
+      );
+      expect(wire(r.send), [
+        pointsWire([7, 7]),
+        endWire,
+      ]);
+      expect(r.board.drawing, isNull);
+      expect(r.board.strokes.last.done, isTrue);
+      // 496 earlier: the stroke goes on.
+      r = moveStroke(
+        part([5, 5, 6, 6], before: 496, unstarted: false),
+        const Offset(7, 7),
+        16,
+      );
+      expect(wire(r.send), [
+        pointsWire([7, 7]),
+      ]);
+      expect(r.board.drawing, 1);
+      // A release that gives the 500th point ends it once.
+      r = releaseStroke(
+        part([5, 5, 6, 6], before: 497, unstarted: false),
+        const Offset(7, 7),
+        16,
+      );
+      expect(wire(r.send), [
+        pointsWire([7, 7]),
+        endWire,
+      ]);
+      expect(r.board.strokes.last.before, 497);
+    });
+
+    test('unstarted: a move within 16 ms records nothing; the first new point '
+        'emits start at the part\'s point, in its color and width, then '
+        'points (D7)', () {
+      expect(wire(moveStroke(part([5, 5]), const Offset(9, 9), 15).send), []);
+      final r = moveStroke(part([5, 5]), const Offset(9, 9), 16);
+      expect(wire(r.send), [
+        startWire(2, 8, [5, 5]),
+        pointsWire([9, 9]),
+      ]);
+      expect(r.board.unstarted, isNull);
+      expect(r.board.drawing, 1);
+      expect(view(r.board).last, [
+        null,
+        1,
+        2,
+        8.0,
+        [5, 5, 9, 9],
+        false,
+      ]);
+      final e = releaseStroke(r.board, null, 30);
+      expect(wire(e.send), [endWire]);
+      expect(e.board.strokes.last.done, isTrue);
+    });
+
+    test('unstarted: a release with a new point emits start, points and end; '
+        'the 500th point as the first new one too', () {
+      var r = releaseStroke(part([5, 5]), const Offset(9, 9), 3);
+      expect(wire(r.send), [
+        startWire(2, 8, [5, 5]),
+        pointsWire([9, 9]),
+        endWire,
+      ]);
+      expect(r.board.unstarted, isNull);
+      expect(r.board.drawing, isNull);
+      expect(r.board.strokes.last.done, isTrue);
+      r = moveStroke(part([5, 5], before: 498), const Offset(9, 9), 16);
+      expect(wire(r.send), [
+        startWire(2, 8, [5, 5]),
+        pointsWire([9, 9]),
+        endWire,
+      ]);
+      expect(r.board.unstarted, isNull);
+      expect(r.board.drawing, isNull);
+    });
+
+    test('unstarted: a release with no new point, or leaving the board, '
+        'removes the one-point part and emits nothing (FR-14)', () {
+      for (final r in [
+        releaseStroke(part([5, 5]), null, 30),
+        releaseStroke(part([5, 5]), const Offset(5, 5), 30),
+        releaseStroke(part([5, 5]), const Offset(5.04, 5), 30),
+        moveStroke(part([5, 5]), null, 30),
+      ]) {
+        expect(r.send, isEmpty);
+        expect(view(r.board), [
+          [
+            7,
+            null,
+            2,
+            4.0,
+            [0, 0, 5, 5],
+            true,
+          ],
+        ]);
+        expect(r.board.drawing, isNull);
+        expect(r.board.unstarted, isNull);
+        expect(r.board.nextLocal, 2);
+      }
+      final e = endOwnStroke(part([5, 5]));
+      expect(e.strokes, hasLength(1));
+      expect(e.unstarted, isNull);
+      expect(e.drawing, isNull);
+    });
+
+    test('a started second part ends as any stroke: release at its last '
+        'point sends only the end', () {
+      final r = releaseStroke(
+        part([5, 5, 6, 6], unstarted: false),
+        const Offset(6, 6),
+        30,
+      );
+      expect(wire(r.send), [endWire]);
+      expect(r.board.strokes, hasLength(2));
+    });
+  });
+
   test('withSelection changes only the selection given and selects drawing '
       '(FR-9, FR-13; 003 FR-4, FR-25)', () {
     final b = (
@@ -784,13 +1305,13 @@ void main() {
       drawing: 0,
       lastPointMs: 7,
       nextLocal: 1,
-      answered: 0,
       color: 1,
       width: 4.0,
       notice: true,
       erasing: true,
       eraser: 24.0,
       erase: null,
+      unstarted: null,
     );
     final c = withSelection(b, color: 9);
     expect((c.color, c.width), (9, 4.0));
@@ -798,8 +1319,8 @@ void main() {
     final w = withSelection(c, width: 8);
     expect((w.color, w.width), (9, 8.0));
     expect(
-      (w.strokes, w.drawing, w.lastPointMs, w.nextLocal, w.answered, w.notice),
-      (b.strokes, 0, 7, 1, 0, true),
+      (w.strokes, w.drawing, w.lastPointMs, w.nextLocal, w.notice),
+      (b.strokes, 0, 7, 1, true),
     );
     expect((w.erasing, w.eraser), (false, 24.0));
     // The color or width already selected still selects drawing (FR-4).
@@ -871,7 +1392,7 @@ void main() {
     expect(finishedPrefix(b), 3);
     b = drawn(b);
     expect(finishedPrefix(b), 3);
-    b = applyStrokeMessage(b, accepted(3));
+    b = answerStroke(b, 0, 3);
     expect(finishedPrefix(b), 4);
     expect(finishedPrefix(admittedBoard(0)), 0);
   });
@@ -1202,13 +1723,14 @@ void main() {
       expect(r.board.notice, isFalse);
       // A refused stroke's notice with fewer than 500 on the board (Q18).
       final refusedNotice = erasingWith(
-        applyStrokeMessage(
+        answerStroke(
           drawn(
             boardWith([
               [100, 100],
             ]),
           ),
-          refused,
+          0,
+          null,
         ),
       );
       expect(refusedNotice.notice, isTrue);
@@ -1224,7 +1746,7 @@ void main() {
 
     test('starting a stroke hides the notice (FR-31); a press that starts '
         'none keeps it (002 FR-23)', () {
-      final b = applyStrokeMessage(drawn(finished(3)), refused);
+      final b = answerStroke(drawn(finished(3)), 0, null);
       expect(b.notice, isTrue);
       final r = pressStroke(b, const Offset(5, 5), 0);
       expect(r.send.single.type, MessageType.START);
@@ -1373,6 +1895,46 @@ void main() {
     expect(strokeBounds(strokeOf([5, 5], 8)), const Rect.fromLTRB(1, 1, 9, 9));
   });
 
+  test('samePicture: color, width and points by value; nothing else shows '
+      '(004 D14)', () {
+    final a = strokeOf([1, 2, 3, 4], 4);
+    Stroke like({
+      int? number = 7,
+      int? local,
+      int? color,
+      double width = 4,
+      List<double> points = const [1, 2, 3, 4],
+      bool done = true,
+      int before = 0,
+    }) => (
+      number: number,
+      local: local,
+      color: color ?? a.color,
+      width: width,
+      points: points,
+      done: done,
+      before: before,
+    );
+
+    expect(samePicture(a, a), isTrue);
+    expect(samePicture(a, like(points: a.points)), isTrue);
+    expect(samePicture(a, like(points: [1, 2, 3, 4])), isTrue);
+    expect(samePicture(like(), like(number: null)), isTrue);
+    expect(samePicture(like(), like(local: 3)), isTrue);
+    expect(samePicture(like(), like(done: false)), isTrue);
+    expect(samePicture(like(), like(before: 9)), isTrue);
+
+    expect(samePicture(a, like(color: a.color + 1)), isFalse);
+    expect(samePicture(a, like(width: 8)), isFalse);
+    expect(samePicture(a, like(points: [1, 2])), isFalse);
+    expect(samePicture(a, like(points: [1, 2, 3, 4, 5, 6])), isFalse);
+    for (var i = 0; i < 4; i++) {
+      final p = [...a.points];
+      p[i] += 0.1;
+      expect(samePicture(a, like(points: p)), isFalse, reason: 'number $i');
+    }
+  });
+
   test('planCache: append, removal, both, unchanged; null on a mismatch '
       '(D7)', () {
     // As [removed, kept] so the lists compare by content.
@@ -1485,7 +2047,7 @@ void main() {
         for (var i = 0; i < 3; i++) {
           sim.deliver(0); // accepted(0), start(1), end(1)
         }
-        expect(sim.boards[0]!.answered, 1);
+        expect(sim.awaiting[0], [1]);
         expect(sim.up[0]!.single.strokes, [0]);
         sim.serve(0); // A's erase of 0: already erased by B, ignored
         expect(sim.erased, 2);
@@ -1569,6 +2131,203 @@ void main() {
           }
           // The interleavings did erase (not a vacuous pass).
           expect(erasedTotal, greaterThan(300));
+        },
+      );
+
+      test(
+        'extended (004): random losses, readmissions before and after the '
+        'server noticed, and restarts; every board ends equal to the '
+        'server\'s and no own change is applied twice in a room life (P3, '
+        'P4, FR-8, FR-12 to FR-19, FR-23, FR-24)',
+        () {
+          var losses = 0, before = 0, same = 0, lives = 0, restarts = 0;
+          var cuts = 0, splits = 0, unstarted = 0, emptied = 0, strokes = 0;
+          for (var seed = 0; seed < 300; seed++) {
+            final random = Random(seed);
+            final room = LifeRoom();
+            final tabs = [for (var t = 0; t < 4; t++) LossTab(t, room)];
+            for (final t in tabs.take(3)) {
+              t.join();
+            }
+            final joinAt = random.nextInt(200);
+            // Some runs draw slowly, so a loss can find every point applied.
+            final pace = 1 + random.nextInt(6);
+            var now = 0;
+            var x = 0.0;
+            Offset? pos() => random.nextInt(10) == 0
+                ? null
+                : Offset(++x, (random.nextDouble() * 600 * 10).round() / 10);
+
+            void drawOn(LossTab t) {
+              if (!t.admitted) return;
+              final b = t.board;
+              if (b.drawing != null && random.nextInt(pace) != 0) return;
+              if (b.drawing == null) {
+                final width = [2.0, 4.0, 8.0][random.nextInt(3)];
+                t.draw(
+                  (b) => pressStroke(
+                    withSelection(b, width: width),
+                    Offset(++x, random.nextDouble() * 600),
+                    now,
+                  ),
+                );
+              } else if (random.nextInt(6) == 0) {
+                t.draw((b) => releaseStroke(b, pos(), now));
+              } else {
+                t.draw((b) => moveStroke(b, pos(), now));
+              }
+            }
+
+            void eraseOn(LossTab t) {
+              // A press while a stroke is in progress is ignored (003 FR-6).
+              if (!t.admitted || t.board.drawing != null) return;
+              final done = [
+                for (final s in t.board.strokes)
+                  if (s.done) s,
+              ]..shuffle(random);
+              t.eraseStrokes(done.take(1 + random.nextInt(2)).toList());
+            }
+
+            for (var step = 0; step < 200; step++) {
+              if (step == joinAt) tabs[3].join();
+              now += random.nextInt(30);
+              final t = tabs[random.nextInt(2)];
+              final any = tabs[random.nextInt(tabs.length)];
+              switch (random.nextInt(24)) {
+                case 0 || 1 || 2 || 3 || 4 || 5:
+                  drawOn(t);
+                case 6:
+                  eraseOn(t);
+                case 7 || 8:
+                  t.pump(now);
+                case 9 || 22:
+                  any.pump(now);
+                case 10 || 11 || 12:
+                  final ready = [
+                    for (final c in room.conns)
+                      if (c.up.isNotEmpty) c,
+                  ];
+                  if (ready.isNotEmpty) {
+                    room.serve(ready[random.nextInt(ready.length)]);
+                  }
+                case 13 || 14 || 15:
+                  final ready = [
+                    for (final t in tabs)
+                      if (t.conn != null && t.conn!.down.isNotEmpty) t,
+                  ];
+                  if (ready.isNotEmpty) {
+                    ready[random.nextInt(ready.length)].deliver();
+                  }
+                case 16:
+                  // The network drops the connection: what it carries is
+                  // lost; the server sometimes notices at once.
+                  final c = any.conn;
+                  if (c != null && c.alive) {
+                    c
+                      ..alive = false
+                      ..up.clear()
+                      ..down.clear();
+                    if (random.nextInt(3) == 0) room.remove(c);
+                  }
+                case 17:
+                  final dead = [
+                    for (final c in room.participants)
+                      if (!c.alive) c,
+                  ];
+                  if (dead.isNotEmpty) {
+                    room.remove(dead[random.nextInt(dead.length)]);
+                  }
+                case 18 || 19:
+                  // The tab notices (or, its connection still up, ends it
+                  // itself, 003 FR-32).
+                  if (any.conn != null &&
+                      (!any.conn!.alive || random.nextInt(4) == 0)) {
+                    any.notice();
+                  }
+                case 20 || 21:
+                  if (any.conn == null && (any.tab < 3 || step > joinAt)) {
+                    any.join();
+                  }
+                default:
+                  if (random.nextInt(16) == 0) room.restart();
+              }
+            }
+            // Settle: strokes released, every tab back in, everything sent.
+            for (final t in tabs.take(2)) {
+              if (t.board.drawing != null) {
+                t.draw((b) => releaseStroke(b, null, now));
+              }
+            }
+            if (tabs[3].conn == null && !tabs[3].admitted) tabs[3].join();
+            var rounds = 0;
+            while (!tabs.every((t) => t.settled)) {
+              if (++rounds > 5000) fail('seed $seed never settles');
+              for (final t in tabs) {
+                if (t.conn != null && !t.conn!.alive) t.notice();
+                if (t.conn == null) t.join();
+              }
+              for (final c in [...room.conns]) {
+                while (c.up.isNotEmpty) {
+                  room.serve(c);
+                }
+              }
+              for (final t in tabs) {
+                while (t.conn != null && t.conn!.down.isNotEmpty) {
+                  t.deliver();
+                }
+              }
+              now += strokeSpacingMs;
+              for (final t in tabs) {
+                t.pump(now);
+              }
+            }
+            final server = [
+              for (final MapEntry(key: n, value: s) in room.strokes.entries)
+                [n, s.color, s.width, s.points, true],
+            ];
+            for (final t in tabs) {
+              expect(
+                [
+                  for (final s in t.board.strokes)
+                    [s.number, s.color, s.width, s.points, s.done],
+                ],
+                server,
+                reason: 'seed $seed, tab ${t.tab}',
+              );
+              expect(t.board.drawing, isNull, reason: 'seed $seed');
+              expect(t.board.unstarted, isNull, reason: 'seed $seed');
+            }
+            expect(room.twice, 0, reason: 'seed $seed: applied twice');
+            for (final t in tabs) {
+              losses += t.losses;
+              same += t.sameLife;
+              lives += t.newLives;
+              splits += t.splits;
+              unstarted += t.unstarted;
+            }
+            before += room.earlierRemoved;
+            restarts += room.restarts;
+            cuts += room.cuts;
+            emptied += room.emptied;
+            strokes += room.strokes.length;
+          }
+          // ignore: avoid_print
+          print(
+            'P3 extended: losses $losses, readmissions $same same life '
+            '($before before the server noticed), $lives into a new life; '
+            'restarts $restarts, lives emptied $emptied; cuts $cuts, split '
+            '$splits, unstarted $unstarted; strokes at the end $strokes',
+          );
+          // Not a vacuous pass: each kind of event happened many times.
+          expect(losses, greaterThan(300));
+          expect(same, greaterThan(300));
+          expect(before, greaterThan(100));
+          expect(lives, greaterThan(50));
+          expect(restarts, greaterThan(20));
+          expect(cuts, greaterThan(50));
+          expect(splits, greaterThan(20));
+          expect(unstarted, greaterThan(2));
+          expect(strokes, greaterThan(300));
         },
       );
     },
