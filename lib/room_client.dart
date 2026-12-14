@@ -280,9 +280,10 @@ class RoomClient {
     _closeAttempt();
     _outbox = lostConnection(_outbox);
     _incoming = null;
-    // Pending wakes then do nothing: no pump or cursor send unless Connected,
-    // and nothing left in the throttle.
-    _throttle = (lastSentMs: null, pending: null);
+    // The pending cursor update is dropped (004 FR-10), so a wake left over
+    // does nothing; the 50 ms since the last cursor send carry over to the
+    // next connection (001 FR-8).
+    _throttle = (lastSentMs: _throttle.lastSentMs, pending: null);
     _state.value = applyConnectionLost(_state.value);
     final run = _runStartMs = runAfterLoss(_runStartMs, _connectedSinceMs, now);
     _schedule(nextAttemptAtMs(run, _attemptStartMs, now));

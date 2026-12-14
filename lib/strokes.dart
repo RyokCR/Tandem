@@ -1,5 +1,7 @@
 import 'dart:ui';
 
+import 'package:flutter/foundation.dart' show listEquals;
+
 import 'protocol.g.dart';
 
 /// [number]: the stroke's identity given by the server (003 D2), null while
@@ -312,6 +314,12 @@ Rect strokeBounds(Stroke s) {
   }
   return Rect.fromLTRB(l, t, r, btm).inflate(s.width / 2);
 }
+
+/// Whether [a] and [b] are drawn alike: equal color, width and points, by
+/// value (at once when both hold the same list object). The other fields
+/// don't show (004 D14, FR-14 to FR-17).
+bool samePicture(Stroke a, Stroke b) =>
+    a.color == b.color && a.width == b.width && listEquals(a.points, b.points);
 
 /// The image cache's plan, both lists of identities in paint order: the
 /// [cached] ones no longer in [prefix] (removed) and how many leading

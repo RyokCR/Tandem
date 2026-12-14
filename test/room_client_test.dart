@@ -459,7 +459,8 @@ void main() {
   });
 
   test('no cursor sends while Reconnecting and none queued; after readmission '
-      'the next pointer movement is sent at once (004 FR-10)', () {
+      "the next pointer movement is sent 50 ms after the tab's last cursor send "
+      '(004 FR-10; 001 FR-8)', () {
     fakeAsync((async) {
       final h = Harness(async)..receive(welcome);
       h.elapseMs(1000);
@@ -474,8 +475,31 @@ void main() {
       h.receive(welcome); // readmitted at 1020
       expect(h.sentMessages, ['{"type":"cursor","x":1.0,"y":1.0}']);
       h.client.pointer(const Offset(4, 4));
+      h.elapseMs(1000);
+      expect(h.sent, [
+        (1000, '{"type":"cursor","x":1.0,"y":1.0}'),
+        (1050, '{"type":"cursor","x":4.0,"y":4.0}'),
+      ]);
+    });
+  });
+
+  test('a cursor update pending at a loss is never sent; a pointer movement '
+      "50 ms or more after the tab's last cursor send goes at once after "
+      'readmission (004 FR-10; 001 FR-8)', () {
+    fakeAsync((async) {
+      final h = Harness(async)..receive(welcome);
+      h.elapseMs(1000);
+      h.client.pointer(const Offset(1, 1)); // sent at 1000
+      h.elapseMs(10);
+      h.client.pointer(const Offset(2, 2)); // pending until 1050
+      h.lose(); // at 1010; the next attempt at once
+      h.elapseMs(10);
+      h.receive(welcome); // readmitted at 1020
+      h.elapseMs(40); // past 1050, when the pending update was due
+      expect(h.sentMessages, ['{"type":"cursor","x":1.0,"y":1.0}']);
+      h.client.pointer(const Offset(4, 4)); // at 1060
       async.flushMicrotasks();
-      expect(h.sent.last, (1020, '{"type":"cursor","x":4.0,"y":4.0}'));
+      expect(h.sent.last, (1060, '{"type":"cursor","x":4.0,"y":4.0}'));
       h.elapseMs(1000);
       expect(h.sent, hasLength(2));
     });
@@ -1910,6 +1934,80 @@ void main() {
             true,
           ],
         ]);
+      });
+    });
+
+    test('an erase in progress at the loss goes on after ready without a new '
+        'press: the next moves remove what they touch and send the removals '
+        '50 ms apart (004 FR-8, FR-12, FR-18)', () {
+      fakeAsync((async) {
+        final h = Harness(async)..receive(welcomeIn(1));
+        void others(List<int> ns) {
+          for (final n in ns) {
+            h.receive(sStart(n, 4, 2, [100 * (n + 1), 100]));
+            h.receive(sEnd(n));
+          }
+        }
+
+        others([0, 1, 2, 3]);
+        h.client.toggleEraser();
+        h.client.strokeDown(const Offset(100, 100)); // erases 0, sent at 0
+        h.elapseMs(1000);
+        h.lose();
+        h.receive(welcomeIn(1));
+        others([1, 2, 3]);
+        h.receive(ready());
+        expect([for (final s in h.board.strokes) s.number], [1, 2, 3]);
+        expect(h.attempts.last.sent, isEmpty);
+
+        h.client.strokeMove(const Offset(200, 100)); // at 1000
+        expect([for (final s in h.board.strokes) s.number], [2, 3]);
+        h.elapseMs(16);
+        h.client.strokeMove(const Offset(300, 100)); // at 1016, due at 1050
+        expect([for (final s in h.board.strokes) s.number], [3]);
+        h.client.strokeUp(null);
+        h.client.strokeMove(const Offset(400, 100)); // erases nothing more
+        h.elapseMs(1000);
+        expect(h.sent, [
+          (0, cErase([0])),
+          (1000, cErase([1])),
+          (1050, cErase([2])),
+        ]);
+        expect([for (final s in h.board.strokes) s.number], [3]);
+      });
+    });
+
+    test('an erase in progress across a readmission into a new room life '
+        'removes the new life\'s strokes it touches, by their identities; a '
+        'removal made in the ended life is never sent (004 FR-8, FR-19)', () {
+      fakeAsync((async) {
+        final h = Harness(async)..receive(welcomeIn(1));
+        for (final (n, x) in [(0, 100), (1, 200)]) {
+          h.receive(sStart(n, 4, 2, [x, 100]));
+          h.receive(sEnd(n));
+        }
+        h.client.toggleEraser();
+        h.client.strokeDown(const Offset(100, 100)); // erases 0, sent at 0
+        h.elapseMs(1000);
+        h.lose();
+        h.client.strokeMove(const Offset(200, 100)); // erases 1, unsent
+        expect(h.board.strokes, isEmpty);
+        expect(h.client.hasUnsent, isTrue);
+        h.receive(welcomeIn(2));
+        // The new life's stroke 1 is another one, out of the eraser's way.
+        for (final (n, y) in [(0, 400), (1, 500), (2, 100)]) {
+          h.receive(sStart(n, 6, 2, [300, y]));
+          h.receive(sEnd(n));
+        }
+        h.receive(ready());
+        h.elapseMs(1000);
+        expect(h.attempts.last.sent, isEmpty);
+        expect(h.client.hasUnsent, isFalse);
+
+        h.client.strokeMove(const Offset(300, 100)); // at 2000
+        h.elapseMs(1000);
+        expect(h.sent, [(0, cErase([0])), (2000, cErase([2]))]);
+        expect([for (final s in h.board.strokes) s.number], [0, 1]);
       });
     });
 

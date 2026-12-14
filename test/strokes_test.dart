@@ -1895,6 +1895,46 @@ void main() {
     expect(strokeBounds(strokeOf([5, 5], 8)), const Rect.fromLTRB(1, 1, 9, 9));
   });
 
+  test('samePicture: color, width and points by value; nothing else shows '
+      '(004 D14)', () {
+    final a = strokeOf([1, 2, 3, 4], 4);
+    Stroke like({
+      int? number = 7,
+      int? local,
+      int? color,
+      double width = 4,
+      List<double> points = const [1, 2, 3, 4],
+      bool done = true,
+      int before = 0,
+    }) => (
+      number: number,
+      local: local,
+      color: color ?? a.color,
+      width: width,
+      points: points,
+      done: done,
+      before: before,
+    );
+
+    expect(samePicture(a, a), isTrue);
+    expect(samePicture(a, like(points: a.points)), isTrue);
+    expect(samePicture(a, like(points: [1, 2, 3, 4])), isTrue);
+    expect(samePicture(like(), like(number: null)), isTrue);
+    expect(samePicture(like(), like(local: 3)), isTrue);
+    expect(samePicture(like(), like(done: false)), isTrue);
+    expect(samePicture(like(), like(before: 9)), isTrue);
+
+    expect(samePicture(a, like(color: a.color + 1)), isFalse);
+    expect(samePicture(a, like(width: 8)), isFalse);
+    expect(samePicture(a, like(points: [1, 2])), isFalse);
+    expect(samePicture(a, like(points: [1, 2, 3, 4, 5, 6])), isFalse);
+    for (var i = 0; i < 4; i++) {
+      final p = [...a.points];
+      p[i] += 0.1;
+      expect(samePicture(a, like(points: p)), isFalse, reason: 'number $i');
+    }
+  });
+
   test('planCache: append, removal, both, unchanged; null on a mismatch '
       '(D7)', () {
     // As [removed, kept] so the lists compare by content.

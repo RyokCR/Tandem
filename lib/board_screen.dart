@@ -494,26 +494,28 @@ class _ControlPainter extends CustomPainter {
       old.focused != focused;
 }
 
-/// The finished leading strokes as one image, and each cached stroke's
-/// bounds (+1 px) by identity in paint order, kept until its area is cleared
-/// (003 D7).
+/// The finished leading strokes as one image, and each of them as it was
+/// drawn with its bounds (+1 px), by identity in paint order, kept until its
+/// area is cleared (003 D7; 004 D14).
 class _StrokeCache {
   ui.Image? image;
-  final bounds = <int, Rect>{};
+  final drawn = <int, ({Stroke stroke, Rect bounds})>{};
   Size? size;
   double? dpr;
 
   void clear() {
     image?.dispose();
     image = null;
-    bounds.clear();
+    drawn.clear();
   }
 }
 
 /// Every stroke in board order (FR-4, FR-10, FR-14, FR-18). The finished
 /// leading strokes come from [cache], extended as more of them finish; an
-/// erased one is cleared from it by area, redrawing only the cached strokes
-/// that overlap that area; the rest are painted as paths (D7, NFR-4; 003 D7).
+/// erased one, or one whose picture is no longer the one drawn (a new room
+/// life's, or a cut one's first part), is cleared from it by area, redrawing
+/// only the cached strokes that overlap that area; the rest are painted as
+/// paths (D7, NFR-4; 003 D7; 004 D14).
 class _Strokes extends CustomPainter {
   _Strokes(this.board, this.cache, this.dpr) : super(repaint: board);
 
@@ -533,22 +535,34 @@ class _Strokes extends CustomPainter {
         ..size = size
         ..dpr = dpr;
     }
-    var plan = planCache(cache.bounds.keys.toList(), [
+    var plan = planCache(cache.drawn.keys.toList(), [
       for (final s in prefix) s.number!,
     ]);
     if (plan == null) {
       cache.clear();
       plan = (removed: const <int>[], kept: 0);
     }
-    if (plan.removed.isNotEmpty || k > plan.kept) {
+    final dirty = [
+      for (final id in plan.removed) cache.drawn.remove(id)!.bounds,
+    ];
+    for (final s in prefix.take(plan.kept)) {
+      final was = cache.drawn[s.number!]!;
+      if (samePicture(was.stroke, s)) {
+        // The board's newest, so the next check compares the same list.
+        cache.drawn[s.number!] = (stroke: s, bounds: was.bounds);
+      } else {
+        dirty
+          ..add(was.bounds)
+          ..add(_remember(s));
+      }
+    }
+    if (dirty.isNotEmpty || k > plan.kept) {
       final recorder = ui.PictureRecorder();
       final c = Canvas(recorder);
       final old = cache.image;
       if (old != null) c.drawImage(old, Offset.zero, Paint());
-      if (plan.removed.isNotEmpty) {
-        final r = plan.removed
-            .map((id) => cache.bounds.remove(id)!)
-            .reduce((a, b) => a.expandToInclude(b));
+      if (dirty.isNotEmpty) {
+        final r = dirty.reduce((a, b) => a.expandToInclude(b));
         // Whole device pixels, so no anti-aliased seam is left.
         final device = Rect.fromLTRB(
           (r.left * dpr).floorToDouble(),
@@ -568,14 +582,14 @@ class _Strokes extends CustomPainter {
           ..drawRect(device, Paint()..blendMode = BlendMode.clear)
           ..scale(dpr);
         for (final s in prefix.take(plan.kept)) {
-          if (cache.bounds[s.number]!.overlaps(area)) _stroke(c, s);
+          if (cache.drawn[s.number]!.bounds.overlaps(area)) _stroke(c, s);
         }
         c.restore();
       }
       c.scale(dpr);
       for (final s in prefix.skip(plan.kept)) {
         _stroke(c, s);
-        cache.bounds[s.number!] = strokeBounds(s).inflate(1);
+        _remember(s);
       }
       final picture = recorder.endRecording();
       final image = picture.toImageSync(
@@ -590,6 +604,14 @@ class _Strokes extends CustomPainter {
     for (final s in strokes.skip(k)) {
       _stroke(canvas, s);
     }
+  }
+
+  /// Keeps [s] in [cache] as drawn, in its place if its identity is there;
+  /// its bounds (+1 px).
+  Rect _remember(Stroke s) {
+    final bounds = strokeBounds(s).inflate(1);
+    cache.drawn[s.number!] = (stroke: s, bounds: bounds);
+    return bounds;
   }
 
   void _image(Canvas canvas) {
