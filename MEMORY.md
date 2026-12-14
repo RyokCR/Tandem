@@ -4,7 +4,7 @@ Lasting context for this project: what was decided and why, what's still open, a
 
 ## Current state
 
-- **Spec 001, shared room with live cursors** (the walking skeleton, `specs/001-shared-room-live-cursors/`): spec approved 2026-11-25, amended and re-approved 2026-11-29 (Q19). Plan and tasks approved 2026-11-25. Implementation complete 2026-11-29: T1–T10, T1a and T10a done (T10a pinned Flutter to 3.44.2 in CI and deploy). T10 manual acceptance passed: steps 1, 2, 2b, 3 and 6 on the earlier build `8935f2de-…` (not repeated on 3.44.2, user decision), step 4 (dropped connection) on `69ff0ebc-…`, step 5 by automated tests (Q19), step 7 via T10a. Validated FR by FR 2026-11-29 (reviewer verdict APPROVED) and accepted by the user; spec status implemented. Live at `https://tandem.ryokwr.workers.dev`, version `69ff0ebc-30c3-4c51-adc4-001743a420c6` (Flutter 3.44.2). Next: the next spec, to be chosen by the user (see the backlog).
+- **Spec 001, shared room with live cursors** (the walking skeleton, `specs/001-shared-room-live-cursors/`): spec approved 2026-11-25, amended and re-approved 2026-11-29 (Q19). Plan and tasks approved 2026-11-25. Implementation complete 2026-11-29: T1–T10, T1a and T10a done (T10a pinned Flutter to 3.44.2 in CI and deploy). T10 manual acceptance passed: steps 1, 2, 2b, 3 and 6 on the earlier build `8935f2de-…` (not repeated on 3.44.2, user decision), step 4 (dropped connection) on `69ff0ebc-…`, step 5 by automated tests (Q19), step 7 via T10a. Validated FR by FR 2026-11-29 (reviewer verdict APPROVED) and accepted by the user; spec status implemented. Live at `https://tandem.ryokwr.workers.dev`, version `69ff0ebc-30c3-4c51-adc4-001743a420c6` (Flutter 3.44.2). Next: partial erasing (see "Next specs").
   - Live build: Flutter 3.44.2, version `69ff0ebc-30c3-4c51-adc4-001743a420c6` (deployment `2733a9ea-3084-4536-ba12-09eea5e30a57`, 2026-11-29 20:22:30 UTC) at `https://tandem.ryokwr.workers.dev`, via the manual "deploy" workflow (D21); `tools/check-deployed.mjs` 9/9 PASS from the runner. First deploy 2026-11-29 (version `8935f2de-…`, built with Flutter ≥ 3.47) replaced. The seven local deploy attempts over 4G had failed (retry log under "Deploy").
   - NFR-1 and NFR-2 measured on this build from the runner with the "measure" workflow (D20), both passing: NFR-1 p95 66.9 ms over 410 updates, NFR-2 median 841 ms. Run URLs not recorded (user decision 2026-11-29); figures in T10a's Done line (the earlier build's in T9's).
   - Cloudflare account on the Workers Free plan, `workers.dev` subdomain `ryokwr.workers.dev`, `wrangler login` done on this machine. Free limits seen in the dashboard: 100,000 Workers requests a day, 200,000 observability events a day. Durable Objects free limits (https://developers.cloudflare.com/durable-objects/platform/pricing/, page dated 2026-11-13): 100,000 requests a day (HTTP requests and RPC sessions; incoming WebSocket messages are billed at 20:1), 13,000 GB-s of duration a day, SQLite 5 million rows read and 100,000 rows written a day, 5 GB stored in total. Over a limit, further operations of that type fail with an error; daily limits reset at 00:00 UTC.
@@ -145,12 +145,51 @@ Retry log of the local attempts over the 4G link (why D21 exists; seven failed a
 | 2026-12-12 | Plan 004 corrected again (D8, RoomClient's algorithm): the 50 ms spacing between a tab's live cursor sends carries over a loss and a readmission. At a loss only the pending cursor update is dropped. The first pointer movement after a readmission is sent at once only if 50 ms have passed since the tab's last cursor send on any connection, otherwise as soon as they have. The plan had reset the whole throttle. Task T12. | Spec 001 FR-8 sets 50 ms between any two sends from a tab, and spec 004 doesn't change it. The re-validation of 2026-12-12 reproduced two cursor sends 6 ms apart. User decision 2026-12-12 ("Yes, fix it"). |
 | 2026-12-12 | Plan 004 corrected a third time (D14, changes plan 003 D7): the strokes image cache remembers each finished stroke as it was drawn and reuses it only if the board's stroke with that identity has the same color, width and points, compared by value; otherwise only its old and new areas are redrawn, as for an erase. A reconnect that changes nothing redraws nothing. The spec 003 cache test that expected a recolored stroke to keep its old color now detects a full rebuild another way. Task T13, in one fix round beyond the two allowed; "measure" is run again on its build. | The cache took "same identity" for "same picture", but a new room life reuses identities from 0 and a cut stroke keeps its identity with fewer points, so the final validation of 2026-12-12 saw old strokes stay on screen and new ones missing (P3). Rebuilding at every reconnect would freeze a full board for about 4.7 s without a GPU. The user allowed the extra round on 2026-12-12 ("Yes, fix it"); the design is the planner's. |
 | 2026-12-14 | Spec 004 validated FR by FR (reviewer verdict APPROVED) and accepted by the user ("I accept it"); status implemented. | The validation fixes (T11 to T13) are deployed (version `19396aa8-…`, 32 of 32 deployed checks) and the "measure" run on that build passes. The stroke-limit notice finding went to the backlog. |
+| 2026-12-14 | The next spec is **partial erasing** (the eraser removes only the part of a stroke it touches), ahead of saved boards and the Android app. It will change the v1 scope's "an eraser that removes whole strokes" and spec 003's Out of scope item "Erasing part of a stroke"; the details are settled in its spec. See "Next specs". | It changes what a stroke is, so doing it before saved boards avoids migrating boards already saved. User decision 2026-12-14. |
 
 ## Open questions
 
 Suggested answers in brackets. Not decided until they're moved to the decision log.
 
 - **Login:** [Anonymous rooms opened by link in v1. Accounts later] Settled for spec 001 only: anonymous, no accounts or names (spec 001 Out of scope; decision log, Q3). Still open for v1 as a whole.
+
+## Next specs
+
+1. **Partial erasing:** next, decided 2026-12-14. Not started, no spec yet. Notes below.
+2. **Saved boards** (v1): strokes survive everyone leaving and a server restart or deploy. Closes the temporary P4 exception of spec 002 Q4 (also applied to restarts in spec 004 Q2, Q20).
+3. **Android app** (v1): an APK on GitHub Releases, including checking reconnecting on Android. Mostly independent of the other two.
+
+The order of 2 and 3 is a suggestion, not decided.
+
+Small items that need no full spec (details in the Backlog):
+- The first pointer move after a press sometimes records no point. Suggested soon: it affects every drawing.
+- Remove the unused `cupertino_icons`.
+- The Flutter stable upgrade, as its own change.
+
+### Notes for partial erasing
+
+Preliminary analysis from 2026-12-14, as input for the spec and plan. Nothing here is decided.
+
+**Today:**
+- The server keeps a map from identity to color, width and points (`server/src/index.ts`). Identities are never reused within a room life and set the stacking order.
+- An erase message names 1 to 10 identities, and each stroke is deleted whole. A repeated erase is ignored.
+- Plan 004 D13 relies on "strokes are only added or removed, so there is nothing to merge". Partial erasing ends that.
+
+**Options:**
+- **(A) Split:** delete the stroke and add the remaining pieces as new strokes. Problems: a concurrent erase names an identity that is gone and is lost, the pieces move to the top of the stack, and they use up the 500-stroke limit.
+- **(B) Erased ranges (suggested):** the stroke and its identity stay, plus a record of which parts are erased. Combining ranges gives the same result in any order and when repeated (P3), identity and stacking stay, and a fully erased stroke can still be deleted to free its place. Cost: more complex drawing and hit testing.
+- **(C) Eraser as paint:** store eraser paths, drawn as "clear" over the strokes below. Problem: erasing uses space instead of freeing it.
+
+**Impact:**
+- Protocol and server: validation and limits for ranges, within 1024-byte messages.
+- Client: geometry, drawing strokes with gaps, and hit testing that ignores the gaps.
+- Reconnecting (probably the riskiest part): spec 004's send queue, its merge after reconnecting and its "erased before it was sent" rule all assume whole strokes.
+- Measurements: the p95 erase targets, 250 ms for others and 100 ms on one's own screen, need measuring again.
+
+**Questions for the spec:**
+- What counts toward the 500-stroke limit?
+- Does whole-stroke erasing stay as a second mode?
+- Do the three eraser sizes stay as they are?
 
 ## Proposed v1 scope
 
