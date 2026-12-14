@@ -12,7 +12,7 @@ Tandem es una pizarra colaborativa: varias personas comparten una pizarra median
 
 Tandem es una pizarra compartida que puedes abrir al instante. No hay cuentas ni registro: al abrir la app obtienes una pizarra nueva con su propio enlace, y cualquiera a quien se lo envíes estará en la misma pizarra un momento después, viendo tu puntero y tus trazos mientras dibujas.
 
-Por dentro, cada sala es un Durable Object de Cloudflare al que cada participante se conecta mediante un WebSocket. El servidor decide el orden de cada cambio, así que todas las pizarras de la sala acaban siendo iguales, mientras que lo que tú dibujas aparece al momento, sin esperar. Los objetivos de latencia se miden sobre el sistema desplegado, no en un portátil: en la versión actual, desde un runner de GitHub, los demás participantes ven el movimiento de un cursor en 53.1 ms p95, cada punto de un trazo en 54.4 ms p95 y un borrado en una pizarra llena de 500 trazos en 83.8 ms p95 (objetivo de cada uno: 250 ms). Todo funciona en planes gratuitos, a $0 al mes.
+Por dentro, cada sala es un Durable Object de Cloudflare al que cada participante se conecta mediante un WebSocket. El servidor decide el orden de cada cambio, así que todas las pizarras de la sala acaban siendo iguales, mientras que lo que tú dibujas aparece al momento, sin esperar. Los objetivos de latencia se miden sobre el sistema desplegado, no en un portátil: en la versión actual, desde un runner de GitHub, los demás participantes ven el movimiento de un cursor en 86.0 ms p95, cada punto de un trazo en 101.3 ms p95 y un borrado en una pizarra llena de 500 trazos en 89.6 ms p95 (objetivo de cada uno: 250 ms). Todo funciona en planes gratuitos, a $0 al mes.
 
 Se construye spec a spec con Spec Driven Development: cada funcionalidad empieza como una spec escrita con requisitos verificables, luego un plan y una lista de tareas, se implementa con los tests primero y se valida requisito a requisito, con agentes de IA que planifican, implementan y revisan bajo aprobación humana en cada paso (ver [Cómo está hecho](#cómo-está-hecho)).
 
@@ -32,7 +32,10 @@ Con lo que te puedes encontrar:
 ## Limitaciones conocidas
 
 - Los navegadores compatibles son Chrome, Edge y Firefox de escritorio. En móviles y pantallas táctiles funciona en la medida de lo posible.
-- Si se corta la conexión aparece "Disconnected. Reload the page to try again." (desconectado; recarga la página para volver a intentarlo). Ya no se puede dibujar ni borrar hasta recargar, y se pierden los cambios que el servidor aún no había recibido. La reconexión automática es la [spec 004](specs/004-reconnecting/spec.md), en curso.
+- Si se corta la conexión, "Reconnecting…" (reconectando) puede tardar hasta unos 30 segundos en aparecer. Después la pestaña lo reintenta sola, cada 1 a 10 segundos durante los primeros 5 minutos y luego más o menos una vez por minuto; si entretanto otras 10 personas han llenado la pizarra, espera a que quede un sitio libre. Una pestaña que nunca ha llegado a conectarse sigue en "Connecting…" (conectando) y todavía no permite dibujar.
+- Los cambios aún no enviados solo existen en la pestaña abierta: al recargarla o cerrarla se pierden. El navegador normalmente pregunta antes de salir, pero no si se cierra por un fallo, ni por los cambios enviados por una conexión que se ha cortado sin que la pestaña lo haya notado todavía.
+- Si la sala termina mientras estás desconectado (no queda nadie conectado, o el servidor se reinicia), se pierden los trazos que el servidor ya tenía completos. Tu pestaña vuelve a una pizarra nueva y envía solo los trazos tuyos que el servidor no había recibido por completo.
+- Si la pizarra ya tiene 500 trazos cuando llega un trazo tuyo tras reconectar, ese trazo se rechaza y desaparece de tu pizarra, con el aviso del límite de trazos.
 - Borrar en una pizarra muy llena puede tardar alrededor de un segundo en repintarse, y unos segundos en una máquina sin GPU.
 
 ## Funcionalidades
@@ -42,7 +45,7 @@ Las specs y la documentación enlazadas están en inglés.
 - **Salas compartidas por enlace con cursores en vivo** ([spec 001](specs/001-shared-room-live-cursors/spec.md)). Al abrir la app se crea una pizarra nueva y vacía con su propio enlace; quien abra ese enlace entra en la sala y ve moverse el puntero de todos. Hasta 10 participantes por sala.
 - **Trazos a mano alzada con colores y grosores** ([spec 002](specs/002-freehand-strokes/spec.md)). 10 colores y tres grosores (fino, medio, grueso); todos ven los trazos de todos mientras se dibujan. Hasta 500 trazos por sala.
 - **Goma** ([spec 003](specs/003-eraser/spec.md)). Elimina trazos completos, sean de quien sean, con uno de tres tamaños de goma; borrar deja sitio para trazos nuevos.
-- **En curso: reconexión automática** ([spec 004](specs/004-reconnecting/spec.md)). Seguir dibujando mientras la conexión está caída y enviarlo cuando la pestaña vuelva a unirse. Hoy, una pestaña desconectada hay que recargarla.
+- **Reconexión automática** ([spec 004](specs/004-reconnecting/spec.md)). Si se corta la conexión, el estado muestra "Reconnecting…" (reconectando) y puedes seguir dibujando y borrando. Cuando la pestaña vuelve a unirse, muestra la pizarra actual de la sala y envía los cambios que el servidor no había recibido.
 
 ## Stack
 

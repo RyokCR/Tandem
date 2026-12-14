@@ -12,7 +12,7 @@ Tandem is a collaborative whiteboard: people share a board by link, draw on it, 
 
 Tandem is a shared whiteboard you can open instantly. There is no account and no sign-up: opening the app gives you a new board with its own link, and anyone you send that link to is on the same board a moment later, seeing your pointer and your strokes as you draw.
 
-Under the hood, each room is one Cloudflare Durable Object that every participant connects to over a WebSocket. The server decides the order of every change, so every board in the room ends up the same, while your own drawing shows at once without waiting for it. Latency targets are measured on the deployed system, not on a laptop: on the current build, from a GitHub runner, other participants see a cursor move within 53.1 ms p95, each stroke point within 54.4 ms p95, and an erase on a full 500-stroke board within 83.8 ms p95 (each target: 250 ms). It all runs on free tiers, at $0 a month.
+Under the hood, each room is one Cloudflare Durable Object that every participant connects to over a WebSocket. The server decides the order of every change, so every board in the room ends up the same, while your own drawing shows at once without waiting for it. Latency targets are measured on the deployed system, not on a laptop: on the current build, from a GitHub runner, other participants see a cursor move within 86.0 ms p95, each stroke point within 101.3 ms p95, and an erase on a full 500-stroke board within 89.6 ms p95 (each target: 250 ms). It all runs on free tiers, at $0 a month.
 
 It is built spec by spec with Spec Driven Development: every feature starts as a written spec with testable requirements, then a plan and a task list, implemented test-first and validated requirement by requirement, with AI agents doing the planning, implementing and reviewing under human approval at each step (see [How it's built](#how-its-built)).
 
@@ -32,7 +32,10 @@ What you may run into:
 ## Known limitations
 
 - Supported browsers are desktop Chrome, Edge and Firefox. Phones and touch are best effort.
-- A dropped connection shows "Disconnected. Reload the page to try again." Drawing and erasing stop until you reload, and changes the server had not received yet are lost. Automatic reconnecting is [spec 004](specs/004-reconnecting/spec.md), in progress.
+- A dropped connection can take up to about 30 seconds to show as "Reconnecting…". The tab then retries by itself, every 1 to 10 seconds for the first 5 minutes and then about once a minute; if 10 other people have filled the board meanwhile, it waits for a free place. A tab that has never connected stays on "Connecting…" and can't draw yet.
+- Changes not sent yet exist only in the open tab: reloading or closing it loses them. The browser normally asks before you leave, but not if it crashes, nor for changes sent on a connection that dropped without the tab noticing yet.
+- If the room ends while you are disconnected (nobody is left connected, or the server restarts), the strokes the server already had in full are gone. Your tab rejoins a new board and sends only your strokes that the server had not fully received.
+- If the board already has 500 strokes when a stroke of yours arrives after rejoining, that stroke is refused and disappears from your board, with the stroke-limit notice.
 - Erasing across a very crowded board can take about a second to repaint, and a few seconds on a machine without a GPU.
 
 ## Features
@@ -40,7 +43,7 @@ What you may run into:
 - **Shared rooms by link with live cursors** ([spec 001](specs/001-shared-room-live-cursors/spec.md)). Opening the app creates a new empty board with its own link; anyone who opens that link joins the room and sees everyone's pointer move. Up to 10 participants per room.
 - **Freehand strokes with colors and widths** ([spec 002](specs/002-freehand-strokes/spec.md)). 10 colors and three widths (thin, medium, thick); everyone sees everyone's strokes as they are drawn. Up to 500 strokes per room.
 - **Eraser** ([spec 003](specs/003-eraser/spec.md)). Removes whole strokes, anyone's, in one of three eraser sizes; erasing frees room for new strokes.
-- **In progress: automatic reconnecting** ([spec 004](specs/004-reconnecting/spec.md)). Keep drawing while the connection is down and send it once the tab rejoins. Today a dropped tab has to be reloaded.
+- **Automatic reconnecting** ([spec 004](specs/004-reconnecting/spec.md)). When the connection drops, the status shows "Reconnecting…" and you can keep drawing and erasing. Once the tab rejoins, it shows the room's current board and sends the changes the server had not received.
 
 ## Stack
 
