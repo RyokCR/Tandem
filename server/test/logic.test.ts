@@ -1,7 +1,14 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
+  addLength,
   allowUpdate,
+  encodeRuns,
+  MAX_LINE_LENGTH,
+  MAX_MARKS,
+  parseParts,
+  partsFit,
+  unionRuns,
   isStale,
   isValidRoomId,
   logAnswer,
@@ -165,31 +172,67 @@ describe("parseClientMessage, stroke messages (spec 002 FR-25)", () => {
   ])("rejects %s", (_, raw) => expect(parseClientMessage(raw)).toBeNull());
 });
 
-describe("parseClientMessage, erase messages (spec 003 FR-20, FR-29)", () => {
+describe("parseClientMessage, erase messages (spec 003 FR-20, FR-29; spec 005 FR-22)", () => {
   it("limits match the spec's numbers", () => {
     expect(MAX_ERASE_STROKES).toBe(10);
     expect(MAX_STROKE_ID).toBe(9007199254740991);
   });
 
+  // Spec 005 FR-22 changes spec 003's cases: `parts` is now required (same length as `strokes`),
+  // and an identity may repeat (the former "a duplicate" rejection is now accepted, below).
   it.each([
-    ['{"type":"erase","strokes":[3]}', { type: "erase", strokes: [3] }],
-    ['{"type":"erase","strokes":[0,1,2,3,4,5,6,7,8,9]}', { type: "erase", strokes: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] }],
-    ['{"type":"erase","strokes":[0]}', { type: "erase", strokes: [0] }],
-    ['{"type":"erase","strokes":[9007199254740991]}', { type: "erase", strokes: [9007199254740991] }],
-    ['{"type":"erase","strokes":[1.0]}', { type: "erase", strokes: [1] }],
-    ['{"strokes":[7,2],"type":"erase"}', { type: "erase", strokes: [7, 2] }],
+    ['{"type":"erase","strokes":[3],"parts":[""]}', { type: "erase", strokes: [3], parts: [""] }],
+    [
+      '{"type":"erase","strokes":[0,1,2,3,4,5,6,7,8,9],"parts":["","","","","","","","","",""]}',
+      { type: "erase", strokes: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], parts: ["", "", "", "", "", "", "", "", "", ""] },
+    ],
+    ['{"type":"erase","strokes":[0],"parts":[""]}', { type: "erase", strokes: [0], parts: [""] }],
+    ['{"type":"erase","strokes":[9007199254740991],"parts":[""]}', { type: "erase", strokes: [9007199254740991], parts: [""] }],
+    ['{"type":"erase","strokes":[1.0],"parts":[""]}', { type: "erase", strokes: [1], parts: [""] }],
+    ['{"parts":["",""],"strokes":[7,2],"type":"erase"}', { type: "erase", strokes: [7, 2], parts: ["", ""] }],
   ])("accepts %s", (raw, expected) => expect(parseClientMessage(raw)).toEqual(expected));
 
   it("accepts an erase of exactly 1024 bytes", () => {
-    const raw = '{"type":"erase","strokes":[1]}'.padEnd(1024, " ");
-    expect(parseClientMessage(raw)).toEqual({ type: "erase", strokes: [1] });
+    const raw = '{"type":"erase","strokes":[1],"parts":[""]}'.padEnd(1024, " ");
+    expect(parseClientMessage(raw)).toEqual({ type: "erase", strokes: [1], parts: [""] });
   });
 
-  const erase = (ids: string) => `{"type":"erase","strokes":${ids}}`;
+  // Spec 005 FR-22: removals of parts, several of one stroke, 1 to 10 in all.
   it.each([
-    ["0 identities", erase("[]")],
+    ["a repeated identity (was rejected as a duplicate, FR-22)", [4, 5, 4], ["", "", ""]],
+    ["one part", [3], ["0:g"]],
+    ["two parts of one stroke", [3, 3], ["0:g", "998:w"]],
+    ["a whole and a part of one stroke", [3, 3], ["5:B", ""]],
+    ["ten removals of one stroke", Array(10).fill(9), Array(10).fill("999:g")],
+    ["the longest entry", [0], [`0:${"_".repeat(167)}`]],
+    ["well-formed entries that fit no stroke (ignored by the room, FR-12)", [1, 2, 3], ["0:A", "999:_", "998:Ag"]],
+  ])("accepts %s", (_, strokes, parts) =>
+    expect(parseClientMessage(JSON.stringify({ type: "erase", strokes, parts }))).toEqual({ type: "erase", strokes, parts }),
+  );
+
+  it.each(cases.parts.wellFormed.map((c) => [c.entry] as const))("accepts the shared well-formed entry %j", (entry) =>
+    expect(parseClientMessage(JSON.stringify({ type: "erase", strokes: [1], parts: [entry] }))).toEqual({ type: "erase", strokes: [1], parts: [entry] }),
+  );
+
+  it.each(cases.parts.malformed.map((entry) => [entry] as const))("rejects the shared malformed entry %j", (entry) =>
+    expect(parseClientMessage(JSON.stringify({ type: "erase", strokes: [1, 2], parts: ["", entry] }))).toBeNull(),
+  );
+
+  it("rejects five longest removals plus one byte past 1024, accepts them at 1024 or under", () => {
+    const longest = `0:${"_".repeat(167)}`;
+    const raw = JSON.stringify({ type: "erase", strokes: [0, 1, 2, 3, 4], parts: Array(5).fill(longest) });
+    expect(new TextEncoder().encode(raw).length).toBeLessThanOrEqual(1024);
+    expect(parseClientMessage(raw)).not.toBeNull();
+    const six = JSON.stringify({ type: "erase", strokes: [0, 1, 2, 3, 4, 5], parts: Array(6).fill(longest) });
+    expect(new TextEncoder().encode(six).length).toBeGreaterThan(1024);
+    expect(parseClientMessage(six)).toBeNull();
+  });
+
+  const erase = (ids: string, parts?: string) =>
+    `{"type":"erase","strokes":${ids},"parts":${parts ?? JSON.stringify(Array.isArray(JSON.parse(ids)) ? JSON.parse(ids).map(() => "") : [""])}}`;
+  it.each([
+    ["0 identities", erase("[]", "[]")],
     ["11 identities", erase("[0,1,2,3,4,5,6,7,8,9,10]")],
-    ["a duplicate", erase("[4,5,4]")],
     ["-1", erase("[-1]")],
     ["1.5", erase("[1.5]")],
     ['"1"', erase('["1"]')],
@@ -198,13 +241,27 @@ describe("parseClientMessage, erase messages (spec 003 FR-20, FR-29)", () => {
     ["strokes null", erase("null")],
     ["not finite (1e999)", erase("[1e999]")],
     ["nested array", erase("[[1]]")],
-    ["extra key stroke", '{"type":"erase","strokes":[1],"stroke":1}'],
-    ["extra key points", '{"type":"erase","strokes":[1],"points":[1,2]}'],
-    ["missing strokes", '{"type":"erase"}'],
+    ["extra key stroke", '{"type":"erase","strokes":[1],"parts":[""],"stroke":1}'],
+    ["extra key points", '{"type":"erase","strokes":[1],"parts":[""],"points":[1,2]}'],
+    ["missing strokes", '{"type":"erase","parts":[""]}'],
+    ["missing strokes and parts", '{"type":"erase"}'],
     ["strokes not an array (number)", erase("1")],
     ["strokes not an array (object)", erase('{"0":1}')],
     ["1025 bytes", erase("[1]").padEnd(1025, " ")],
     ["strokes on another type", '{"type":"end","strokes":[1]}'],
+    ["parts on another type", '{"type":"end","parts":[""]}'],
+    // Spec 005 FR-22: a spec 003 erase (no parts) is now malformed.
+    ["missing parts (spec 003's erase, FR-22)", '{"type":"erase","strokes":[1]}'],
+    ["parts null", erase("[1]", "null")],
+    ["parts not an array", erase("[1]", '""')],
+    ["parts shorter than strokes", erase("[1,2]", '[""]')],
+    ["parts longer than strokes", erase("[1]", '["",""]')],
+    ["parts empty, strokes not", erase("[1]", "[]")],
+    ["a part not a string (number)", erase("[1]", "[0]")],
+    ["a part not a string (null)", erase("[1]", "[null]")],
+    ["a part not a string (array)", erase("[1]", '[["0:g"]]')],
+    ["one bad entry among good ones", erase("[1,2,3]", '["0:g","","01:g"]')],
+    ["11 parts of one stroke", erase(JSON.stringify(Array(11).fill(1)), JSON.stringify(Array(11).fill("0:g")))],
   ])("rejects %s", (_, raw) => expect(parseClientMessage(raw)).toBeNull());
 });
 
@@ -251,6 +308,54 @@ describe("strokeDecision (spec 002 FR-25, FR-26)", () => {
   it("points and end are never refused at 500 strokes", () => {
     expect(strokeDecision({ drawingPoints: 3, strokes: 500 }, pts(1))).toBe("accept");
     expect(strokeDecision({ drawingPoints: 3, strokes: 500 }, end)).toBe("accept");
+  });
+});
+
+describe("strokeDecision with the line length (spec 005 FR-31, D3)", () => {
+  const pts = (...points: number[]) => ({ type: "points", points }) as const;
+  const drawing = (drawingLength: number, x: number, y: number, drawingPoints = 1) => ({
+    drawingPoints,
+    drawingLength,
+    drawingLast: [x, y] as [number, number],
+    strokes: 1,
+  });
+
+  it("accepts points that bring the line to exactly 10,000 px, discards past it", () => {
+    expect(strokeDecision(drawing(0, 0, 0), pts(6000, 8000))).toBe("accept");
+    expect(strokeDecision(drawing(0, 0, 0), pts(3000, 4000, 6000, 8000))).toBe("accept");
+    expect(strokeDecision(drawing(0, 0, 0), pts(10000.1, 0))).toBe("discard");
+    expect(strokeDecision(drawing(0, 0, 0), pts(6000, 8000.1))).toBe("discard");
+  });
+
+  it("adds from the stroke's running length and its last point", () => {
+    expect(strokeDecision(drawing(5, 3, 4, 2), pts(6000, 8000))).toBe("accept"); // 5 + 9995
+    expect(strokeDecision(drawing(5.1, 3, 4, 2), pts(6000, 8000))).toBe("discard");
+    expect(strokeDecision(drawing(10_000, 7, 7, 2), pts(7, 7))).toBe("accept"); // a repeated point adds 0
+    expect(strokeDecision(drawing(10_000, 7, 7, 2), pts(7, 7.1))).toBe("discard");
+    expect(strokeDecision(drawing(9_999.9, 0, 0, 2), pts(0.1, 0))).toBe("accept");
+  });
+
+  it("each shared lineLength case sent as start + points in any split: accepted iff ≤ 10,000 (the tab's own sum)", () => {
+    for (const { points: p, length } of cases.lineLength) {
+      if (p.length < 4) continue;
+      for (let cut = 4; cut <= p.length; cut += 2) {
+        // The first points message carries points 2..cut/2, then the rest are sent and checked.
+        const first = addLength(0, p[0], p[1], p.slice(2, cut));
+        const firstOk = strokeDecision(drawing(0, p[0], p[1]), pts(...p.slice(2, cut)));
+        if (cut === p.length) {
+          expect(firstOk, `whole at ${cut}`).toBe(length <= MAX_LINE_LENGTH ? "accept" : "discard");
+        } else if (first <= MAX_LINE_LENGTH) {
+          const d = strokeDecision(drawing(first, p[cut - 2], p[cut - 1], cut / 2), pts(...p.slice(cut)));
+          expect(d, `split at ${cut}`).toBe(length <= MAX_LINE_LENGTH ? "accept" : "discard");
+        }
+      }
+    }
+  });
+
+  it("the 500-point rule and the end are unchanged: an end is never discarded for length", () => {
+    expect(strokeDecision(drawing(10_000, 0, 0, 500), pts(0, 0))).toBe("discard");
+    expect(strokeDecision(drawing(10_000, 0, 0, 2), { type: "end" })).toBe("accept");
+    expect(strokeDecision({ ...drawing(0, 0, 0), drawingPoints: null }, pts(1, 1))).toBe("discard");
   });
 });
 
@@ -320,27 +425,63 @@ describe("isStale (FR-15, FR-25)", () => {
   });
 });
 
-describe("parseJoin (spec 004 FR-22, P10; plan D1)", () => {
+describe("parseJoin (spec 004 FR-22, P10; plan D1; spec 005 FR-32, plan D7)", () => {
   const key = "ABCDEFGHIJKLMNOPQRSTUV";
-  const q = (tab: string, conn: string, seen: string) => `?tab=${tab}&conn=${conn}&seen=${seen}`;
+  // Spec 005: every join states its version as v (spec 004's cases below gain it).
+  const q = (tab: string, conn: string, seen: string, v = "dev") => `?tab=${tab}&conn=${conn}&seen=${seen}&v=${v}`;
 
-  it("a join with no query is keyless", () => expect(parseJoin("")).toEqual({ tab: null }));
+  it("a keyless join is exactly ?v=<version>", () => {
+    expect(parseJoin("?v=dev")).toEqual({ tab: null, v: "dev" });
+    expect(parseJoin("?v=123456789-1")).toEqual({ tab: null, v: "123456789-1" });
+  });
 
   it.each([
-    [q(key, "0", "0"), { tab: key, conn: 0, seen: 0 }],
-    [q(key, "9007199254740991", "9007199254740991"), { tab: key, conn: 9007199254740991, seen: 9007199254740991 }],
-    [q(key, "12", "3"), { tab: key, conn: 12, seen: 3 }],
-    [`?seen=3&conn=12&tab=${key}`, { tab: key, conn: 12, seen: 3 }],
+    [q(key, "0", "0"), { tab: key, conn: 0, seen: 0, v: "dev" }],
+    [q(key, "9007199254740991", "9007199254740991"), { tab: key, conn: 9007199254740991, seen: 9007199254740991, v: "dev" }],
+    [q(key, "12", "3"), { tab: key, conn: 12, seen: 3, v: "dev" }],
+    [`?seen=3&v=x&conn=12&tab=${key}`, { tab: key, conn: 12, seen: 3, v: "x" }],
+    [`?v=x&seen=3&conn=12&tab=${key}`, { tab: key, conn: 12, seen: 3, v: "x" }],
   ])("accepts %s", (search, expected) => expect(parseJoin(search)).toEqual(expected));
 
+  const v64 = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
+  it("accepts a v of 1 to 64 characters of A-Z a-z 0-9 - _", () => {
+    expect(v64).toHaveLength(64);
+    for (const v of ["a", "-", "_", "0", v64]) {
+      expect(parseJoin(`?v=${v}`), v).toEqual({ tab: null, v });
+      expect(parseJoin(q(key, "1", "2", v)), v).toEqual({ tab: key, conn: 1, seen: 2, v });
+    }
+  });
+
   it.each(fixture.valid)("accepts the valid room ID %j as a key", (id) =>
-    expect(parseJoin(q(id, "0", "0"))).toEqual({ tab: id, conn: 0, seen: 0 }),
+    expect(parseJoin(q(id, "0", "0"))).toEqual({ tab: id, conn: 0, seen: 0, v: "dev" }),
   );
 
+  // Spec 005 FR-32: a join without v (spec 001-003's empty query and spec 004's keyed query,
+  // both accepted before) is now refused.
   it.each([
-    ["missing tab", "?conn=0&seen=0"],
-    ["missing conn", `?tab=${key}&seen=0`],
-    ["missing seen", `?tab=${key}&conn=0`],
+    ["no query (spec 001-003's keyless join)", ""],
+    ["spec 004's keyed query without v", `?tab=${key}&conn=0&seen=0`],
+    ["v empty (keyless)", "?v="],
+    ["v empty (keyed)", q(key, "0", "0", "")],
+    ["v of 65 characters (keyless)", `?v=${v64}a`],
+    ["v of 65 characters (keyed)", q(key, "0", "0", `${v64}a`)],
+    ["v with a bad character (.)", "?v=1.0"],
+    ["v with a bad character (keyed, +)", q(key, "0", "0", "a+b")],
+    ["v percent-encoded", "?v=%41"],
+    ["v repeated (keyless)", "?v=dev&v=dev"],
+    ["v repeated (keyed)", `${q(key, "0", "0")}&v=dev`],
+    ["v without =", "?v"],
+    ["v with a second =", "?v=a=b"],
+    ["keyless v and an extra key", "?v=dev&x=1"],
+    ["v with tab only", `?tab=${key}&v=dev`],
+    ["v with tab and conn only", `?tab=${key}&conn=0&v=dev`],
+    ["v with conn and seen only", "?conn=0&seen=0&v=dev"],
+  ])("rejects %s", (_, search) => expect(parseJoin(search)).toBeNull());
+
+  it.each([
+    ["missing tab", "?conn=0&seen=0&v=dev"],
+    ["missing conn", `?tab=${key}&seen=0&v=dev`],
+    ["missing seen", `?tab=${key}&conn=0&v=dev`],
     ["extra key", `${q(key, "0", "0")}&x=1`],
     ["repeated tab", `${q(key, "0", "0")}&tab=${key}`],
     ["repeated conn", `${q(key, "0", "0")}&conn=0`],
@@ -363,7 +504,7 @@ describe("parseJoin (spec 004 FR-22, P10; plan D1)", () => {
     ["empty tab", q("", "0", "0")],
     ["empty conn", q(key, "", "0")],
     ["empty seen", q(key, "0", "")],
-    ["key without =", `?tab&conn=0&seen=0`],
+    ["key without =", `?tab&conn=0&seen=0&v=dev`],
     ["value with a second =", q(key, "0=0", "0")],
     ["empty pair", `${q(key, "0", "0")}&`],
     ["no ?", "&" + q(key, "0", "0").slice(1)],
@@ -422,5 +563,175 @@ describe("answer log (spec 004 FR-13, FR-23; plan D4)", () => {
     expect(replayFrom(log(2, [10, null, 12, 13]), 6)).toEqual([]);
     expect(replayFrom(log(2, [10, null, 12, 13]), 1000)).toEqual([]);
     expect(replayFrom(log(0, []), 0)).toEqual([]);
+  });
+});
+
+// Spec 005 (plan D1 to D3): line length, the parts codec and unions of runs, checked against
+// protocol/cases.json, which test/stretches_test.dart runs too. The `minus` cases are Dart's
+// (minusRuns, plan "Pure functions"); the server has no difference.
+type Cases = {
+  lineLength: { points: number[]; length: number }[];
+  parts: {
+    wellFormed: ({ entry: string; whole: true } | { entry: string; runs: number[]; fits: boolean })[];
+    malformed: string[];
+  };
+  encode: { runs: number[]; entry: string }[];
+  union: { a: number[]; b: number[]; union: number[] }[];
+};
+const cases: Cases = JSON.parse(readFileSync("protocol/cases.json", "utf8"));
+
+// Runs as the plan defines them: sorted pairs i < j, no two overlapping or meeting.
+const isCanonical = (r: number[]) =>
+  r.length % 2 === 0 && r.every((m, k) => Number.isInteger(m) && (k === 0 || m > r[k - 1]));
+
+// Seeded, so a failure repeats (P9).
+function rng(seed: number) {
+  let s = seed >>> 0;
+  return () => {
+    s = (s * 1664525 + 1013904223) >>> 0;
+    return s / 2 ** 32;
+  };
+}
+
+describe("spec 005 constants", () => {
+  it("MAX_LINE_LENGTH is 10,000 px (FR-31) and MAX_MARKS 1000 (Definitions: cut marks)", () => {
+    expect(MAX_LINE_LENGTH).toBe(10_000);
+    expect(MAX_MARKS).toBe(1000);
+  });
+});
+
+describe("addLength (protocol/cases.json lineLength; FR-31, D3)", () => {
+  it.each(cases.lineLength.map((c) => [c.points.length / 2, c.length, c] as const))(
+    "%i points: %d",
+    (_n, length, c) => {
+      const p = c.points;
+      expect(Object.is(addLength(0, p[0], p[1], p.slice(2)), length)).toBe(true);
+    },
+  );
+
+  it("a running total over messages gives the same bits as one call (the server adds per points message)", () => {
+    for (const { points: p, length } of cases.lineLength) {
+      for (let cut = 2; cut < p.length; cut += 2) {
+        const first = addLength(0, p[0], p[1], p.slice(2, cut));
+        const total = addLength(first, p[cut - 2], p[cut - 1], p.slice(cut));
+        expect(Object.is(total, length), `split at ${cut}`).toBe(true);
+      }
+    }
+  });
+
+  it("the shared cases include exactly 10,000 (accepted) and 10,000.1 (past the cap)", () => {
+    const lengths = cases.lineLength.map((c) => c.length);
+    expect(lengths).toContain(MAX_LINE_LENGTH);
+    expect(lengths.filter((l) => l > MAX_LINE_LENGTH)).toEqual([10_000.1]);
+  });
+
+  it("adds to the given total and starts from the given last point", () => {
+    expect(addLength(7, 1, 1, [4, 5])).toBe(12);
+    expect(addLength(7, 1, 1, [])).toBe(7);
+  });
+
+  it("uses sqrt(dx*dx + dy*dy), never hypot (D3)", () => {
+    // Fails if the formula changes: these differ between the two in V8.
+    const r = rng(5);
+    let differs = false;
+    for (let i = 0; i < 2000 && !differs; i++) {
+      const p = [0, 0, Math.round(r() * 1e5) / 10, Math.round(r() * 1e5) / 10];
+      const viaSqrt = Math.sqrt(p[2] * p[2] + p[3] * p[3]);
+      expect(addLength(0, 0, 0, p.slice(2))).toBe(viaSqrt);
+      differs = viaSqrt !== Math.hypot(p[2], p[3]);
+    }
+    expect(differs, "no point found where hypot differs; the check above proves nothing").toBe(true);
+  });
+});
+
+describe("parseParts and partsFit (protocol/cases.json parts; FR-12, FR-22)", () => {
+  it.each(cases.parts.wellFormed.map((c) => [c.entry.length > 24 ? c.entry.slice(0, 24) + "…" : c.entry, c] as const))(
+    "well-formed %j",
+    (_label, c) => {
+      if ("whole" in c) {
+        expect(parseParts(c.entry)).toEqual({ whole: true });
+        return;
+      }
+      expect(parseParts(c.entry)).toEqual({ runs: c.runs });
+      expect(partsFit(c.runs, 1)).toBe(c.fits);
+      expect(partsFit(c.runs, MAX_LINE_LENGTH)).toBe(c.fits);
+      expect(partsFit(c.runs, 0), "a stroke whose line length is 0").toBe(false);
+    },
+  );
+
+  it.each(cases.parts.malformed.map((e) => [e.length > 24 ? e.slice(0, 24) + "…" : e, e] as const))(
+    "malformed %j",
+    (_label, e) => expect(parseParts(e)).toBeNull(),
+  );
+
+  it("the longest well-formed entry is 169 characters (Protocol, Sizes)", () => {
+    expect(parseParts("0:" + "_".repeat(167))).not.toBeNull();
+    expect(parseParts("999:" + "_".repeat(167))).not.toBeNull();
+    expect(parseParts("0:" + "_".repeat(168))).toBeNull();
+  });
+});
+
+describe("encodeRuns (protocol/cases.json encode; FR-10, canonical entries)", () => {
+  it.each(cases.encode.map((c) => [c.runs.join(","), c] as const))("[%s]", (_label, c) => {
+    expect(encodeRuns(c.runs)).toBe(c.entry);
+    expect(parseParts(c.entry)).toEqual({ runs: c.runs });
+    expect(partsFit(c.runs, 1)).toBe(true);
+  });
+
+  it("round-trips random runs within the 1000 marks, at most 169 characters", () => {
+    const r = rng(11);
+    for (let i = 0; i < 500; i++) {
+      const marks = [...new Set(Array.from({ length: 2 + 2 * Math.floor(r() * 20) }, () => Math.floor(r() * 1001)))]
+        .sort((x, y) => x - y);
+      if (marks.length % 2 === 1) marks.pop();
+      if (marks.length === 0) continue;
+      const entry = encodeRuns(marks);
+      expect(entry.length).toBeLessThanOrEqual(169);
+      expect(parseParts(entry), entry).toEqual({ runs: marks });
+      expect(entry.slice(entry.indexOf(":") + 1)[0]).not.toBe("A"); // canonical: s is the first erased stretch
+      expect(entry.endsWith("A")).toBe(false); // canonical: the last character holds the last one
+    }
+  });
+});
+
+describe("unionRuns (protocol/cases.json union; FR-9, FR-23, P3)", () => {
+  it.each(cases.union.map((c) => [JSON.stringify(c.a), JSON.stringify(c.b), c] as const))(
+    "%s ∪ %s",
+    (_a, _b, c) => {
+      expect(unionRuns(c.a, c.b)).toEqual(c.union);
+      expect(unionRuns(c.b, c.a)).toEqual(c.union);
+      expect(unionRuns(unionRuns(c.a, c.b), c.b)).toEqual(c.union);
+      expect(unionRuns(unionRuns(c.a, c.b), c.a)).toEqual(c.union);
+      expect(unionRuns(c.union, c.union)).toEqual(c.union);
+    },
+  );
+
+  it("does not change its arguments", () => {
+    const a = [0, 2], b = [1, 5];
+    unionRuns(a, b);
+    expect(a).toEqual([0, 2]);
+    expect(b).toEqual([1, 5]);
+  });
+
+  it("gives the same canonical runs whatever order removals are combined in, and when repeated", () => {
+    const r = rng(23);
+    for (let t = 0; t < 300; t++) {
+      const removals = Array.from({ length: 1 + Math.floor(r() * 8) }, () => {
+        const i = Math.floor(r() * 1000);
+        return [i, i + 1 + Math.floor(r() * Math.min(30, 1000 - i))];
+      });
+      const fold = (rs: number[][]) => rs.reduce((acc, x) => unionRuns(acc, x), [] as number[]);
+      const expected = fold(removals);
+      expect(isCanonical(expected)).toBe(true);
+      const shuffled = [...removals, ...removals].sort(() => r() - 0.5);
+      expect(fold(shuffled)).toEqual(expected);
+      // Every stretch erased by some removal is erased in the union, and no other.
+      for (let s = 0; s < 1000; s++) {
+        const inSome = removals.some(([i, j]) => i <= s && s < j);
+        let inUnion = false;
+        for (let k = 0; k < expected.length; k += 2) if (expected[k] <= s && s < expected[k + 1]) inUnion = true;
+        expect(inUnion, `stretch ${s}`).toBe(inSome);
+      }
+    }
   });
 });

@@ -9,6 +9,10 @@
 // FR-17 (showing received points) is the client's: measured by measure.mjs (002 NFR-1).
 // Spec 003 (003 plan D10): the server's erase FRs in fresh rooms, printed `003 FR-x`.
 // Spec 004 (004 plan D11): keyed joins `?tab=&conn=&seen=` in fresh rooms, printed `004 FR-x`.
+// Spec 005 (005 plan D11): every join states the server's version as v: `--version <v>` (the deploy
+// workflow), else learned from the server's answer to a join stating another (local runs). Every
+// erase carries parts, "" for a whole stroke (005 FR-22).
+//   node tools/check-deployed.mjs http://localhost:8787 [--version <v>]
 import { randomBytes } from "node:crypto";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
@@ -21,9 +25,16 @@ const SHOWN_CHARS = 120;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const newRoomId = () => randomBytes(16).toString("base64url"); // 22 well-formed characters
 
+// Spec 005: the version every join states (main sets it before the first check).
+let VERSION = null;
+const withV = (url, v = VERSION) => `${url}${url.includes("?") ? "&" : "?"}v=${v}`;
+// Spec 005 FR-22: whole removals, "" for each identity.
+const erase = (...strokes) => ({ type: "erase", strokes, parts: strokes.map(() => "") });
+
 // A socket that records every message except `ping`, which it answers with `pong`.
-async function connect(url) {
-  const ws = new WebSocket(url);
+// The join states VERSION (spec 005), or `v` when given.
+async function connect(url, v = VERSION) {
+  const ws = new WebSocket(withV(url, v));
   ws.binaryType = "arraybuffer";
   const c = { ws, got: [], closed: false, count: 0, last: [] }; // count, last: not emptied with `got`
   ws.onmessage = (e) => {
@@ -83,10 +94,23 @@ const assert = (ok, msg) => {
 };
 const show = (v) => JSON.stringify(v);
 
-async function main(base) {
+// Spec 005 D11: the server's version, from its first answer to a join in a fresh room stating a
+// version no deploy has (run ids are digits): outdated names the server's, and a welcome would too.
+async function learnVersion(roomUrl) {
+  const c = await connect(roomUrl(newRoomId()), "check-deployed-probe");
+  await c.until(() => c.got.length > 0, "outdated");
+  c.ws.close(1000);
+  const [m] = c.got;
+  if ((m.type !== "outdated" && m.type !== "welcome") || typeof m.version !== "string") throw new Error(`the version probe got ${JSON.stringify(m)}`);
+  return m.version;
+}
+
+async function main(base, version) {
   const ws = new URL(base);
   ws.protocol = ws.protocol === "https:" ? "wss:" : "ws:";
   const roomUrl = (id) => new URL(`/ws/${id}`, ws).href;
+  VERSION = version ?? (await learnVersion(roomUrl));
+  console.log(`version ${VERSION}${version ? "" : " (learned from the server)"}`);
   const id = newRoomId();
   const url = roomUrl(id);
   console.log(`check-deployed ${url}`);
@@ -464,8 +488,8 @@ async function erases(roomUrl) {
       [b, [{ type: "start", stroke: 0, color: 3, width: 4, points: [100, 100] }, { type: "end", stroke: 0 }]],
     ]);
     drain([a, b]);
-    b.send({ type: "erase", strokes: [0] });
-    await expectGot([[a, [{ type: "erase", strokes: [0] }]], [b, []]]);
+    b.send(erase(0));
+    await expectGot([[a, [erase(0)]], [b, []]]);
     const c = await join(url);
     await expectGot([[c, []]]);
     await closeAll([a, b, c]);
@@ -481,7 +505,7 @@ async function erases(roomUrl) {
     await b.until(() => b.got.length >= 2, "start and end");
     await a.until(() => a.got.length >= 1, "accepted");
     drain([a, b]);
-    b.send({ type: "erase", strokes: [0] });
+    b.send(erase(0));
     await a.until(() => a.got.length >= 1, "erase");
     const c = await join(url);
     await sleep(QUIET_MS);
@@ -506,8 +530,8 @@ async function erases(roomUrl) {
     await b.until(() => b.got.some((m) => m.type === "accepted" && m.stroke === 1), "b's accepted");
     await a.until(() => a.got.some((m) => m.type === "start" && m.stroke === 1), "b's start");
     drain([a, b]);
-    b.send({ type: "erase", strokes: [0, 1, 500, 9007199254740991] }); // present, in progress, never given
-    await expectGot([[a, [{ type: "erase", strokes: [0] }]], [b, []]]);
+    b.send(erase(0, 1, 500, 9007199254740991)); // present, in progress, never given
+    await expectGot([[a, [erase(0)]], [b, []]]);
     assert(!b.closed && b.ws.readyState === WebSocket.OPEN, "the eraser's connection was closed");
     const c = await join(url);
     await expectGot([[c, [{ type: "start", stroke: 1, color: 5, width: 2, points: [200, 200] }]]]);
@@ -523,17 +547,17 @@ async function erases(roomUrl) {
       "not json",
       "[]",
       '{"type":"erase"}',
-      '{"type":"erase","strokes":[]}',
-      '{"type":"erase","strokes":[0,0]}',
-      '{"type":"erase","strokes":[-1]}',
-      '{"type":"erase","strokes":[1.5]}',
-      '{"type":"erase","strokes":["1"]}',
-      '{"type":"erase","strokes":[9007199254740992]}',
-      '{"type":"erase","strokes":[null]}',
-      '{"type":"erase","strokes":[0],"stroke":0}',
-      '{"type":"erase","strokes":[0,1,2,3,4,5,6,7,8,9,10]}',
-      '{"type":"erase","strokes":0}',
-      '{"type":"erase","strokes":[0]}' + " ".repeat(1100), // valid JSON, over 1024 bytes
+      '{"type":"erase","strokes":[],"parts":[]}',
+      '{"type":"erase","strokes":[0]}', // spec 005 FR-22: no parts
+      '{"type":"erase","strokes":[-1],"parts":[""]}',
+      '{"type":"erase","strokes":[1.5],"parts":[""]}',
+      '{"type":"erase","strokes":["1"],"parts":[""]}',
+      '{"type":"erase","strokes":[9007199254740992],"parts":[""]}',
+      '{"type":"erase","strokes":[null],"parts":[""]}',
+      '{"type":"erase","strokes":[0],"parts":[""],"stroke":0}',
+      '{"type":"erase","strokes":[0,1,2,3,4,5,6,7,8,9,10],"parts":["","","","","","","","","","",""]}',
+      '{"type":"erase","strokes":0,"parts":[""]}',
+      '{"type":"erase","strokes":[0],"parts":[""]}' + " ".repeat(1100), // valid JSON, over 1024 bytes
     ];
     for (const m of bad) a.send(m);
     a.ws.send(new Uint8Array([123, 125]));
@@ -548,10 +572,10 @@ async function erases(roomUrl) {
       [b, [{ type: "start", stroke: 0, color: 2, width: 2, points: [50, 50] }, { type: "end", stroke: 0 }]],
     ]);
     drain([a, b]);
-    a.send({ type: "erase", strokes: [0] });
-    await expectGot([[a, []], [b, [{ type: "erase", strokes: [0] }]]]);
+    a.send(erase(0));
+    await expectGot([[a, []], [b, [erase(0)]]]);
     await closeAll([a, b]);
-    return `${bad.length + 1} invalid erase messages (malformed, empty, duplicate, out of range, extra keys, 11 identities, over 1024 bytes, binary) were discarded with nothing sent back and the sender open; its next valid erase reached the other`;
+    return `${bad.length + 1} invalid erase messages (malformed, empty, without parts, out of range, extra keys, 11 identities, over 1024 bytes, binary) were discarded with nothing sent back and the sender open; its next valid erase reached the other`;
   });
 
   await check("003 FR-21", async () => {
@@ -566,9 +590,9 @@ async function erases(roomUrl) {
     ]);
     drain([a, b]);
     await sleep(1100); // the rate window slides past the start and end
-    for (let i = 0; i < 30; i++) a.send({ type: "erase", strokes: [1000 + i] }); // accepted, remove nothing
+    for (let i = 0; i < 30; i++) a.send(erase(1000 + i)); // accepted, remove nothing
     await sleep(200);
-    a.send({ type: "erase", strokes: [0] }); // the 31st within 1 s: rejected, not applied
+    a.send(erase(0)); // the 31st within 1 s: rejected, not applied
     await a.until(() => a.closed, "the sender's connection to be closed");
     await sleep(QUIET_MS);
     const want = [{ type: "hide", color: a.color }];
@@ -588,7 +612,7 @@ async function erases(roomUrl) {
     await a.until(() => a.got.some((m) => m.type === "accepted" && m.stroke === 0), "accepted 0");
     await b.until(() => b.got.some((m) => m.type === "end" && m.stroke === 0), "end 0"); // else b's erase may meet it in progress
     drain([a, b]);
-    b.send({ type: "erase", strokes: [0] });
+    b.send(erase(0));
     await a.until(() => a.got.length >= 1, "erase 0");
     drain([a, b]);
     a.send(start(1, 4, 20, 20));
@@ -598,7 +622,7 @@ async function erases(roomUrl) {
     assert(next === 1, `the next stroke got identity ${next}, expected 1 (0 was erased and must not be reused)`);
     await b.until(() => b.got.some((m) => m.type === "end" && m.stroke === 1), "end 1"); // the joiner below expects it finished
     drain([a, b]);
-    b.send({ type: "erase", strokes: [0] }); // already erased: removes nothing, never another stroke
+    b.send(erase(0)); // already erased: removes nothing, never another stroke
     await sleep(QUIET_MS);
     assert(isDeepStrictEqual(a.got, []), `the repeated erase was applied: ${show(a.got)}`);
     assert(!b.closed && b.ws.readyState === WebSocket.OPEN, "the eraser's connection was closed");
@@ -635,8 +659,8 @@ async function erases(roomUrl) {
     a.send(start(1, 4, 1, 1));
     await expectGot([[a, [{ type: "refused" }]], ...others(a, ps).map((p) => [p, []])]);
     drain(ps);
-    b.send({ type: "erase", strokes: [0] });
-    const gone = [{ type: "erase", strokes: [0] }];
+    b.send(erase(0));
+    const gone = [erase(0)];
     await expectGot([...others(b, ps).map((p) => [p, gone]), [b, []]]);
     drain(ps);
     a.send(start(1, 4, 2, 2));
@@ -804,9 +828,9 @@ async function reconnects(roomUrl) {
       `?tab=${tab}&conn=&seen=0`,
     ];
     const statuses = [];
-    for (const q of bad) statuses.push(await upgradeStatus(roomUrl(id) + q));
+    for (const q of bad) statuses.push(await upgradeStatus(withV(roomUrl(id) + q))); // spec 005: with v, so only spec 004's rule refuses them
     assert(statuses.every((s) => s === 400), `statuses ${show(statuses)}`);
-    const good = await upgradeStatus(keyed(roomUrl(id), tab, 9007199254740991, 9007199254740991));
+    const good = await upgradeStatus(withV(keyed(roomUrl(id), tab, 9007199254740991, 9007199254740991)));
     assert(good === 101, `a well-formed keyed join got ${good}`);
     return `${bad.length} malformed or partial join queries got HTTP 400; a well-formed one (conn and seen 9007199254740991) was upgraded (101)`;
   });
@@ -836,9 +860,12 @@ function upgradeStatus(wsUrl) {
   });
 }
 
-if (!process.argv[2]) {
-  console.error("usage: node tools/check-deployed.mjs <base URL>");
+const args = process.argv.slice(2);
+const versionAt = args.indexOf("--version");
+const version = versionAt >= 0 ? args.splice(versionAt, 2)[1] : undefined;
+if (args.length !== 1 || (versionAt >= 0 && !version)) {
+  console.error("usage: node tools/check-deployed.mjs <base URL> [--version <v>]");
   process.exit(2);
 }
-await main(process.argv[2]);
+await main(args[0], version);
 process.exit(failed ? 1 : 0);

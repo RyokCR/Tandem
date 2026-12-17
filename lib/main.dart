@@ -61,11 +61,12 @@ void main() {
   final tab = newRoomId(Random.secure());
   // One socket per join attempt (spec 004 D8), a keyed join: the attempt's
   // number and the answers received since page load (P7: the schema's join
-  // query).
+  // query). Spec 005: v states the tab's version, "dev" until T8 compiles
+  // it in (plan D7).
   StreamChannel<dynamic> connect(int conn, int seen) {
     final channel = WebSocketChannel.connect(
       Uri.parse(
-        '$scheme://${location.host}/ws/$id?tab=$tab&conn=$conn&seen=$seen',
+        '$scheme://${location.host}/ws/$id?tab=$tab&conn=$conn&seen=$seen&v=dev',
       ),
     );
     return measure ? _timed(channel) : channel;

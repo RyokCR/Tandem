@@ -184,8 +184,10 @@ StrokeOutbox lostConnection(StrokeOutbox o) => (
 /// Q29, Q31).
 bool hasUnsent(StrokeOutbox o) => o.queue.isNotEmpty || o.held.isNotEmpty;
 
+/// A whole removal: spec 005 FR-22 requires `parts`, and `""` is the whole
+/// stroke (non-empty, so RoomClient's encoding keeps it).
 Message _erase(int number) =>
-    Message(type: MessageType.ERASE, strokes: [number]);
+    Message(type: MessageType.ERASE, strokes: [number], parts: const ['']);
 
 /// The next send (003 plan: Algorithm, outbox; 002 FR-15, FR-16; 003 FR-12,
 /// FR-13, FR-30, FR-32): [OutboxStep.expired] once a held removal's stroke
@@ -244,7 +246,13 @@ OutboxStep nextStrokeSend(StrokeOutbox o, int nowMs) {
       taken.add(i);
     }
     send = erase
-        ? Message(type: type, strokes: [for (final n in merged) n as int])
+        ? Message(
+            type: type,
+            strokes: [for (final n in merged) n as int],
+            parts: [
+              for (final i in taken.toList()..sort()) ...?q[i].message.parts,
+            ],
+          )
         : Message(type: type, points: [for (final p in merged) p as double]);
   }
   final rest = [

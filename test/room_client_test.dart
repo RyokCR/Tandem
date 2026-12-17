@@ -42,7 +42,10 @@ String cStart(num x, num y, {int color = 2, double width = 4}) =>
 String cPoints(List<num> p) =>
     '{"points":[${p.map((v) => v.toDouble()).join(',')}],"type":"points"}';
 const cEnd = '{"type":"end"}';
-String cErase(List<int> ns) => '{"strokes":[${ns.join(',')}],"type":"erase"}';
+// Spec 005 FR-22: a whole removal per identity, "" in parts.
+String cErase(List<int> ns) =>
+    '{"parts":[${ns.map((_) => '""').join(',')}],'
+    '"strokes":[${ns.join(',')}],"type":"erase"}';
 
 /// Strokes as comparable values: [number, local, color, width, points, done].
 List<List<Object?>> view(Board b) => [
@@ -1096,7 +1099,7 @@ void main() {
     });
 
     test('an erase press removes the stroke at once and the wire gets exactly '
-        '{"strokes":[n],"type":"erase"}; a press on empty area sends nothing '
+        '{"parts":[""],"strokes":[n],"type":"erase"}; a press on empty area sends nothing '
         '(FR-7, FR-8, FR-12, FR-14)', () {
       fakeAsync((async) {
         final h = twoStrokes(async)..client.toggleEraser();
@@ -1118,14 +1121,14 @@ void main() {
           ],
         ]);
         async.flushMicrotasks();
-        expect(h.sent, [(1000, '{"strokes":[0],"type":"erase"}')]);
+        expect(h.sent, [(1000, '{"parts":[""],"strokes":[0],"type":"erase"}')]);
         h.elapseMs(10);
         h.client.strokeMove(const Offset(100, 101));
         expect(h.board.strokes, isEmpty);
         h.client.strokeUp(const Offset(100, 101));
         expect(h.board.erase, isNull);
         h.elapseMs(1000);
-        expect(h.sent.last, (1050, '{"strokes":[1],"type":"erase"}'));
+        expect(h.sent.last, (1050, '{"parts":[""],"strokes":[1],"type":"erase"}'));
         expect(h.sent, hasLength(2));
       });
     });
@@ -1151,7 +1154,7 @@ void main() {
         h.receive(sAccepted(7));
         h.elapseMs(1000);
         expect(h.sent.sublist(2), [
-          (3000, '{"strokes":[7],"type":"erase"}'),
+          (3000, '{"parts":[""],"strokes":[7],"type":"erase"}'),
           (3050, '{"color":2,"points":[30.0,30.0],"type":"start","width":4.0}'),
           (3100, '{"type":"end"}'),
         ]);
@@ -1178,7 +1181,7 @@ void main() {
         expect(h.sent, [
           (0, '{"color":2,"points":[1.0,1.0],"type":"start","width":4.0}'),
           (50, '{"type":"end"}'),
-          (100, '{"strokes":[0],"type":"erase"}'),
+          (100, '{"parts":[""],"strokes":[0],"type":"erase"}'),
         ]);
       });
     });
@@ -1231,7 +1234,7 @@ void main() {
         expect(h.sentMessages, [
           '{"color":2,"points":[1.0,1.0],"type":"start","width":4.0}',
           '{"type":"end"}',
-          '{"strokes":[7],"type":"erase"}',
+          '{"parts":[""],"strokes":[7],"type":"erase"}',
         ]);
       });
     });
@@ -1303,7 +1306,7 @@ void main() {
         h.client.strokeUp(const Offset(100, 100));
         expect(h.board.erase, isNull);
         h.elapseMs(60000);
-        expect(h.sentMessages, ['{"strokes":[0],"type":"erase"}']);
+        expect(h.sentMessages, ['{"parts":[""],"strokes":[0],"type":"erase"}']);
       });
     });
   });

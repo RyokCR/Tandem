@@ -1,6 +1,7 @@
 import { env, exports } from "cloudflare:workers";
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
+import { encodeRuns } from "../src/logic";
 import type { Message } from "../src/protocol";
 
 const newId = () => crypto.randomUUID().replaceAll("-", "").slice(0, 22);
@@ -9,19 +10,32 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 type Client = Awaited<ReturnType<typeof connect>>;
 
-// A test-side WebSocket that records every message it receives. `query`: spec 004's join query.
-async function connect(roomId: string, query = "") {
-  const res = await exports.default.fetch(`http://example.com/ws/${roomId}${query}`, {
+// The server's version in tests (wrangler.jsonc vars).
+const VERSION = "dev";
+// Spec 005: every join states the version as v, after spec 004's keys if any.
+const withV = (query: string, v = VERSION) => (query === "" ? `?v=${v}` : `${query}&v=${v}`);
+
+// A test-side WebSocket that records every message it receives. `query`: spec 004's join query,
+// to which v is added. `raw`: every message as received; `received`: the same with the welcome's
+// version (spec 005, checked in "Versions") left out, so spec 001-004 assertions stay as they were.
+async function connect(roomId: string, query = "", v = VERSION) {
+  const res = await exports.default.fetch(`http://example.com/ws/${roomId}${withV(query, v)}`, {
     headers: { Upgrade: "websocket" },
   });
   expect(res.status).toBe(101);
   const ws = res.webSocket!;
   ws.accept();
   const received: Message[] = [];
+  const raw: Message[] = [];
   let wake = () => {};
   let isClosed = false;
   ws.addEventListener("message", (e) => {
-    received.push(JSON.parse(e.data as string));
+    const m: Message = JSON.parse(e.data as string);
+    raw.push(m);
+    if (m.type === "welcome") {
+      const { version: _, ...rest } = m;
+      received.push(rest);
+    } else received.push(m);
     wake();
   });
   ws.addEventListener("close", () => {
@@ -34,6 +48,7 @@ async function connect(roomId: string, query = "") {
   return {
     ws,
     received,
+    raw,
     send: (m: unknown) => ws.send(typeof m === "string" ? m : JSON.stringify(m)),
     // Resolves once `n` messages have been received (in total).
     count: (n: number) => until(() => received.length >= n).then(() => received),
@@ -252,7 +267,7 @@ const seedStrokes = (id: string, n: number) =>
     for (let i = 0; i < n; i++) {
       const stroke = room.nextStroke++;
       const json = JSON.stringify({ type: "start", stroke, color: 0, width: 2, points: [0, 0] });
-      room.strokes.set(stroke, { color: 0, width: 2, points: null, json });
+      room.strokes.set(stroke, { color: 0, width: 2, points: null, json, length: 0, runs: [] });
     }
   });
 
@@ -571,7 +586,8 @@ describe("Stroke message rate (spec 002 FR-27)", () => {
 });
 
 // Spec 003 (T2)
-const erase = (...strokes: unknown[]) => ({ type: "erase", strokes });
+// Spec 005 FR-22: every erase carries parts; "" removes the whole stroke (spec 003's removal).
+const erase = (...strokes: unknown[]) => ({ type: "erase", strokes, parts: strokes.map(() => "") });
 const MAX_ID = Number.MAX_SAFE_INTEGER;
 const finished = (stroke: number, x: number, color = 0, width = 4) => [
   { type: "start", stroke, color, width, points: [x, x] },
@@ -591,8 +607,8 @@ describe("Erasing (spec 003 FR-14 to FR-17, FR-29)", () => {
     await b.count(7);
     await c.count(7);
     b.send(erase(1, 0)); // anyone can erase anyone's stroke
-    expect((await a.count(5))[4]).toEqual({ type: "erase", strokes: [1, 0] });
-    expect((await c.count(8))[7]).toEqual({ type: "erase", strokes: [1, 0] });
+    expect((await a.count(5))[4]).toEqual(erase(1, 0));
+    expect((await c.count(8))[7]).toEqual(erase(1, 0));
     a.send({ type: "cursor", x: 1, y: 1 });
     expect((await b.count(8))[7]).toEqual(cursorFrom(a, 1, 1)); // nothing came back to b before it
 
@@ -618,13 +634,13 @@ describe("Erasing (spec 003 FR-14 to FR-17, FR-29)", () => {
     b.send(start(2, 2)); // stroke 1, in progress
     await b.count(4);
     a.send(erase(5, 1, 0, MAX_ID));
-    expect((await c.count(5))[4]).toEqual({ type: "erase", strokes: [0] });
+    expect((await c.count(5))[4]).toEqual(erase(0));
     a.send(erase(0)); // already erased
     a.send(erase(1)); // in progress
     a.send(erase(7, 2)); // never given
     a.send({ type: "cursor", x: 1, y: 1 });
     expect((await c.count(6))[5]).toEqual(cursorFrom(a, 1, 1));
-    expect((await b.count(6)).slice(4)).toEqual([{ type: "erase", strokes: [0] }, cursorFrom(a, 1, 1)]);
+    expect((await b.count(6)).slice(4)).toEqual([erase(0), cursorFrom(a, 1, 1)]);
     b.send(pts(3, 3));
     b.send(END);
     await c.count(8);
@@ -657,15 +673,15 @@ describe("Erasing (spec 003 FR-14 to FR-17, FR-29)", () => {
     await b.count(3);
     a.send(erase(0));
     b.send(erase(0));
-    expect((await c.count(3))[2]).toEqual({ type: "erase", strokes: [0] });
+    expect((await c.count(3))[2]).toEqual(erase(0));
     await sleep(100);
     c.send({ type: "cursor", x: 1, y: 1 });
     await a.count(4);
     await b.count(4);
     const erases = [...a.received, ...b.received, ...c.received].filter((m) => m.type === "erase");
     expect(erases).toEqual([
-      { type: "erase", strokes: [0] },
-      { type: "erase", strokes: [0] },
+      erase(0),
+      erase(0),
     ]); // c's, plus one of a or b from the other
   });
 
@@ -683,7 +699,7 @@ describe("Erasing (spec 003 FR-14 to FR-17, FR-29)", () => {
     expect(await b.count(7)).toEqual([
       { type: "welcome", color: b.color },
       ...finished(0, 1),
-      { type: "erase", strokes: [0] },
+      erase(0),
       ...finished(1, 2),
       cursorFrom(a, 1, 1),
     ]);
@@ -705,7 +721,7 @@ describe("Erasing in a full room (spec 003 FR-18, FR-28, FR-29)", () => {
     a.send(start(2, 2));
     expect((await a.count(3))[2]).toEqual({ type: "accepted", stroke: 500 });
     expect((await b.count(3)).slice(1)).toEqual([
-      { type: "erase", strokes: [7] },
+      erase(7),
       { type: "start", stroke: 500, color: 0, width: 4, points: [2, 2] },
     ]);
     expect(await runInDurableObject(stubFor(id), (room) => room.strokes.size)).toBe(500);
@@ -721,22 +737,22 @@ describe("Untrusted and flooding erase messages (spec 003 FR-20, FR-21, FR-22)",
     for (const bad of [
       erase(),
       erase(...Array.from({ length: 11 }, (_, i) => i)),
-      erase(0, 0),
       erase(-1),
       erase(1.5),
       erase("0"),
       erase(MAX_ID + 1),
       erase(null),
-      { type: "erase", strokes: [0], stroke: 0 },
+      { type: "erase", strokes: [0], parts: [""], stroke: 0 },
       { type: "erase" },
-      { type: "erase", strokes: 0 },
+      { type: "erase", strokes: 0, parts: [""] },
+      { type: "erase", strokes: [0] }, // spec 005 FR-22: no parts
       JSON.stringify(erase(0)).slice(0, -1).padEnd(1024) + "}", // 1025 bytes
     ])
       a.send(bad);
     for (let i = 0; i < 29; i++) a.send(erase(999)); // ignored names still count (FR-21)
     a.send(erase(0)); // the 30th counted message: accepted
     a.send({ type: "cursor", x: 1, y: 1 });
-    expect((await b.count(3)).slice(1)).toEqual([{ type: "erase", strokes: [0] }, cursorFrom(a, 1, 1)]);
+    expect((await b.count(3)).slice(1)).toEqual([erase(0), cursorFrom(a, 1, 1)]);
     expect(a.isClosed).toBe(false);
     expect(a.received).toHaveLength(1);
   });
@@ -1030,10 +1046,265 @@ describe("Keyed joins (spec 004 FR-17, FR-22; plan D1, D3, D5)", () => {
       `?tab=${k}&conn=0&seen=-1`,
       "?x",
     ]) {
-      const res = await exports.default.fetch(`http://example.com/ws/${id}${q}`, { headers: { Upgrade: "websocket" } });
+      // Spec 005: with v, so only spec 004's rule refuses them.
+      const res = await exports.default.fetch(`http://example.com/ws/${id}${withV(q)}`, { headers: { Upgrade: "websocket" } });
       expect(res.status, q).toBe(400);
       expect(await res.text()).toBe("Invalid join");
     }
     expect((await join(id, as(k, 0))).color).toBe(0);
+  });
+});
+
+// Spec 005 (T2): versions at the entry (plan D7).
+const upgrade = (id: string, query: string) =>
+  exports.default.fetch(`http://example.com/ws/${id}${query}`, { headers: { Upgrade: "websocket" } });
+const OUTDATED = { type: "outdated", version: VERSION };
+
+describe("Versions (spec 005 FR-32, FR-36; plan D7)", () => {
+  it("answers 400 to a join without v, keyless or with spec 004's keyed query, and leaves the room untouched", async () => {
+    const id = newId();
+    const k = newId();
+    for (const q of ["", `?tab=${k}&conn=0&seen=0`, "?v=", `?v=${"a".repeat(65)}`, "?v=a.b", "?v=dev&v=dev", `?tab=${k}&conn=0&seen=0&v=dev&v=dev`]) {
+      const res = await upgrade(id, q);
+      expect(res.status, q).toBe(400);
+      expect(await res.text()).toBe("Invalid join");
+    }
+    expect(await runInDurableObject(stubFor(id), (room) => [room.participants.size, room.life, room.tabs.size])).toEqual([0, null, 0]);
+    const a = await join(id, as(k, 0));
+    expect(a.color).toBe(0);
+    expect(await a.count(2)).toEqual([welcomeOf(a), READY]);
+  });
+
+  it("states the server's version in every welcome, keyed and keyless", async () => {
+    const id = newId();
+    const a = await join(id);
+    const b = await join(id, as(newId(), 0));
+    expect(a.raw[0]).toEqual({ type: "welcome", color: 0, version: VERSION });
+    expect(b.raw[0]).toEqual({ type: "welcome", color: 1, life: welcomeOf(b).life, version: VERSION });
+  });
+
+  it("another version gets outdated with the server's version, then the socket is closed; the room never sees it", async () => {
+    const id = newId();
+    const k = newId();
+    const a0 = await join(id, as(k, 0));
+    const b = await join(id);
+    a0.send(start(1, 1)); // in progress: a removal of a0 would show as end + hide
+    await b.count(2);
+    for (const [q, v] of [["", "other"], [as(k, 1, 1), "other"], [as(newId(), 0), "x"], ["", "dev2"], ["", "DEV"]] as const) {
+      const x = await connect(id, q, v);
+      expect(await x.count(1), `${q} ${v}`).toEqual([OUTDATED]);
+      try {
+        x.send({ type: "cursor", x: 5, y: 5 }); // never applied
+        x.send(start(9, 9));
+        x.send(erase(0));
+      } catch {
+        // already closed on this side
+      }
+      await x.closed();
+      expect(x.received).toEqual([OUTDATED]);
+    }
+    await sleep(100);
+    // Nobody was told anything; the tab's conn 0 stayed (not removed by its own conn 1 of another version).
+    expect(b.received).toEqual([{ type: "welcome", color: 1 }, { type: "start", stroke: 0, color: 0, width: 4, points: [1, 1] }]);
+    expect(a0.isClosed).toBe(false);
+    expect(await runInDurableObject(stubFor(id), (room) => [room.participants.size, room.strokes.size, [...room.tabs.keys()]])).toEqual([2, 1, [k]]);
+  });
+
+  it("is never counted: with 9 in, outdated joins leave room for a 10th; with 10 in, an outdated join still gets outdated, not full", async () => {
+    const id = newId();
+    const ps: Client[] = [];
+    for (let i = 0; i < 9; i++) ps.push(await join(id));
+    const outdated = await connect(id, "", "old");
+    expect(await outdated.count(1)).toEqual([OUTDATED]);
+    const tenth = await join(id);
+    expect(tenth.color).toBe(9);
+    ps.push(tenth);
+    for (const q of ["", as(newId(), 0)]) {
+      const x = await connect(id, q, "old");
+      expect(await x.count(1), q).toEqual([OUTDATED]);
+      await x.closed();
+    }
+    const eleventh = await connect(id);
+    expect(await eleventh.count(1)).toEqual([{ type: "full" }]);
+    await eleventh.closed();
+    await sleep(100);
+    for (const p of ps) {
+      expect(p.isClosed).toBe(false);
+      expect(p.received.filter((m) => m.type !== "welcome")).toEqual([]);
+    }
+  });
+});
+
+// Spec 005 (T2): partial removals (plan Algorithm: Server, an accepted erase).
+// A straight stroke from (0, 0) to (1000, 0): line length 1000, so stretch i is the pixel from x = i to x = i + 1.
+const LINE = [0, 0, 250, 0, 500, 0, 750, 0, 1000, 0];
+const cut = (strokes: number[], parts: string[]) => ({ type: "erase", strokes, parts });
+const runs = (...r: number[]) => encodeRuns(r);
+const lineStroke = (stroke: number, color = 0, width = 4) => ({ type: "start", stroke, color, width, points: LINE });
+
+// `drawer` draws LINE as one finished stroke; waits for its accepted and for the others to see its end.
+async function drawLine(drawer: Client, others: Client[], stroke: number) {
+  drawer.send(start(LINE[0], LINE[1]));
+  drawer.send(pts(...LINE.slice(2)));
+  drawer.send(END);
+  await vi.waitFor(() => expect(drawer.received).toContainEqual({ type: "accepted", stroke }));
+  for (const o of others) await vi.waitFor(() => expect(o.received).toContainEqual({ type: "end", stroke }));
+}
+
+// A joiner's board, after its welcome (keyless: no ready).
+async function boardOf(id: string, messages: number) {
+  const j = await join(id);
+  const got = (await j.count(messages + 1)).slice(1);
+  await sleep(100);
+  expect(j.received).toHaveLength(messages + 1);
+  j.ws.close(1000);
+  return got;
+}
+
+describe("Partial erasing (spec 005 FR-3, FR-8 to FR-12, FR-19, FR-22, FR-28)", () => {
+  it("forwards a partial removal as received to the others, nothing back; a later joiner gets the stroke with its erased parts", async () => {
+    const id = newId();
+    const a = await join(id);
+    const b = await join(id);
+    const c = await join(id);
+    await drawLine(a, [b, c], 0);
+    const m = cut([0], ["0:g"]);
+    b.send(m);
+    await vi.waitFor(() => expect(a.received.at(-1)).toEqual(m));
+    await vi.waitFor(() => expect(c.received.at(-1)).toEqual(m));
+    b.send({ type: "cursor", x: 1, y: 1 });
+    await vi.waitFor(() => expect(a.received.at(-1)?.type).toBe("cursor"));
+    expect(b.received.filter((x) => x.type === "erase")).toEqual([]);
+    expect(b.isClosed).toBe(false);
+    expect(await boardOf(id, 3)).toEqual([lineStroke(0), { type: "end", stroke: 0 }, cut([0], ["0:g"])]);
+  });
+
+  it("the same removals in two orders, and repeated, give the same board (FR-9, P3)", async () => {
+    const removals = [cut([0], ["0:g"]), cut([0], ["1:g"]), cut([0], ["5:w"]), cut([0], [runs(100, 200, 300, 301)])];
+    const boards = [];
+    for (const order of [[0, 1, 2, 3], [3, 2, 1, 0, 0, 3, 1]]) {
+      const id = newId();
+      const a = await join(id);
+      const b = await join(id);
+      await drawLine(a, [b], 0);
+      for (const i of order) b.send(removals[i]);
+      await vi.waitFor(() => expect(a.received.filter((x) => x.type === "erase")).toHaveLength(order.length));
+      boards.push(await boardOf(id, 3));
+    }
+    expect(boards[0]).toEqual(boards[1]);
+    expect(boards[0][2]).toEqual(cut([0], [runs(0, 2, 5, 7, 100, 200, 300, 301)]));
+  });
+
+  it("two halves in either order remove the stroke and free its place: a start is then accepted in a full room; a cut alone frees nothing", async () => {
+    for (const halves of [[runs(0, 500), runs(500, 1000)], [runs(400, 1000), runs(0, 600)]]) {
+      const id = newId();
+      const a = await join(id);
+      const b = await join(id);
+      await drawLine(a, [b], 0);
+      await seedStrokes(id, 499);
+      a.send(start(1, 1));
+      await vi.waitFor(() => expect(a.received.at(-1)).toEqual({ type: "refused" }));
+      b.send(cut([0], [halves[0]]));
+      await vi.waitFor(() => expect(a.received.at(-1)).toEqual(cut([0], [halves[0]])));
+      a.send(start(2, 2));
+      await vi.waitFor(() => expect(a.received.filter((x) => x.type === "refused")).toHaveLength(2)); // a cut frees nothing
+      expect(await runInDurableObject(stubFor(id), (room) => room.strokes.size)).toBe(500);
+      b.send(cut([0], [halves[1]]));
+      await vi.waitFor(() => expect(a.received.at(-1)).toEqual(cut([0], [halves[1]])));
+      expect(await runInDurableObject(stubFor(id), (room) => [room.strokes.size, room.strokes.has(0)])).toEqual([499, false]);
+      a.send(start(3, 3));
+      await vi.waitFor(() => expect(a.received.at(-1)).toEqual({ type: "accepted", stroke: 500 }));
+    }
+  });
+
+  it("a whole removal after parts removes the stroke; parts after a whole removal are ignored", async () => {
+    const id = newId();
+    const a = await join(id);
+    const b = await join(id);
+    await drawLine(a, [b], 0);
+    await drawLine(a, [b], 1);
+    b.send(cut([0], ["0:g"]));
+    b.send(cut([0], [""]));
+    b.send(cut([1], [""]));
+    b.send(cut([1], ["0:g"]));
+    b.send({ type: "cursor", x: 1, y: 1 });
+    await vi.waitFor(() => expect(a.received.at(-1)?.type).toBe("cursor"));
+    expect(a.received.filter((x) => x.type === "erase")).toEqual([cut([0], ["0:g"]), cut([0], [""]), cut([1], [""])]);
+    expect(await runInDurableObject(stubFor(id), (room) => room.strokes.size)).toBe(0);
+  });
+
+  it("applies several removals of one stroke in one message: their union, or the whole stroke when they cover it", async () => {
+    const id = newId();
+    const a = await join(id);
+    const b = await join(id);
+    await drawLine(a, [b], 0);
+    await drawLine(a, [b], 1);
+    const both = cut([0, 0, 1, 1], ["0:g", "1:g", runs(0, 500), runs(500, 1000)]);
+    b.send(both);
+    await vi.waitFor(() => expect(a.received.at(-1)).toEqual(both));
+    expect(await boardOf(id, 3)).toEqual([lineStroke(0), { type: "end", stroke: 0 }, cut([0], ["0:w"])]);
+  });
+
+  it("ignores removals that cannot apply (not on the board, in progress, a part of a one-point stroke, no bit, beyond 999), applies the rest, sends nothing back and keeps the sender open (FR-12)", async () => {
+    const id = newId();
+    const a = await join(id);
+    const b = await join(id);
+    const c = await join(id);
+    await drawLine(a, [b, c], 0); // 0: a line
+    a.send(start(5, 5)); // 1: one point
+    a.send(END);
+    await vi.waitFor(() => expect(c.received).toContainEqual({ type: "end", stroke: 1 }));
+    c.send(start(7, 7)); // 2: in progress
+    c.send(pts(8, 8));
+    await vi.waitFor(() => expect(a.received).toContainEqual({ type: "points", stroke: 2, points: [8, 8] }));
+    const ignored = cut([9, 2, 1, 0, 0, 0], ["0:g", "0:g", "0:g", "0:A", "999:w", "995:_"]);
+    b.send(ignored); // nothing applies: nothing forwarded
+    b.send(cut([9, 2, 1, 0, 0], ["0:g", "", "0:g", "998:w", "0:A"])); // only 0's "998:w" applies
+    b.send({ type: "cursor", x: 1, y: 1 });
+    await vi.waitFor(() => expect(a.received.at(-1)?.type).toBe("cursor"));
+    await vi.waitFor(() => expect(c.received.at(-1)?.type).toBe("cursor"));
+    for (const x of [a, c]) expect(x.received.filter((m) => m.type === "erase")).toEqual([cut([0], ["998:w"])]);
+    expect(b.received.filter((m) => m.type === "erase")).toEqual([]);
+    expect(b.isClosed).toBe(false);
+    c.send(END);
+    await vi.waitFor(() => expect(a.received).toContainEqual({ type: "end", stroke: 2 }));
+    expect(await boardOf(id, 7)).toEqual([
+      lineStroke(0),
+      { type: "end", stroke: 0 },
+      cut([0], ["998:w"]),
+      { type: "start", stroke: 1, color: 0, width: 4, points: [5, 5] },
+      { type: "end", stroke: 1 },
+      { type: "start", stroke: 2, color: 0, width: 4, points: [7, 7, 8, 8] },
+      { type: "end", stroke: 2 },
+    ]);
+  });
+});
+
+describe("Line length (spec 005 FR-31; plan D3)", () => {
+  it("discards a points message that would take the stroke past 10,000 px, not forwarded, sender open; exactly 10,000 is accepted", async () => {
+    const id = newId();
+    const a = await join(id);
+    const b = await join(id);
+    a.send(start(0, 0));
+    a.send(pts(10000.1, 0)); // 10,000.1: discarded
+    a.send(pts(3000, 4000)); // 5,000
+    a.send(pts(6000, 8000.1)); // past 10,000: discarded
+    a.send(pts(6000, 8000)); // exactly 10,000
+    a.send(pts(6000, 8000)); // adds 0: still 10,000
+    a.send(pts(6000.1, 8000)); // past: discarded
+    a.send(END);
+    await vi.waitFor(() => expect(b.received.at(-1)).toEqual({ type: "end", stroke: 0 }));
+    expect(b.received.slice(1)).toEqual([
+      { type: "start", stroke: 0, color: 0, width: 4, points: [0, 0] },
+      { type: "points", stroke: 0, points: [3000, 4000] },
+      { type: "points", stroke: 0, points: [6000, 8000] },
+      { type: "points", stroke: 0, points: [6000, 8000] },
+      { type: "end", stroke: 0 },
+    ]);
+    expect(a.isClosed).toBe(false);
+    expect(await boardOf(id, 2)).toEqual([
+      { type: "start", stroke: 0, color: 0, width: 4, points: [0, 0, 3000, 4000, 6000, 8000, 6000, 8000] },
+      { type: "end", stroke: 0 },
+    ]);
   });
 });

@@ -120,8 +120,10 @@ List<(int, String)> wire(List<(int, Message)> sent) => [
 
 const startJson = '{"color":3,"points":[0.0,0.0],"type":"start","width":4.0}';
 const endJson = '{"type":"end"}';
+// Spec 005 FR-22: a whole removal per identity, "" in parts.
 String eraseJson(List<int> ns) =>
-    '{"strokes":[${ns.join(',')}],"type":"erase"}';
+    '{"parts":[${ns.map((_) => '""').join(',')}],'
+    '"strokes":[${ns.join(',')}],"type":"erase"}';
 
 List<double> pointsOf(Iterable<Message> ms) => [
   for (final m in ms) ...?m.points,

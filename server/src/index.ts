@@ -1,17 +1,23 @@
 import { DurableObject } from "cloudflare:workers";
 import {
+  addLength,
   allowUpdate,
+  encodeRuns,
   isStale,
   isValidRoomId,
   logAnswer,
+  MAX_MARKS,
   MAX_DEPARTED_TABS,
   parseClientMessage,
   parseJoin,
+  parseParts,
+  partsFit,
   pickColor,
   PING_INTERVAL_MS,
   replayFrom,
   strokeDecision,
   type TabLog,
+  unionRuns,
 } from "./logic";
 import type { Message } from "./protocol";
 
@@ -25,7 +31,9 @@ export type Participant = {
   conn: number; // spec 004: the tab's attempt number (0 when keyless)
 };
 // In progress: points. Finished: json, its server `start` with every point (002 D5).
-export type Stroke = { color: number; width: number; points: number[] | null; json: string | null };
+// Spec 005: length, its line length so far (FR-31, D3); runs, its erased parts as runs of cut
+// marks (FR-9, D1), [] when none.
+export type Stroke = { color: number; width: number; points: number[] | null; json: string | null; length: number; runs: number[] };
 
 // Skips a socket that is already closing, whose close event has not run yet.
 const send = (ws: WebSocket, m: Message | string) => {
@@ -78,7 +86,8 @@ export class Room extends DurableObject<Env> {
     server.addEventListener("message", (e) => this.onMessage(server, e.data));
     server.addEventListener("close", () => this.remove(server)); // FR-14, FR-25
     server.addEventListener("error", () => this.remove(server));
-    send(server, tab === null ? { type: "welcome", color } : { type: "welcome", color, life: this.life });
+    const version = this.env.VERSION; // spec 005 FR-36
+    send(server, tab === null ? { type: "welcome", color, version } : { type: "welcome", color, life: this.life, version });
     let log: TabLog | undefined;
     if (tab !== null) {
       log = this.tabs.get(tab);
@@ -101,6 +110,7 @@ export class Room extends DurableObject<Env> {
       } else {
         send(server, s.json);
         send(server, { type: "end", stroke });
+        if (s.runs.length > 0) send(server, { type: "erase", strokes: [stroke], parts: [encodeRuns(s.runs)] }); // spec 005 FR-10
       }
     }
     if (log) send(server, log.cut ? { type: "ready", stroke: log.cut.stroke, count: log.cut.count } : { type: "ready" }); // D5
@@ -121,15 +131,31 @@ export class Room extends DurableObject<Env> {
       const strokeWindow = allowUpdate(p.strokeWindow, now);
       if (!strokeWindow) return this.remove(ws); // 003 FR-21: not applied
       p.strokeWindow = strokeWindow;
-      // 003 FR-17: names not on the board, or still in progress, are ignored.
-      const gone = m.strokes.filter((id) => this.strokes.get(id)?.json != null);
-      for (const id of gone) this.strokes.delete(id); // 003 FR-14, FR-15
-      if (gone.length > 0) this.broadcast(ws, { type: "erase", strokes: gone }); // nothing back (FR-17)
+      // Spec 005 plan Algorithm (Server, an accepted erase), in order. 003 FR-17, 005 FR-12: names
+      // not on the board or still in progress, and parts that cannot be a part of the stroke, are ignored.
+      const strokes: number[] = [], parts: string[] = [];
+      m.strokes.forEach((id, i) => {
+        const s = this.strokes.get(id);
+        if (s?.json == null) return;
+        const entry = m.parts[i];
+        const parsed = parseParts(entry)!; // well-formed: checked by parseClientMessage
+        if ("runs" in parsed) {
+          if (!partsFit(parsed.runs, s.length)) return;
+          s.runs = unionRuns(s.runs, parsed.runs); // 005 FR-9
+        }
+        // A whole removal (005 FR-28), or no piece left (005 FR-3): the stroke goes, its place freed (FR-19).
+        if (!("runs" in parsed) || (s.runs[0] === 0 && s.runs[1] === MAX_MARKS)) this.strokes.delete(id); // 003 FR-14, FR-15
+        strokes.push(id);
+        parts.push(entry);
+      });
+      if (strokes.length > 0) this.broadcast(ws, { type: "erase", strokes, parts }); // as received; nothing back (FR-17)
       return;
     }
     if (m.type !== "cursor" && m.type !== "hide") {
-      const drawingPoints = p.drawing === null ? null : this.strokes.get(p.drawing)!.points!.length / 2;
-      const d = strokeDecision({ drawingPoints, strokes: this.strokes.size }, m); // 003 FR-18
+      const drawn = p.drawing === null ? null : this.strokes.get(p.drawing)!;
+      const drawingPoints = drawn === null ? null : drawn.points!.length / 2;
+      const drawingLast: [number, number] | undefined = drawn === null ? undefined : [drawn.points!.at(-2)!, drawn.points!.at(-1)!];
+      const d = strokeDecision({ drawingPoints, strokes: this.strokes.size, drawingLength: drawn?.length, drawingLast }, m); // 003 FR-18, 005 FR-31
       if (d === "discard") return; // 002 FR-25
       if (d === "refuse") {
         this.logAnswer(p, null);
@@ -140,13 +166,15 @@ export class Room extends DurableObject<Env> {
       p.strokeWindow = strokeWindow;
       if (m.type === "start") {
         const stroke = this.nextStroke++; // 003 FR-29
-        this.strokes.set(stroke, { color: m.color, width: m.width, points: [...m.points], json: null });
+        this.strokes.set(stroke, { color: m.color, width: m.width, points: [...m.points], json: null, length: 0, runs: [] });
         p.drawing = stroke;
         this.logAnswer(p, stroke);
         send(ws, { type: "accepted", stroke });
         this.broadcast(ws, { type: "start", stroke, color: m.color, width: m.width, points: m.points });
       } else if (m.type === "points") {
-        this.strokes.get(p.drawing!)!.points!.push(...m.points);
+        const s = this.strokes.get(p.drawing!)!;
+        s.length = addLength(s.length, drawingLast![0], drawingLast![1], m.points); // 005 FR-31: the running length
+        s.points!.push(...m.points);
         this.broadcast(ws, { type: "points", stroke: p.drawing!, points: m.points });
       } else this.finish(ws, p);
       return;
@@ -216,7 +244,17 @@ export default {
     if (!isValidRoomId(path[1])) return new Response("Invalid room ID", { status: 400 });
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket")
       return new Response("Expected a WebSocket upgrade", { status: 426 });
-    if (parseJoin(new URL(request.url).search) === null) return new Response("Invalid join", { status: 400 }); // spec 004 FR-22
+    const j = parseJoin(new URL(request.url).search);
+    if (j === null) return new Response("Invalid join", { status: 400 }); // spec 004 FR-22; spec 005 FR-32: no v
+    if (j.v !== env.VERSION) {
+      // Spec 005 FR-32, D7: refused for its version before the room, so never counted, given a color
+      // or sent anything of the room; outdated states the server's version (FR-33, D11).
+      const [client, server] = Object.values(new WebSocketPair());
+      server.accept();
+      send(server, { type: "outdated", version: env.VERSION });
+      server.close(1000, "outdated");
+      return new Response(null, { status: 101, webSocket: client });
+    }
     return env.ROOMS.get(env.ROOMS.idFromName(path[1])).fetch(request); // FR-2, case-sensitive
   },
 } satisfies ExportedHandler<Env>;

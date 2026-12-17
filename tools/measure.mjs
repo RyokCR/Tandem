@@ -7,6 +7,8 @@
 //   node tools/measure.mjs http://localhost:8787
 // MEASURE_CHROME_ARGS (space-separated, e.g. "--disable-gpu") adds Chrome flags,
 // to reproduce the runner's rendering locally (spec 002 T10 diagnosis).
+// Spec 005 (005 plan D11): the raw sockets' joins state the server's version as v, learned from
+// its answer to a join stating another.
 import { randomBytes } from "node:crypto";
 import { pathToFileURL } from "node:url";
 
@@ -160,7 +162,32 @@ const SEEDERS = 8;
 const SEED_GAP_MS = 1000 / 16; // per seeder, under FR-27's 30 a second (002 D10)
 const JOINS = 5;
 
+// Spec 005 D11: the version raw joins state (main learns it before the first run).
+let VERSION = null;
+const withV = (wsUrl, v = VERSION) => `${wsUrl}${wsUrl.includes("?") ? "&" : "?"}v=${v}`;
+
+// The server's version, from its answer to a join in a fresh room stating a version no deploy
+// has (run ids are digits): outdated names it (a welcome would too).
+async function learnVersion(base) {
+  const ws = new URL(base);
+  ws.protocol = ws.protocol === "https:" ? "wss:" : "ws:";
+  const socket = new WebSocket(withV(new URL(`/ws/${roomId()}`, ws).href, "measure-probe"));
+  try {
+    const m = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("version probe: no answer in 10 s")), 10_000);
+      socket.onmessage = (e) => resolve(JSON.parse(e.data), clearTimeout(timer));
+      socket.onerror = () => reject(new Error("version probe: cannot connect"), clearTimeout(timer));
+    });
+    if ((m.type !== "outdated" && m.type !== "welcome") || typeof m.version !== "string") throw new Error(`version probe got ${JSON.stringify(m)}`);
+    return m.version;
+  } finally {
+    socket.close(1000);
+  }
+}
+
 async function main(base) {
+  VERSION = await learnVersion(base);
+  console.log(`version ${VERSION} (learned from the server)`);
   const { chromium } = await import("playwright-core");
   // The installed desktop Chrome; fails if it isn't installed (never downloads one).
   const args = process.env.MEASURE_CHROME_ARGS?.split(" ").filter(Boolean) ?? [];
@@ -302,7 +329,7 @@ async function strokeLatency(browser, base) {
 // A raw participant (Node's WebSocket, as check-deployed.mjs) that answers pings
 // and counts the answers to its own starts.
 async function seeder(wsUrl) {
-  const ws = new WebSocket(wsUrl);
+  const ws = new WebSocket(withV(wsUrl));
   const s = { ws, accepted: 0, refused: 0, closed: false, welcome: false, sent: 0 };
   ws.onmessage = (e) => {
     const m = JSON.parse(e.data);
@@ -361,7 +388,7 @@ async function seed(base, id, label, generator) {
 // (a `start` and an `end` per stroke), and the longest gap between two board messages.
 async function rawJoin(wsUrl) {
   const t0 = performance.now();
-  const ws = new WebSocket(wsUrl);
+  const ws = new WebSocket(withV(wsUrl));
   let open = null, welcome = null, last = null, msgs = 0, gap = 0;
   const done = new Promise((resolve, reject) => {
     ws.onopen = () => (open = performance.now() - t0);
