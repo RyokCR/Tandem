@@ -275,10 +275,17 @@ class RoomClient {
   /// nothing is sent until readmitted, no cursor update included; what was
   /// in flight is unsent again and 003 FR-32's clocks stop; a board being
   /// downloaded is dropped; the next attempt in the retry run (004 FR-1,
-  /// FR-2, FR-8, FR-10, FR-13, FR-23).
+  /// FR-2, FR-8, FR-10, FR-13, FR-23). The strokes the server may have cut
+  /// are marked first, from what was in flight (005 FR-18, D5); a loss
+  /// before the readmission resolved them adds to them.
   void _lost() {
     final now = _nowMs();
     _closeAttempt();
+    final b = _board.value;
+    final unsure = unsureStrokes(b, _outbox);
+    if (!b.unsure.containsAll(unsure)) {
+      _board.value = withUnsure(b, {...b.unsure, ...unsure});
+    }
     _outbox = lostConnection(_outbox);
     _incoming = null;
     // The pending cursor update is dropped (004 FR-10), so a wake left over

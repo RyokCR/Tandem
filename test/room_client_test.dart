@@ -1362,6 +1362,88 @@ void main() {
   });
 
   group('sending across losses and readmissions (004 T7)', () {
+    test('005 FR-16, FR-18: at a loss the strokes the server may have cut '
+        'are marked; parts erased while Reconnecting go out only after '
+        'ready, a stroke in doubt shown unrounded until then and rounded '
+        'after (gaps only widen)', () {
+      fakeAsync((async) {
+        final h = Harness(async)..receive(welcomeIn(1));
+        h.receive(sStart(0, 4, 4, [0, 100]));
+        h.receive(sPoints(0, [1000, 100]));
+        h.receive(sEnd(0));
+        h.client.strokeDown(Offset.zero); // start sent at 0
+        h.elapseMs(16);
+        h.client.strokeMove(const Offset(1000, 0)); // due at 50
+        h.client.strokeUp(null); // the end due at 100
+        h.receive(sAccepted(1));
+        h.elapseMs(60); // 76: the point sent, the end not
+        expect(h.sentMessages, [
+          cStart(0, 0),
+          cPoints([1000, 0]),
+        ]);
+        expect(h.board.unsure, isEmpty);
+        h.lose();
+        expect(h.status, Status.reconnecting);
+        expect(h.board.unsure, {0});
+        h.client.toggleEraser(); // the Eraser, Medium: c = 12 + 4 / 2
+        h.client.strokeDown(const Offset(500.5, 100)); // another's: rounded
+        h.client.strokeUp(null);
+        h.client.strokeDown(const Offset(300.5, 0)); // own, in doubt: exact
+        h.client.strokeUp(null);
+        expect(
+          [
+            for (final s in h.board.strokes) [s.number, s.parts, s.exact],
+          ],
+          [
+            [
+              0,
+              [486, 515],
+              null,
+            ],
+            [
+              1,
+              <int>[],
+              [(from: 286.5, to: 314.5)],
+            ],
+          ],
+        );
+        h.elapseMs(2000);
+        expect(h.sentMessages, hasLength(2)); // nothing while Reconnecting
+        h.receive(welcomeIn(1));
+        h.receive(sStart(0, 4, 4, [0, 100]));
+        h.receive(sPoints(0, [1000, 100]));
+        h.receive(sEnd(0));
+        h.receive(sStart(1, 2, 4, [0, 0]));
+        h.receive(sPoints(1, [1000, 0]));
+        h.receive(sEnd(1));
+        expect(h.sentMessages, hasLength(2)); // nor during the download
+        h.receive(ready(1, 2)); // ended at its last point: not cut
+        h.elapseMs(1000);
+        expect(h.sentMessages.sublist(2), [
+          '{"parts":["${encodeRuns([486, 515])}","${encodeRuns([286, 315])}"],'
+              '"strokes":[0,1],"type":"erase"}',
+        ]);
+        expect(
+          [
+            for (final s in h.board.strokes) [s.number, s.parts, s.exact],
+          ],
+          [
+            [
+              0,
+              [486, 515],
+              null,
+            ],
+            [
+              1,
+              [286, 315],
+              null,
+            ],
+          ],
+        );
+        expect(h.board.unsure, isEmpty);
+      });
+    });
+
     test('changes made while Reconnecting and during the download go out only '
         'after ready, the first at once and then every 50 ms in order; nothing '
         'of the visible board vanishes during the download (004 FR-12, FR-15; '

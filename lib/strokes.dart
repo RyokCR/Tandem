@@ -118,6 +118,10 @@ Board admittedBoard(int ownColor) => (
 Board withSelection(Board b, {int? color, double? width}) =>
     _copy(b, color: color, width: width, tool: Tool.draw);
 
+/// [b] with [unsure] as its strokes the server may have cut (005 D5; set by
+/// RoomClient at a loss, cleared by `readmit`).
+Board withUnsure(Board b, Set<int> unsure) => _copy(b, unsure: unsure);
+
 /// The eraser size controls: one selection both erasers share; an erase in
 /// progress keeps its own hit distance (003 FR-25, 005 FR-29).
 Board withEraser(Board b, {double? hit}) => _copy(b, eraser: hit);
@@ -292,14 +296,14 @@ BoardStep _along(Board b, Offset p) {
   final e = b.erase!;
   final kept = <Stroke>[], removed = <Stroke>[], cut = <Cut>[];
   for (final s in b.strokes) {
-    final r = s.done ? _eraseOne(e, p, s) : null;
+    final r = s.done ? _eraseOne(e, p, s, b.unsure.contains(s.local)) : null;
     if (r == null) {
       kept.add(s);
     } else if (r.now == null) {
       removed.add(s);
     } else {
       kept.add(r.now!);
-      cut.add((stroke: s, runs: r.runs, exact: const []));
+      cut.add((stroke: s, runs: r.runs, exact: r.exact));
     }
   }
   final changed = removed.isNotEmpty || cut.isNotEmpty;
@@ -318,18 +322,21 @@ BoardStep _along(Board b, Offset p) {
 
 /// What the segment [e].at–[p] does to finished stroke [s]: null if
 /// nothing; `now` null if it removes [s] whole; else [s] with the newly
-/// erased [runs] united into its parts.
+/// erased [runs] united into its parts, or the newly erased [exact] spans
+/// added to its own.
 /// Stroke eraser: [pieceTouches] removes it whole (005 FR-28).
 /// Eraser: a line of length 0 touched goes whole; otherwise the line within
 /// cutting distance, clipped to the remaining pieces (nothing of zero
-/// length, FR-4), rounded out to cut marks (FR-1, FR-23); full → whole
-/// (FR-3).
-({Stroke? now, List<int> runs})? _eraseOne(
+/// length, FR-4). A stroke the server may have cut ([unsure]) keeps those
+/// spans exact, unrounded, until `readmit` (005 FR-18, Q23, D5); any other
+/// rounds them out to cut marks (FR-1, FR-23). Nothing left → whole (FR-3).
+({Stroke? now, List<int> runs, List<Span> exact})? _eraseOne(
   ({Offset at, double hit, Tool tool}) e,
   Offset p,
   Stroke s,
+  bool unsure,
 ) {
-  const whole = (now: null, runs: <int>[]);
+  const whole = (now: null, runs: <int>[], exact: <Span>[]);
   if (e.tool == Tool.strokeErase) {
     return pieceTouches(e.at, p, e.hit, s) ? whole : null;
   }
@@ -342,10 +349,16 @@ BoardStep _along(Board b, Offset p) {
     remaining(s.parts, s.exact ?? const [], length),
   );
   if (spans.isEmpty) return null;
+  if (unsure) {
+    // Added, never merged: cutBounds compares the spans one by one (D12).
+    final exact = [...?s.exact, ...spans];
+    if (remaining(s.parts, exact, length).isEmpty) return whole;
+    return (now: _stroke(s, exact: exact), runs: const [], exact: spans);
+  }
   final runs = roundOut(spans, length);
   final parts = unionRuns(s.parts, runs);
-  if (_full(parts)) return (now: null, runs: runs);
-  return (now: _stroke(s, parts: parts), runs: runs);
+  if (_full(parts)) return (now: null, runs: runs, exact: const []);
+  return (now: _stroke(s, parts: parts), runs: runs, exact: const []);
 }
 
 BoardStep _none(Board b) =>
@@ -664,6 +677,7 @@ Stroke _stroke(
   List<double>? points,
   bool? done,
   List<int>? parts,
+  List<Span>? exact,
 }) => (
   number: number ?? s.number,
   local: s.local,
@@ -673,7 +687,7 @@ Stroke _stroke(
   done: done ?? s.done,
   before: s.before,
   parts: parts ?? s.parts,
-  exact: s.exact,
+  exact: exact ?? s.exact,
   lengthBefore: s.lengthBefore,
 );
 
@@ -692,6 +706,7 @@ Board _copy(
   double? eraser,
   Object? erase = _keep,
   Object? unstarted = _keep,
+  Set<int>? unsure,
 }) => (
   strokes: strokes ?? b.strokes,
   drawing: identical(drawing, _keep) ? b.drawing : drawing as int?,
@@ -706,5 +721,5 @@ Board _copy(
       ? b.erase
       : erase as ({Offset at, double hit, Tool tool})?,
   unstarted: identical(unstarted, _keep) ? b.unstarted : unstarted as int?,
-  unsure: b.unsure,
+  unsure: unsure ?? b.unsure,
 );

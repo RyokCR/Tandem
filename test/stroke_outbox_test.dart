@@ -2361,6 +2361,822 @@ void main() {
       ]);
       expect(r.outbox.queue.single.local, 1);
     });
+
+    // --- Spec 005 T6: strokes the server may have cut; the merge. ---
+
+    /// [room] with erased parts on some strokes, as the room's board shows
+    /// them (005 FR-10).
+    Board roomCut(Map<int, List<double>> strokes, Map<int, List<int>> parts) {
+      var b = room(strokes);
+      for (final MapEntry(key: n, value: runs) in parts.entries) {
+        b = applyStrokeMessage(
+          b,
+          Message(
+            type: MessageType.ERASE,
+            strokes: [n],
+            parts: [encodeRuns(runs)],
+          ),
+        );
+      }
+      return b;
+    }
+
+    /// Held entries as lists (records compare lists by identity).
+    List<List<Object?>> heldAs(StrokeOutbox o) => [
+      for (final h in o.held) [h.local, h.seq, h.runs],
+    ];
+
+    String eraseRuns(int n, List<int> runs) =>
+        partsJson([n], [encodeRuns(runs)]);
+
+    /// What a board shows of each stroke: [number, local, points, parts,
+    /// exact].
+    List<List<Object?>> shows(Board b) => [
+      for (final s in b.strokes)
+        [s.number, s.local, s.points, s.parts, s.exact],
+    ];
+
+    test('005 unsureStrokes: the stroke in progress and the strokes finished '
+        'since the last start answered on the connection; not one whose end '
+        'a later answered start shows applied, nor one whose start was never '
+        'sent (Definitions: stroke the server may have cut, D5)', () {
+      var t = _Tab();
+      t.draw([0, 1]); // local 0
+      t.sendAll();
+      t.answer(7);
+      t.draw([10, 11]); // local 1: its start answered after 0's end
+      t.send();
+      t.answer(8); // so 0's end is known applied
+      t.sendAll(); // 1's point and end in flight
+      t.draw([20, 21]); // local 2: start, point, end sent; unanswered
+      t.sendAll();
+      t.draw([30], release: false); // local 3: in progress, start unanswered
+      t.send();
+      expect(unsureStrokes(t.board, t.o), {1, 2, 3});
+      // An end still queued, and a numbered stroke in progress.
+      t = _Tab();
+      t.draw([0, 1]);
+      t.send();
+      t.answer(7); // point and end queued
+      expect(unsureStrokes(t.board, t.o), {0});
+      t = _Tab();
+      t.draw([0, 1], release: false);
+      t.send();
+      t.answer(7);
+      t.sendAll();
+      expect(unsureStrokes(t.board, t.o), {0});
+      // Never sent: its start can't have been applied.
+      t = _Tab();
+      t.draw([0, 1]);
+      t.draw([5], release: false);
+      expect(unsureStrokes(t.board, t.o), isEmpty);
+      // Every end known applied.
+      t = _Tab();
+      t.draw([0, 1]);
+      t.sendAll();
+      t.answer(7);
+      t.draw([5, 6]);
+      t.send();
+      t.answer(8);
+      t.erase((s) => s.local == 1); // gone from the board
+      expect(unsureStrokes(t.board, t.o), isEmpty);
+    });
+
+    test('005: while Reconnecting the Eraser keeps exactly what it erases of '
+        'a stroke the server may have cut; its removal holds its place with '
+        'no runs and is never sent; a stroke not in doubt is rounded '
+        '(FR-18, Q23, D5)', () {
+      final t = _Tab();
+      t.board = room({
+        4: [0, 50, 1000, 50],
+      });
+      t.drawLine([const Offset(0, 0), const Offset(1000, 0)]);
+      t.send();
+      t.answer(7);
+      t.send(); // the point; the end queued
+      t.lose();
+      expect(t.board.unsure, {0});
+      t.eraseWith(Tool.erase, 4, [const Offset(500.5, 0)]);
+      t.eraseWith(Tool.erase, 4, [const Offset(500.5, 50)]);
+      expect(shows(t.board), [
+        [
+          4,
+          null,
+          [0, 50, 1000, 50],
+          [494, 507],
+          null,
+        ],
+        [
+          7,
+          0,
+          [0, 0, 1000, 0],
+          <int>[],
+          [(from: 494.5, to: 506.5)],
+        ],
+      ]);
+      // The point sent on the lost connection is unsent again.
+      expect(encoded(t.o.queue), [
+        ptJson(1000, 0),
+        endJson,
+        '{"strokes":[7],"type":"erase"}', // no runs: never sendable
+        eraseRuns(4, [494, 507]),
+      ]);
+      // Sendable in order: the point, the end and stroke 4's removal,
+      // never 7's.
+      expect(t.flushWire(), [
+        ptJson(1000, 0),
+        endJson,
+        eraseRuns(4, [494, 507]),
+      ]);
+      expect(encoded(t.o.queue), ['{"strokes":[7],"type":"erase"}']);
+      // A second erasure adds its exact span; erasing all that remains
+      // removes the stroke whole (spec 004 FR-14's first bullet).
+      t.eraseWith(Tool.erase, 4, [const Offset(100.5, 0)]);
+      expect(t.board.strokes.last.exact, [
+        (from: 494.5, to: 506.5),
+        (from: 94.5, to: 106.5),
+      ]);
+      t.eraseWith(Tool.erase, 4, [const Offset(-10, 0), const Offset(1010, 0)]);
+      expect(t.board.strokes.map((s) => s.number), [4]);
+      expect(encoded(t.o.queue), [
+        eraseJson([7]),
+      ]);
+    });
+
+    test('005 same life, not cut (FR-18): what the drawer\'s board shows '
+        'erased is rounded to the stroke\'s marks, so gaps only widen; its '
+        'removal keeps only what the room\'s board lacks and is dropped when '
+        'already applied (FR-9, FR-10, FR-13, D6)', () {
+      _Tab tab() {
+        final t = _Tab();
+        t.drawLine([const Offset(0, 0), const Offset(1000, 0)]);
+        t.send();
+        t.answer(7);
+        t.send(); // the end queued
+        t.lose();
+        t.eraseWith(Tool.erase, 4, [const Offset(500.5, 0)]);
+        return t;
+      }
+
+      var r = tab().rejoin(
+        room({
+          7: [0, 0, 1000, 0],
+        }),
+      );
+      expect(encoded(r.outbox.queue), [
+        eraseRuns(7, [494, 507]),
+      ]);
+      expect(shows(r.board), [
+        [
+          7,
+          null,
+          [0, 0, 1000, 0],
+          [494, 507],
+          null,
+        ],
+      ]);
+      expect(r.board.unsure, isEmpty);
+      // Named as cut, but at all its points: not cut.
+      r = tab().rejoin(
+        room({
+          7: [0, 0, 1000, 0],
+        }),
+        cutStroke: 7,
+        cutCount: 2,
+      );
+      expect(encoded(r.outbox.queue), [
+        eraseRuns(7, [494, 507]),
+      ]);
+      // Someone erased part of it meanwhile.
+      r = tab().rejoin(
+        roomCut(
+          {
+            7: [0, 0, 1000, 0],
+          },
+          {
+            7: [490, 500],
+          },
+        ),
+      );
+      expect(encoded(r.outbox.queue), [
+        eraseRuns(7, [500, 507]),
+      ]);
+      expect(r.board.strokes.single.parts, [490, 507]);
+      r = tab().rejoin(
+        roomCut(
+          {
+            7: [0, 0, 1000, 0],
+          },
+          {
+            7: [480, 520],
+          },
+        ),
+      );
+      expect(r.outbox.queue, isEmpty);
+      expect(r.board.strokes.single.parts, [480, 520]);
+      // Erased so that only a sliver under one stretch remains: rounding
+      // leaves nothing, so the removal is the whole stroke (FR-3).
+      final t = tab();
+      t.eraseWith(Tool.erase, 4, [
+        const Offset(-10, 0),
+        const Offset(993.5, 0),
+      ]);
+      expect(t.board.strokes.single.exact, [
+        (from: 494.5, to: 506.5),
+        (from: 0, to: 494.5),
+        (from: 506.5, to: 999.5),
+      ]);
+      r = t.rejoin(
+        room({
+          7: [0, 0, 1000, 0],
+        }),
+      );
+      expect(encoded(r.outbox.queue), [
+        eraseJson([7]),
+      ]);
+      expect(r.board.strokes, isEmpty);
+    });
+
+    test('005 same life: a removal of another\'s stroke keeps only what the '
+        'room\'s board lacks, and is dropped when the room shows it all '
+        '(FR-9, FR-13, D6)', () {
+      _Tab tab() {
+        final t = _Tab();
+        t.board = room({
+          4: [0, 50, 1000, 50],
+        });
+        t.eraseWith(Tool.erase, 4, [const Offset(300.5, 50)]); // unsent
+        t.lose();
+        return t;
+      }
+
+      var r = tab().rejoin(
+        roomCut(
+          {
+            4: [0, 50, 1000, 50],
+          },
+          {
+            4: [290, 300],
+          },
+        ),
+      );
+      expect(encoded(r.outbox.queue), [
+        eraseRuns(4, [300, 307]),
+      ]);
+      expect(r.board.strokes.single.parts, [290, 307]);
+      r = tab().rejoin(
+        roomCut(
+          {
+            4: [0, 50, 1000, 50],
+          },
+          {
+            4: [290, 310],
+          },
+        ),
+      );
+      expect(r.outbox.queue, isEmpty);
+      expect(r.board.strokes.single.parts, [290, 310]);
+      // Together with the room's parts it leaves nothing: hidden until the
+      // removal is applied.
+      r = tab().rejoin(
+        roomCut(
+          {
+            4: [0, 50, 1000, 50],
+          },
+          {
+            4: [0, 294, 307, 1000],
+          },
+        ),
+      );
+      expect(encoded(r.outbox.queue), [
+        eraseRuns(4, [294, 307]),
+      ]);
+      expect(r.board.strokes, isEmpty);
+      // Gone from the room's board: applied or erased by someone.
+      r = tab().rejoin(room({}));
+      expect(r.outbox.queue, isEmpty);
+    });
+
+    test('005 FR-14 (Q18): an own stroke whose start went out only on the lost '
+        'connection and was never applied, erased in part before and after '
+        'the loss, is sent again as drawn and then its removal, rounded; '
+        'erased completely, never', () {
+      _Tab tab() {
+        final t = _Tab();
+        t.drawLine([const Offset(0, 0), const Offset(1000, 0)]);
+        t.sendAll(); // start, point, end; unanswered
+        t.eraseWith(Tool.erase, 4, [const Offset(500.5, 0)]); // held
+        t.lose();
+        expect(t.board.unsure, {0});
+        return t;
+      }
+
+      final t = tab();
+      t.eraseWith(Tool.erase, 4, [const Offset(200.5, 0)]); // exact
+      expect(heldAs(t.o), [
+        [
+          0,
+          0,
+          [494, 507],
+        ],
+      ]);
+      expect(t.board.strokes.single.exact, [(from: 194.5, to: 206.5)]);
+      final r = t.rejoin(room({}));
+      expect(encoded(r.outbox.queue), [
+        startAt([0, 0]),
+        ptJson(1000, 0),
+        endJson,
+      ]);
+      expect(heldAs(r.outbox), [
+        [
+          0,
+          0,
+          [194, 207, 494, 507],
+        ],
+      ]);
+      expect(shows(r.board), [
+        [
+          null,
+          0,
+          [0, 0, 1000, 0],
+          [194, 207, 494, 507],
+          null,
+        ],
+      ]);
+      t.board = r.board;
+      t.o = r.outbox;
+      expect(t.flushWire(), [
+        startAt([0, 0]),
+        ptJson(1000, 0),
+        endJson,
+      ]);
+      t.answer(5);
+      expect(t.flushWire(), [
+        eraseRuns(5, [194, 207, 494, 507]),
+      ]);
+      // Erased completely once rounded: dropped with its removal.
+      final u = tab();
+      u.eraseWith(Tool.erase, 4, [
+        const Offset(-10, 0),
+        const Offset(993.5, 0),
+      ]);
+      expect(u.board.strokes, hasLength(1));
+      final gone = u.rejoin(room({}));
+      expect(gone.outbox.queue, isEmpty);
+      expect(gone.outbox.held, isEmpty);
+      expect(gone.board.strokes, isEmpty);
+    });
+
+    test('005 FR-18, cut, erased while Reconnecting: each part keeps what the '
+        'drawer\'s board showed erased, rounded to its own marks (gaps only '
+        'widen); part 1\'s removal by number in its place, part 2 sent as '
+        'drawn then its removal, held at the place of the first erasure', () {
+      _Tab tab() {
+        final t = _Tab();
+        t.drawLine([
+          const Offset(0, 0),
+          const Offset(400, 0),
+          const Offset(1000, 0),
+        ]);
+        t.send();
+        t.answer(7);
+        t.send(); // both points; the end queued
+        t.lose();
+        return t;
+      }
+
+      final incoming = room({
+        7: [0, 0, 400, 0],
+      });
+      final t = tab();
+      for (final x in [200.0, 700.0, 400.0]) {
+        t.eraseWith(Tool.erase, 4, [Offset(x, 0)]);
+      }
+      expect(t.board.strokes.single.exact, [
+        (from: 194, to: 206),
+        (from: 694, to: 706),
+        (from: 394, to: 406),
+      ]);
+      final r = t.rejoin(incoming, cutStroke: 7, cutCount: 2);
+      expect(encoded(r.outbox.queue), [
+        startAt([400, 0]),
+        ptJson(1000, 0),
+        endJson,
+        eraseRuns(7, [485, 515, 985, 1000]),
+      ]);
+      expect([for (final i in r.outbox.queue) i.local], [1, 1, 1, null]);
+      expect(heldAs(r.outbox), [
+        [
+          1,
+          0,
+          [0, 10, 490, 510],
+        ],
+      ]);
+      expect(shows(r.board), [
+        [
+          7,
+          null,
+          [0, 0, 400, 0],
+          [485, 515, 985, 1000],
+          null,
+        ],
+        [
+          null,
+          1,
+          [400, 0, 1000, 0],
+          [0, 10, 490, 510],
+          null,
+        ],
+      ]);
+      expect(r.board.strokes.last.before, 1);
+      expect(r.board.unsure, isEmpty);
+      t.board = r.board;
+      t.o = r.outbox;
+      expect(t.flushWire(), [
+        startAt([400, 0]),
+        ptJson(1000, 0),
+        endJson,
+        eraseRuns(7, [485, 515, 985, 1000]),
+      ]);
+      t.answer(9);
+      expect(t.flushWire(), [
+        eraseRuns(9, [0, 10, 490, 510]),
+      ]);
+
+      // A first part left with nothing: removed whole.
+      final u = tab();
+      u.eraseWith(Tool.erase, 4, [const Offset(-10, 0), const Offset(395, 0)]);
+      var s = u.rejoin(incoming, cutStroke: 7, cutCount: 2);
+      expect(encoded(s.outbox.queue), [
+        startAt([400, 0]),
+        ptJson(1000, 0),
+        endJson,
+        eraseJson([7]),
+      ]);
+      expect(heldAs(s.outbox), [
+        [
+          1,
+          0,
+          [0, 2],
+        ],
+      ]);
+      expect(shows(s.board), [
+        [
+          null,
+          1,
+          [400, 0, 1000, 0],
+          [0, 2],
+          null,
+        ],
+      ]);
+      // A second part left with nothing: never sent, nor its removal.
+      final v = tab();
+      v.eraseWith(Tool.erase, 4, [const Offset(399, 0), const Offset(1010, 0)]);
+      s = v.rejoin(incoming, cutStroke: 7, cutCount: 2);
+      expect(encoded(s.outbox.queue), [
+        eraseRuns(7, [982, 1000]),
+      ]);
+      expect(s.outbox.held, isEmpty);
+      expect(shows(s.board), [
+        [
+          7,
+          null,
+          [0, 0, 400, 0],
+          [982, 1000],
+          null,
+        ],
+      ]);
+      // Nothing erased: as spec 004, part 1 shown as the room has it.
+      s = tab().rejoin(
+        roomCut(
+          {
+            7: [0, 0, 400, 0],
+          },
+          {
+            7: [100, 200],
+          },
+        ),
+        cutStroke: 7,
+        cutCount: 2,
+      );
+      expect(encoded(s.outbox.queue), [
+        startAt([400, 0]),
+        ptJson(1000, 0),
+        endJson,
+      ]);
+      expect(s.outbox.held, isEmpty);
+      expect(
+        [for (final x in s.board.strokes) x.parts],
+        [
+          [100, 200],
+          <int>[],
+        ],
+      );
+    });
+
+    test('005 FR-18 (Q26), cut, erased before the loss: those erasures, '
+        'rounded to the whole stroke\'s marks, are rounded again to each '
+        'part\'s; a short first part they cover goes whole', () {
+      final t = _Tab();
+      t.drawLine([
+        const Offset(0, 0),
+        const Offset(400, 0),
+        const Offset(1000, 0),
+      ]);
+      t.send();
+      t.answer(7);
+      t.send(); // the end queued
+      t.eraseWith(Tool.erase, 4, [const Offset(400.5, 0)]); // before the loss
+      expect(t.board.strokes.single.parts, [394, 407]);
+      t.lose();
+      t.eraseWith(Tool.erase, 4, [const Offset(700.5, 0)]); // after it
+      final r = t.rejoin(
+        room({
+          7: [0, 0, 400, 0],
+        }),
+        cutStroke: 7,
+        cutCount: 2,
+      );
+      expect(encoded(r.outbox.queue), [
+        startAt([400, 0]),
+        ptJson(1000, 0),
+        endJson,
+        eraseRuns(7, [985, 1000]),
+      ]);
+      expect(heldAs(r.outbox), [
+        [
+          1,
+          0,
+          [0, 12, 490, 511],
+        ],
+      ]);
+      // A first part of 4.5 px inside an erasure rounded to the whole
+      // stroke's 1 px marks: removed whole.
+      final u = _Tab();
+      u.drawLine([
+        const Offset(0, 0),
+        const Offset(4.5, 0),
+        const Offset(1000, 0),
+      ]);
+      u.send();
+      u.answer(7);
+      u.send();
+      u.eraseWith(Tool.erase, 4, [const Offset(0, 0)]);
+      expect(u.board.strokes.single.parts, [0, 6]);
+      u.lose();
+      final s = u.rejoin(
+        room({
+          7: [0, 0, 4.5, 0],
+        }),
+        cutStroke: 7,
+        cutCount: 2,
+      );
+      expect(encoded(s.outbox.queue), [
+        startAt([4.5, 0]),
+        ptJson(1000, 0),
+        endJson,
+        eraseJson([7]),
+      ]);
+      expect(heldAs(s.outbox), [
+        [
+          1,
+          0,
+          [0, 2],
+        ],
+      ]);
+      expect(s.board.strokes.map((x) => x.local), [1]);
+    });
+
+    test('005: with the Stroke eraser, spec 004 FR-14\'s first bullet is '
+        'unchanged: a cut stroke erased while Reconnecting goes whole, only '
+        'its first part\'s removal is sent (FR-28)', () {
+      final t = _Tab();
+      t.drawLine([
+        const Offset(0, 0),
+        const Offset(400, 0),
+        const Offset(1000, 0),
+      ]);
+      t.send();
+      t.answer(7);
+      t.send();
+      t.lose();
+      t.eraseWith(Tool.strokeErase, 4, [const Offset(700, 0)]);
+      expect(t.board.strokes, isEmpty);
+      final r = t.rejoin(
+        room({
+          7: [0, 0, 400, 0],
+        }),
+        cutStroke: 7,
+        cutCount: 2,
+      );
+      expect(encoded(r.outbox.queue), [
+        eraseJson([7]),
+      ]);
+      expect(r.outbox.held, isEmpty);
+      expect(r.board.strokes, isEmpty);
+    });
+
+    test('005 new life: a stroke in doubt whose exact spans round out to all '
+        'of it is not sent at all (FR-17, FR-18, FR-3)', () {
+      final t = _Tab();
+      t.drawLine([const Offset(0, 0), const Offset(1000, 0)]); // local 0
+      t.send();
+      t.answer(7); // its point and end queued
+      t.lose();
+      // All but 0.3 px at its end: exact, so not removed whole.
+      t.eraseWith(Tool.erase, 4, [
+        const Offset(-10, 0),
+        const Offset(993.7, 0),
+      ]);
+      final exact = t.board.strokes.single.exact!.single;
+      expect([exact.from, exact.to], [0, closeTo(999.7, 1e-9)]);
+      expect(unsentWhole(t.board, t.o), isEmpty);
+      final r = t.rejoin(room({}), sameLife: false);
+      expect(r.board.strokes, isEmpty);
+      expect(r.outbox.queue, isEmpty);
+      expect(r.outbox.held, isEmpty);
+    });
+
+    test('005 new life (FR-17, Q19): own strokes sent whole, then new removals '
+        'of every part the drawer\'s board shows erased, in the order of '
+        'each stroke\'s first erasure; old removals dropped; a stroke started '
+        'meanwhile does not wait for them; unsentWhole is what is sent', () {
+      final t = _Tab();
+      t.board = room({
+        4: [0, 100, 1000, 100],
+      });
+      t.drawLine([const Offset(0, 0), const Offset(1000, 0)]); // local 0
+      t.send();
+      t.answer(7); // its point and end queued
+      t.drawLine([const Offset(0, 50), const Offset(1000, 50)]); // local 1
+      t.send(); // (only 0's point: 1 waits for nothing yet)
+      t.eraseWith(Tool.erase, 4, [const Offset(300.5, 50)]); // local 1 first
+      t.eraseWith(Tool.erase, 4, [const Offset(100.5, 0)]); // then local 0
+      t.eraseWith(Tool.erase, 4, [const Offset(500.5, 100)]); // another's
+      t.drawLine([const Offset(0, 75), const Offset(1000, 75)]); // local 2
+      t.lose();
+      t.eraseWith(Tool.erase, 4, [const Offset(800.5, 0)]); // exact on 0
+      expect(t.board.strokes[1].exact, [(from: 794.5, to: 806.5)]);
+      final whole = unsentWhole(t.board, t.o);
+      final r = t.rejoin(
+        room({
+          0: [99, 99],
+        }),
+        sameLife: false,
+      );
+      expect(shows(r.board), [
+        [
+          0,
+          null,
+          [99, 99],
+          <int>[],
+          null,
+        ],
+        [
+          null,
+          0,
+          [0, 0, 1000, 0],
+          [94, 107, 794, 807],
+          null,
+        ],
+        [
+          null,
+          1,
+          [0, 50, 1000, 50],
+          [294, 307],
+          null,
+        ],
+        [
+          null,
+          2,
+          [0, 75, 1000, 75],
+          <int>[],
+          null,
+        ],
+      ]);
+      expect(
+        shows((
+          strokes: whole,
+          drawing: null,
+          lastPointMs: null,
+          nextLocal: 0,
+          color: 0,
+          width: 4,
+          notice: false,
+          tool: Tool.draw,
+          eraser: 12,
+          erase: null,
+          unstarted: null,
+          unsure: const <int>{},
+        )),
+        shows(r.board).sublist(1),
+      );
+      final next = t.o.nextSeq;
+      expect(encoded(r.outbox.queue), [
+        startAt([0, 0]),
+        ptJson(1000, 0),
+        endJson,
+        startAt([0, 50]),
+        ptJson(1000, 50),
+        endJson,
+        startAt([0, 75]),
+        ptJson(1000, 75),
+        endJson,
+      ]);
+      expect({for (final i in r.outbox.queue) i.seq}, {next});
+      // Local 1 was erased first, so its removal comes first; at the next
+      // seq, so nothing queued, nor a stroke continuing, waits for them.
+      expect(heldAs(r.outbox), [
+        [
+          1,
+          next,
+          [294, 307],
+        ],
+        [
+          0,
+          next,
+          [94, 107, 794, 807],
+        ],
+      ]);
+      expect(r.outbox.nextSeq, next);
+      expect(r.board.unsure, isEmpty);
+      t.board = r.board;
+      t.o = r.outbox;
+      // Nothing waits for the new removals: all three strokes go out.
+      expect(t.flushWire(), hasLength(9));
+      // A later erase removes local 1 whole: a stroke started after it waits
+      // for it (003 FR-30).
+      t.eraseWith(Tool.strokeErase, 4, [const Offset(500, 50)]);
+      t.drawLine([const Offset(0, 90), const Offset(1000, 90)]); // local 3
+      expect(t.flushWire(), isEmpty);
+      t.answer(20);
+      t.answer(21);
+      t.answer(22);
+      // Released at their answers, they go out together, then local 3.
+      expect(t.flushWire(), [
+        partsJson(
+          [20, 21],
+          [
+            encodeRuns([94, 107, 794, 807]),
+            '',
+          ],
+        ),
+        startAt([0, 90]),
+        ptJson(1000, 90),
+        endJson,
+      ]);
+    });
+
+    test('005 FR-13: 500 removals with FR-18\'s among them, each carrying as '
+        'many parts as it can, take at most 200 erase messages of at most '
+        '1024 bytes', () {
+      final t = _Tab();
+      t.board = withSelection(t.board, width: 2);
+      // A 10,000 px stroke the server cuts in the middle.
+      t.drawLine([
+        const Offset(0, 0),
+        const Offset(5000, 0),
+        const Offset(10000, 0),
+      ]);
+      t.send();
+      t.answer(7);
+      t.send();
+      t.lose();
+      // Small erasures 10 px wide every 20 px: 250 parts on each part.
+      for (var i = 0; i < 500; i++) {
+        t.eraseWith(Tool.erase, 4, [Offset(10.0 + 20 * i, 0)]);
+      }
+      final r = t.rejoin(
+        room({
+          7: [0, 0, 5000, 0],
+        }),
+        cutStroke: 7,
+        cutCount: 2,
+      );
+      expect(r.outbox.held.single.runs, hasLength(2 * 250));
+      t.board = r.board;
+      t.o = r.outbox;
+      // 498 others' removals of 500 parts each, behind FR-18's.
+      t.o = queueRemovals(t.o, const [], [
+        for (var n = 0; n < 498; n++)
+          cutOf(other(1000000000000000 + n), heaviest(n % 2)),
+      ]);
+      final sent = t.flushWire();
+      t.answer(8000000000000000);
+      sent.addAll(t.flushWire());
+      final erases = [
+        for (final m in sent)
+          if (m.contains('"erase"')) m,
+      ];
+      expect([
+        for (final m in erases)
+          ...(jsonDecode(m) as Map<String, dynamic>)['strokes'] as List,
+      ], hasLength(500));
+      expect(erases.length, lessThanOrEqualTo(200));
+      for (final m in erases) {
+        expect(utf8.encode(m).length, lessThanOrEqualTo(1024));
+      }
+    });
   });
 }
 
@@ -2445,7 +3261,54 @@ class _Tab {
     if (r.local != null) board = answerStroke(board, r.local!, number);
   }
 
-  void lose() => o = lostConnection(o);
+  /// The connection is lost, as RoomClient handles it (005 plan Algorithm:
+  /// RoomClient): the strokes the server may have cut are marked first.
+  void lose() {
+    board = withUnsure(board, {...board.unsure, ...unsureStrokes(board, o)});
+    o = lostConnection(o);
+  }
+
+  /// A stroke through [ps], 16 ms apart, released unless [release] is false.
+  void drawLine(List<Offset> ps, {bool release = true}) {
+    _step((b) => pressStroke(b, ps.first, now));
+    for (final p in ps.skip(1)) {
+      now += 16;
+      _step((b) => moveStroke(b, p, now));
+    }
+    if (release) this.release();
+  }
+
+  /// One erase with [tool] and hit distance [hit] along [path] (a press,
+  /// moves, a release) by the board's erase step, each step's removals and
+  /// cuts queued as RoomClient queues them (005 FR-1, FR-28).
+  void eraseWith(Tool tool, double hit, List<Offset> path) {
+    void take(BoardStep r) {
+      board = r.board;
+      o = queueRemovals(o, r.removed, r.cut);
+    }
+
+    board = withEraser(
+      board.tool == tool ? board : selectTool(board, tool),
+      hit: hit,
+    );
+    take(pressBoard(board, path.first, now));
+    for (final p in path.skip(1)) {
+      take(moveBoard(board, p, now));
+    }
+    take(releaseBoard(board, null, now));
+  }
+
+  /// Every send until none is due, as wire strings.
+  List<String> flushWire() {
+    final out = <String>[];
+    while (true) {
+      now += strokeSpacingMs;
+      final r = nextStrokeSend(o, now);
+      o = r.outbox;
+      if (r.send == null) return out;
+      out.add(encode(r.send!));
+    }
+  }
 
   ({Board board, StrokeOutbox outbox}) rejoin(
     Board incoming, {

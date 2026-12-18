@@ -392,14 +392,18 @@ class TabLogModel {
 /// tab's cut), then sends `welcome` with the room life, the replayed answers
 /// from `seen`, the board and `ready` with the cut. Nothing that arrives over
 /// a removed connection is applied. The life ends when the last participant
-/// is removed (not by a join's removal) or at a restart. It also checks P3/P4
+/// is removed (not by a join's removal) or at a restart. Spec 005: removals
+/// of parts are applied by union of runs (full -> deleted, impossible ones
+/// ignored, only the applied ones forwarded), the board sent to a joiner
+/// carries each cut stroke's runs after its end, and a `points` taking a
+/// stroke past 10,000 px is discarded (005 Algorithm: Server). It also checks P3/P4
 /// within a room life: every point coordinate the test draws is unique, so a
 /// coordinate applied twice is an own change applied twice, except a second
 /// part's start at a cut stroke's last applied point (FR-13, FR-14).
 class LifeRoom {
   final participants = <Conn>[];
   final conns = <Conn>[];
-  final strokes = <int, ({int color, double width, List<double> points})>{};
+  final strokes = <int, ServerStroke>{};
   final done = <int>{};
   final logs = <int, TabLogModel>{};
   final applied = <(double, double)>{};
@@ -412,6 +416,7 @@ class LifeRoom {
   var earlierRemoved = 0;
   var restarts = 0;
   var emptied = 0;
+  var wholeApplied = 0, cutsApplied = 0, fullByParts = 0, discarded = 0;
 
   Conn join(int tab, int conn, int seen) {
     final c = Conn(tab, conn);
@@ -434,6 +439,9 @@ class LifeRoom {
     for (final MapEntry(key: n, value: s) in strokes.entries) {
       c.down.add(start(n, s.color, s.width, [...s.points]));
       if (done.contains(n)) c.down.add(end(n));
+      if (done.contains(n) && s.runs.isNotEmpty) {
+        c.down.add(erase([n], [encodeRuns(s.runs)]));
+      }
     }
     c.down.add(
       Message(type: MessageType.READY, stroke: log.cutStroke, count: log.cutCount),
@@ -462,7 +470,7 @@ class LifeRoom {
         if (c.drawing != null) return;
         final n = next++;
         _apply(m.points!, isStart: true);
-        strokes[n] = (color: m.color!, width: m.width!, points: [...m.points!]);
+        strokes[n] = ServerStroke(m.color!, m.width!, [...m.points!]);
         c.drawing = n;
         logs[c.tab]!.answers.add(n);
         if (c.alive) c.down.add(accepted(n));
@@ -470,6 +478,11 @@ class LifeRoom {
       case MessageType.POINTS:
         final n = c.drawing;
         if (n == null) return;
+        final ps = strokes[n]!.points;
+        if (lineLength([...ps, ...m.points!]) > maxLineLength) {
+          discarded++;
+          return;
+        }
         _apply(m.points!, isStart: false);
         strokes[n]!.points.addAll(m.points!);
         _others(c, pointsMsg(n, [...m.points!]));
@@ -477,15 +490,30 @@ class LifeRoom {
         if (c.drawing == null) return;
         _finish(c);
       case MessageType.ERASE:
-        final gone = [
-          for (final n in m.strokes!)
-            if (done.contains(n) && strokes.containsKey(n)) n,
-        ];
-        for (final n in gone) {
+        final ns = <int>[], parts = <String>[];
+        for (final (i, n) in m.strokes!.indexed) {
+          final s = strokes[n];
+          if (s == null || !done.contains(n)) continue;
+          final d = decodeParts(m.parts![i])!;
+          if (d.whole) {
+            wholeApplied++;
+          } else {
+            if (!partsFit(d.runs, lineLength(s.points))) continue;
+            s.runs = unionRuns(s.runs, d.runs);
+            cutsApplied++;
+            if (!listEquals(s.runs, const [0, maxMarks])) {
+              ns.add(n);
+              parts.add(m.parts![i]);
+              continue;
+            }
+            fullByParts++;
+          }
           strokes.remove(n);
           done.remove(n);
+          ns.add(n);
+          parts.add(m.parts![i]);
         }
-        if (gone.isNotEmpty) _others(c, erase(gone));
+        if (ns.isNotEmpty) _others(c, erase(ns, parts));
       default:
         fail('unexpected ${m.type}');
     }
@@ -560,6 +588,11 @@ class LossTab {
   int? life, newLife;
   var sameLife = 0, newLives = 0, splits = 0, unstarted = 0, losses = 0;
 
+  /// Spec 005: erases that cut a stroke in doubt (exact spans); own strokes
+  /// the server cut with erased parts (before or after the loss) at a
+  /// readmission; own strokes with exact spans resolved otherwise.
+  var exactCuts = 0, resolvedCut = 0, resolvedWhole = 0;
+
   void join() {
     conn = room.join(tab, conns++, o.seen);
     connected = false;
@@ -574,7 +607,11 @@ class LossTab {
     c
       ..alive = false
       ..down.clear();
-    if (connected) o = lostConnection(o);
+    if (connected) {
+      // RoomClient marks the strokes the server may have cut first (005 D5).
+      board = withUnsure(board, {...board.unsure, ...unsureStrokes(board, o)});
+      o = lostConnection(o);
+    }
     connected = false;
     incoming = null;
     conn = null;
@@ -603,6 +640,14 @@ class LossTab {
         final into = incoming;
         if (into == null) return; // the first admission's
         final same = newLife == life;
+        for (final s in board.strokes) {
+          if (s.local == null) continue;
+          if (same && s.number != null && s.number == m.stroke) {
+            if (s.exact != null || s.parts.isNotEmpty) resolvedCut++;
+          } else if (s.exact != null) {
+            resolvedWhole++;
+          }
+        }
         final r = readmit(
           board,
           into,
@@ -647,10 +692,23 @@ class LossTab {
     o = queueStroke(o, r.send, before ?? r.board.drawing);
   }
 
-  void eraseStrokes(List<Stroke> gone) {
-    if (gone.isEmpty) return;
-    board = removeLocally(board, gone);
-    o = queueRemovals(o, gone);
+  /// One erase with [tool] and hit distance [hit] along [path] by the
+  /// board's erase step, each step's removals and cuts queued as RoomClient
+  /// queues them (005 FR-1, FR-18, FR-28).
+  void eraseAt(Tool tool, double hit, List<Offset> path) {
+    void take(BoardStep r) {
+      board = r.board;
+      o = queueRemovals(o, r.removed, r.cut);
+      for (final c in r.cut) {
+        if (c.exact.isNotEmpty) exactCuts++;
+      }
+    }
+
+    take(pressBoard(erasingWith(board, hit, tool), path.first, 0));
+    for (final p in path.skip(1)) {
+      take(moveBoard(board, p, 0));
+    }
+    take(releaseBoard(board, null, 0));
   }
 
   bool get settled =>
@@ -2264,6 +2322,64 @@ void main() {
       ]);
     });
 
+    test('005 FR-18: on a stroke the server may have cut, the Eraser keeps '
+        'exactly what came within cutting distance, unrounded, adding each '
+        'span; nothing left -> removed whole; the Stroke eraser removes it '
+        'whole; a stroke not in doubt is rounded (D5, Q23)', () {
+      var b = withSelection(admittedBoard(0), width: 4);
+      b = pressStroke(b, Offset.zero, 0).board;
+      b = moveStroke(b, const Offset(1000, 0), 16).board;
+      b = releaseStroke(b, null, 16).board;
+      b = answerStroke(b, 0, 7);
+      b = applyStrokeMessage(
+        applyStrokeMessage(b, start(8, 1, 4, [0, 50, 1000, 50])),
+        end(8),
+      );
+      expect(b.unsure, isEmpty);
+      b = withUnsure(b, {0});
+      expect(b.unsure, {0});
+      expect(b.strokes.map((s) => (s.number, s.local)), [(7, 0), (8, null)]);
+      var r = pressBoard(eraser(b), const Offset(500.5, 0), 0);
+      expect(r.removed, isEmpty);
+      expect(r.cut.single.runs, isEmpty);
+      expect(r.cut.single.exact, [(from: 486.5, to: 514.5)]);
+      expect(identical(r.cut.single.stroke, b.strokes.first), isTrue);
+      expect(r.board.strokes.first.parts, isEmpty);
+      expect(r.board.strokes.first.exact, [(from: 486.5, to: 514.5)]);
+      expect(r.board.unsure, {0});
+      r = pressBoard(endErase(r.board), const Offset(100.5, 0), 0);
+      expect(r.cut.single.exact, [(from: 86.5, to: 114.5)]);
+      expect(r.board.strokes.first.exact, [
+        (from: 486.5, to: 514.5),
+        (from: 86.5, to: 114.5),
+      ]);
+      // Inside an exact gap: nothing (FR-4).
+      expect(
+        pressBoard(endErase(r.board), const Offset(500.5, 0), 0).cut,
+        isEmpty,
+      );
+      final cut = endErase(r.board);
+      // Not in doubt: rounded as any stroke.
+      final other = pressBoard(cut, const Offset(500.5, 50), 0);
+      expect(other.cut.single.runs, [486, 515]);
+      expect(other.cut.single.exact, isEmpty);
+      expect(other.board.strokes.last.exact, isNull);
+      // Erasing all that remains removes it whole.
+      final pressed = pressBoard(cut, const Offset(-20, 0), 0);
+      expect(pressed.cut, isEmpty);
+      final all = moveBoard(pressed.board, const Offset(1020, 0), 0);
+      expect(all.removed.map((s) => s.number), [7]);
+      expect(all.cut, isEmpty);
+      expect(all.board.strokes.map((s) => s.number), [8]);
+      // The Stroke eraser removes it whole at a touch (spec 004 FR-14).
+      final whole = pressBoard(
+        erasingWith(cut, 12, Tool.strokeErase),
+        const Offset(300, 0),
+        0,
+      );
+      expect(whole.removed.map((s) => s.number), [7]);
+    });
+
     test('a press at an end shortens the stroke: one piece (edge case)', () {
       final r = pressBoard(eraser(line), Offset.zero, 0);
       expect(r.cut.single.runs, [0, 14]);
@@ -2935,15 +3051,22 @@ void main() {
       );
 
       test(
-        'extended (004): random losses, readmissions before and after the '
-        'server noticed, and restarts; every board ends equal to the '
-        'server\'s and no own change is applied twice in a room life (P3, '
-        'P4, FR-8, FR-12 to FR-19, FR-23, FR-24)',
+        'extended (004, 005): random losses, readmissions before and after '
+        'the server noticed, and restarts, with partial and whole erasing by '
+        'both erasers while Connected and Reconnecting; every board ends '
+        'with the server\'s strokes and remaining pieces and no own change '
+        'is applied twice in a room life (P3, P4, FR-8, FR-12 to FR-19, '
+        'FR-23, FR-24; 005 FR-8 to FR-18, FR-23)',
         () {
           var losses = 0, before = 0, same = 0, lives = 0, restarts = 0;
           var cuts = 0, splits = 0, unstarted = 0, emptied = 0, strokes = 0;
+          var whole = 0, parts = 0, byParts = 0, exact = 0, withParts = 0;
+          var resolvedCut = 0, resolvedWhole = 0;
           for (var seed = 0; seed < 300; seed++) {
             final random = Random(seed);
+            // Erasing draws from its own stream, so the other events keep
+            // spec 004's mix.
+            final erasing = Random(seed + 7919);
             final room = LifeRoom();
             final tabs = [for (var t = 0; t < 4; t++) LossTab(t, room)];
             for (final t in tabs.take(3)) {
@@ -2984,8 +3107,35 @@ void main() {
               final done = [
                 for (final s in t.board.strokes)
                   if (s.done) s,
-              ]..shuffle(random);
-              t.eraseStrokes(done.take(1 + random.nextInt(2)).toList());
+              ];
+              if (done.isEmpty) return;
+              // An erase near a random place on a finished stroke (own or
+              // another's, in doubt or not; in doubt half the time when
+              // there is one), mostly with the Eraser.
+              final doubt = [
+                for (final s in done)
+                  if (t.board.unsure.contains(s.local)) s,
+              ];
+              final pick = doubt.isNotEmpty && erasing.nextBool()
+                  ? doubt
+                  : done;
+              final ps = pick[erasing.nextInt(pick.length)].points;
+              final i = erasing.nextInt(ps.length ~/ 2);
+              final j = min(i + 1, ps.length ~/ 2 - 1);
+              final f = erasing.nextDouble();
+              final at = Offset(
+                ps[2 * i] + (ps[2 * j] - ps[2 * i]) * f,
+                ps[2 * i + 1] + (ps[2 * j + 1] - ps[2 * i + 1]) * f,
+              );
+              Offset near() => at.translate(
+                erasing.nextDouble() * 30 - 15,
+                erasing.nextDouble() * 30 - 15,
+              );
+              t.eraseAt(
+                erasing.nextInt(4) == 0 ? Tool.strokeErase : Tool.erase,
+                eraserHits[erasing.nextInt(3)],
+                [for (var k = 1 + erasing.nextInt(3); k > 0; k--) near()],
+              );
             }
 
             for (var step = 0; step < 200; step++) {
@@ -2993,6 +3143,9 @@ void main() {
               now += random.nextInt(30);
               final t = tabs[random.nextInt(2)];
               final any = tabs[random.nextInt(tabs.length)];
+              // Erases also come between the other events, while
+              // Connected, Reconnecting and downloading alike.
+              if (erasing.nextInt(6) == 0) eraseOn(tabs[erasing.nextInt(2)]);
               switch (random.nextInt(24)) {
                 case 0 || 1 || 2 || 3 || 4 || 5:
                   drawOn(t);
@@ -3083,27 +3236,47 @@ void main() {
             }
             final server = [
               for (final MapEntry(key: n, value: s) in room.strokes.entries)
-                [n, s.color, s.width, s.points, true],
+                [n, s.color, s.width, s.points, true, s.runs, null],
             ];
             for (final t in tabs) {
               expect(
                 [
                   for (final s in t.board.strokes)
-                    [s.number, s.color, s.width, s.points, s.done],
+                    [
+                      s.number,
+                      s.color,
+                      s.width,
+                      s.points,
+                      s.done,
+                      s.parts,
+                      s.exact,
+                    ],
                 ],
                 server,
                 reason: 'seed $seed, tab ${t.tab}',
               );
               expect(t.board.drawing, isNull, reason: 'seed $seed');
               expect(t.board.unstarted, isNull, reason: 'seed $seed');
+              expect(t.board.unsure, isEmpty, reason: 'seed $seed');
             }
             expect(room.twice, 0, reason: 'seed $seed: applied twice');
+            expect(room.discarded, 0, reason: 'seed $seed: past 10,000 px');
+            whole += room.wholeApplied;
+            parts += room.cutsApplied;
+            byParts += room.fullByParts;
+            withParts += [
+              for (final s in room.strokes.values)
+                if (s.runs.isNotEmpty) s,
+            ].length;
             for (final t in tabs) {
               losses += t.losses;
               same += t.sameLife;
               lives += t.newLives;
               splits += t.splits;
               unstarted += t.unstarted;
+              exact += t.exactCuts;
+              resolvedCut += t.resolvedCut;
+              resolvedWhole += t.resolvedWhole;
             }
             before += room.earlierRemoved;
             restarts += room.restarts;
@@ -3116,7 +3289,11 @@ void main() {
             'P3 extended: losses $losses, readmissions $same same life '
             '($before before the server noticed), $lives into a new life; '
             'restarts $restarts, lives emptied $emptied; cuts $cuts, split '
-            '$splits, unstarted $unstarted; strokes at the end $strokes',
+            '$splits, unstarted $unstarted; strokes at the end $strokes; '
+            'removals applied: whole $whole, of parts $parts (full '
+            '$byParts); cuts of strokes in doubt $exact, resolved cut '
+            '$resolvedCut, not cut $resolvedWhole; strokes with erased '
+            'parts at the end $withParts',
           );
           // Not a vacuous pass: each kind of event happened many times.
           expect(losses, greaterThan(300));
@@ -3128,6 +3305,12 @@ void main() {
           expect(splits, greaterThan(20));
           expect(unstarted, greaterThan(2));
           expect(strokes, greaterThan(300));
+          expect(whole, greaterThan(30));
+          expect(parts, greaterThan(150));
+          expect(exact, greaterThan(100));
+          expect(resolvedCut, greaterThan(10));
+          expect(resolvedWhole, greaterThan(20));
+          expect(withParts, greaterThan(100));
         },
       );
     },

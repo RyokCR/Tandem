@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math' show max;
 
 import 'protocol.g.dart';
 import 'stretches.dart';
@@ -115,7 +116,10 @@ List<int>? _runsOf(Message m) {
 /// FR-13, 004 FR-23), any other waits as an `erase` item (FR-12). Each
 /// joins the stroke's unsent removal (queued item or held entry) where it
 /// already is, a whole removal replacing it, a cut uniting with it (005
-/// FR-13, FR-14); a stroke with none gets a new one with the next seq. A
+/// FR-13, FR-14); a stroke with none gets a new one with the next seq.
+/// Strokes started afterwards wait for it either way (003 FR-30): the next
+/// seq ends above every removal touched (a new room life's removals start
+/// at it, 005 FR-17). A
 /// cut is held also when none of its stroke's changes was sent (005 FR-15);
 /// one with only exact spans makes or keeps an entry with no runs, never
 /// sent (005 D5). An own unanswered stroke removed whole whose start is
@@ -149,6 +153,7 @@ StrokeOutbox queueRemovals(
       } else if (at >= 0) {
         final h = held[at];
         held[at] = (local: local, seq: h.seq, runs: _unite(h.runs, runs));
+        seq = max(seq, h.seq + 1);
       } else {
         held.add((local: local, seq: seq++, runs: runs));
       }
@@ -166,6 +171,7 @@ StrokeOutbox queueRemovals(
         seq: i.seq,
         local: null,
       );
+      seq = max(seq, i.seq + 1);
     } else {
       queue.add((message: _erase(n, runs), seq: seq++, local: null));
     }
@@ -268,6 +274,71 @@ StrokeOutbox lostConnection(StrokeOutbox o) {
     lastSentMs: o.lastSentMs,
   );
 }
+
+/// The own strokes on [b] the server may have cut (005 Definitions: stroke
+/// the server may have cut; D5), by local: whose start may have been applied
+/// (numbered, or sent and awaiting its answer) and whose end is not known
+/// applied (in progress, or its `end` still queued or in flight; an end the
+/// server applied before answering a later start is trimmed from
+/// [StrokeOutbox.inFlight] by [takeAnswer]). Called at a loss, before
+/// [lostConnection].
+Set<int> unsureStrokes(Board b, StrokeOutbox o) {
+  final ending = {
+    for (final i in [...o.inFlight, ...o.queue])
+      if (i.message.type == MessageType.END) i.local,
+  };
+  return {
+    for (final s in b.strokes)
+      if (s.local case final local?)
+        if ((s.number != null || o.awaiting.contains(local)) &&
+            (b.drawing == local || ending.contains(local)))
+          local,
+  };
+}
+
+/// The own strokes [readmit] sends whole into a new room life (004 FR-17,
+/// FR-24; 005 FR-17): those on [visible] not fully applied (unnumbered, with
+/// items queued, or in progress), numbers cleared, each showing erased what
+/// [visible] shows, rounded to its own cut marks (exact spans included,
+/// 005 D5); a stroke that rounding leaves with nothing is never sent (005
+/// FR-15). For the leave confirmation of a tab showing the updated message
+/// (005 FR-33).
+List<Stroke> unsentWhole(Board visible, StrokeOutbox o) {
+  bool queued(int local) => o.queue.any((i) => i.local == local);
+  return [
+    for (final s in visible.strokes)
+      if (s.local case final local?)
+        if (s.number == null || queued(local) || visible.drawing == local)
+          if (_rounded(s) case final parts when !_full(parts))
+            _settled(s, null, parts),
+  ];
+}
+
+/// What [s] shows erased, rounded to its own cut marks: its runs and its
+/// exact spans rounded out (005 FR-18, FR-23).
+List<int> _rounded(Stroke s) {
+  final exact = s.exact;
+  if (exact == null || exact.isEmpty) return s.parts;
+  return unionRuns(s.parts, roundOut(exact, lineLength(s.points)));
+}
+
+/// Runs that erase the whole line (005 FR-3).
+bool _full(List<int> runs) =>
+    runs.length == 2 && runs[0] == 0 && runs[1] == maxMarks;
+
+/// [s] numbered [number] showing [parts] erased, with no exact spans.
+Stroke _settled(Stroke s, int? number, List<int> parts) => (
+  number: number,
+  local: s.local,
+  color: s.color,
+  width: s.width,
+  points: s.points,
+  done: s.done,
+  before: s.before,
+  parts: parts,
+  exact: null,
+  lengthBefore: s.lengthBefore,
+);
 
 /// Unsent changes: queued or held; in-flight ones don't count (004 FR-20,
 /// Q29, Q31).
@@ -394,33 +465,48 @@ OutboxStep nextStrokeSend(StrokeOutbox o, int nowMs) {
   );
 }
 
-/// The merge at a readmission's `ready` (004 plan D7, Algorithm: readmit):
-/// [visible] is the board the participant kept using, [incoming] the room's
-/// board downloaded since `welcome`, [o] the outbox after the replayed
-/// answers; [sameLife]: the `welcome`'s room life is the tab's; [cutStroke],
-/// [cutCount]: `ready`'s stroke the server ended at its last applied point
-/// and how many points it kept. FR-8, FR-12 to FR-19, FR-23, FR-24.
+/// The merge at a readmission's `ready` (004 plan D7, Algorithm: readmit;
+/// 005 plan Algorithm: readmit): [visible] is the board the participant kept
+/// using, [incoming] the room's board downloaded since `welcome`, [o] the
+/// outbox after the replayed answers; [sameLife]: the `welcome`'s room life
+/// is the tab's; [cutStroke], [cutCount]: `ready`'s stroke the server ended
+/// at its last applied point and how many points it kept. A stroke's
+/// `parts` is what the board shows erased of it. 004 FR-8, FR-12 to FR-19,
+/// FR-23, FR-24; 005 FR-8 to FR-18, FR-23.
 ///
-/// Same life: starts still awaiting an answer were never applied (Q32):
-/// they go out again, unless their stroke was erased (its held removal and
-/// every item dropped). An own numbered stroke drops its first a points (the
-/// applied ones: [cutCount], else its points on [incoming], else all) and
-/// its end if no point remains; remaining points become a second part whose
-/// start, at point a, goes right before them (FR-14, FR-12); erased while
-/// one stroke, they are dropped; a stroke in progress with no remaining point
-/// continues as an unstarted second part. An own stroke no longer on
-/// [visible] otherwise (refused, or numbered and erased) sends nothing more.
-/// Removals of strokes gone from [incoming] were applied and are dropped; the
-/// others keep their strokes hidden. The board is [incoming] plus the own
-/// strokes not fully applied, in [visible]'s order.
+/// Same life: starts still awaiting an answer were never applied (Q32): they
+/// go out again; erased completely (gone from [visible]), with their held
+/// removal and every item dropped; erased in part, as drawn and then their
+/// held removal, of what [visible] shows rounded (005 FR-14, Q18). An own
+/// numbered stroke drops its first a points (the applied ones: [cutCount],
+/// else its points on [incoming], else all) and its end if no point remains;
+/// remaining points become a second part whose start, at point a, goes right
+/// before them (FR-14, FR-12); erased while one stroke, they are dropped; a
+/// stroke in progress with no remaining point continues as an unstarted
+/// second part. What [visible] shows erased of such a stroke (its runs and
+/// the exact spans of a stroke the server may have cut) becomes its removal,
+/// rounded to its marks; for a cut stroke, each part's, by [splitErased]:
+/// part 1 by number in the stroke's removal's place (removed whole if
+/// nothing is left of it), part 2 held at that place (never sent, nor its
+/// items, if nothing is left of it) (005 FR-18, Q23, Q26). An own stroke no
+/// longer on [visible] otherwise (refused, or numbered and erased) sends
+/// nothing more. Every removal keeps only what [incoming] lacks: one of a
+/// stroke gone from [incoming], or all of whose parts it shows, was applied
+/// and is dropped (005 FR-9, FR-13, D6). The board is [incoming] with the
+/// remaining removals applied (FR-10), plus the own strokes not fully
+/// applied, in [visible]'s order.
 ///
-/// New life: every own stroke on [visible] not fully applied (unnumbered,
-/// with items queued, or in progress) is sent whole, numbers cleared; every
-/// removal, held or queued, is dropped; the board is [incoming] plus those
-/// strokes (FR-17 to FR-19, FR-24, Q15, Q27).
+/// New life: [unsentWhole] is sent whole; every removal, held or queued, is
+/// dropped; each of those strokes with erased parts gets a new removal of
+/// them, held until its start is accepted, in the order of the stroke's
+/// first erasure (its old removal's place), then the others; no stroke sent
+/// whole or in progress waits for them. The board is [incoming] plus those
+/// strokes (004 FR-17 to
+/// FR-19, FR-24, Q15, Q27; 005 FR-17, Q19).
 ///
-/// Either way [StrokeOutbox.lastSentMs] is kept: the outbox's first send goes
-/// at once, or 50 ms after the tab's last one if that is later (FR-12).
+/// Either way nothing is left in doubt ([Board.unsure] empty) and
+/// [StrokeOutbox.lastSentMs] is kept: the outbox's first send goes at once,
+/// or 50 ms after the tab's last one if that is later (FR-12).
 ({Board board, StrokeOutbox outbox}) readmit(
   Board visible,
   Board incoming,
@@ -433,13 +519,35 @@ OutboxStep nextStrokeSend(StrokeOutbox o, int nowMs) {
     for (final s in visible.strokes)
       if (s.local != null) s,
   ];
-  bool queued(int local) => o.queue.any((i) => i.local == local);
+  int eraseAt(List<OutboxItem> q, int n) => q.indexWhere(
+    (i) =>
+        i.message.type == MessageType.ERASE && i.message.strokes!.single == n,
+  );
   if (!sameLife) {
-    final whole = [
-      for (final s in own)
-        if (s.number == null || queued(s.local!) || visible.drawing == s.local)
-          _unnumbered(s),
-    ];
+    final whole = unsentWhole(visible, o);
+    // The place of each stroke's first erasure: its old removal's seq.
+    final numbers = {for (final s in own) s.local!: s.number};
+    int? place(int local) {
+      for (final h in o.held) {
+        if (h.local == local) return h.seq;
+      }
+      final n = numbers[local];
+      final at = n == null ? -1 : eraseAt(o.queue, n);
+      return at < 0 ? null : o.queue[at].seq;
+    }
+
+    // In the order of each stroke's first erasure, then the others.
+    final erased =
+        [
+          for (final (k, s) in whole.indexed)
+            if (s.parts.isNotEmpty) (k: k, s: s, at: place(s.local!)),
+        ]..sort((x, y) {
+          final a = x.at, b = y.at;
+          if (a != null && b != null && a != b) return a.compareTo(b);
+          if (a == null && b != null) return 1;
+          if (a != null && b == null) return -1;
+          return x.k.compareTo(y.k);
+        });
     return (
       board: _board(
         visible,
@@ -449,7 +557,13 @@ OutboxStep nextStrokeSend(StrokeOutbox o, int nowMs) {
       outbox: (
         queue: [for (final s in whole) ..._whole(s, o.nextSeq)],
         inFlight: const [],
-        held: const [],
+        // At the next seq, which no stroke queued or in progress exceeds: none
+        // waits for them (FR-17), and [queueRemovals] raises the next seq
+        // past one a later erase touches (003 FR-30).
+        held: [
+          for (final e in erased)
+            (local: e.s.local!, seq: o.nextSeq, runs: e.s.parts),
+        ],
         awaiting: const [],
         startSentMs: const {},
         nextSeq: o.nextSeq,
@@ -459,45 +573,96 @@ OutboxStep nextStrokeSend(StrokeOutbox o, int nowMs) {
     );
   }
 
-  // A held removal of a start never applied is dropped; its stroke, erased
-  // and so not on [visible], is dropped with every item below (FR-23,
-  // FR-24, Q32).
   final unknown = o.awaiting.toSet();
-  final gone = {
+  final onBoard = {for (final s in own) s.local!: s};
+  // A held removal of a start never applied goes with its stroke only when
+  // the stroke was erased completely (gone from [visible]); erased in part,
+  // it is resent as drawn and then its removal (005 FR-14, Q18; 004 FR-23,
+  // FR-24, Q32).
+  final held = [
     for (final h in o.held)
-      if (unknown.contains(h.local)) h.local,
-  };
+      if (!unknown.contains(h.local) || onBoard.containsKey(h.local)) h,
+  ];
   var queue = o.queue;
   var nextLocal = visible.nextLocal;
   var drawing = visible.drawing;
   var unstarted = visible.unstarted;
-  final parts = <int, Stroke?>{}; // own numbered local -> its second part
-  final onBoard = {for (final s in own) s.local!: s};
+  // Own local -> what the board shows for it: its second part, or the
+  // stroke rounded; null: nothing of its own (shown from incoming, or gone).
+  final replaced = <int, Stroke?>{};
   final locals = {
     for (final i in queue)
       if (i.local != null) i.local!,
     ?visible.drawing,
   };
+  void drop(int local) => queue = [
+    for (final i in queue)
+      if (i.local != local) i,
+  ];
+  // Stroke n's removal: null runs the whole stroke; in its place, or new.
+  // The next seq never changes here: a stroke in progress keeps its seq for
+  // every item, so none is held back behind a removal of it (FR-12).
+  void setRemoval(int n, List<int>? runs) {
+    final at = eraseAt(queue, n);
+    if (at >= 0) {
+      queue = [...queue]
+        ..[at] = (message: _erase(n, runs), seq: queue[at].seq, local: null);
+    } else if (runs == null || runs.isNotEmpty) {
+      queue = [
+        ...queue,
+        (message: _erase(n, runs), seq: o.nextSeq, local: null),
+      ];
+    }
+  }
+
   for (final local in locals) {
     final s = onBoard[local];
     if (s == null) {
       // Erased (numbered: only its removal goes, FR-14; unknown: nothing),
       // or refused.
-      queue = [
-        for (final i in queue)
-          if (i.local != local) i,
-      ];
+      drop(local);
       continue;
     }
     final n = s.number;
-    if (n == null) continue; // never sent, or unknown: goes out (again)
+    if (n == null) {
+      // Never sent, or unknown: goes out (again), then its held removal of
+      // what the board shows, rounded (005 FR-14, FR-15, FR-18).
+      if (s.exact == null) continue;
+      final parts = _rounded(s);
+      final at = held.indexWhere((h) => h.local == local);
+      if (_full(parts)) {
+        drop(local); // erased completely: never sent (004 FR-24)
+        if (at >= 0) held.removeAt(at);
+        replaced[local] = null;
+        continue;
+      }
+      replaced[local] = _settled(s, null, parts);
+      if (at >= 0) {
+        held[at] = (local: local, seq: held[at].seq, runs: parts);
+      } else {
+        held.add((local: local, seq: o.nextSeq, runs: parts));
+      }
+      continue;
+    }
     final k = s.points.length ~/ 2;
     final a = cutStroke == n ? cutCount! : _pointsOf(incoming, n) ?? k;
     if (a < k) {
+      // Cut: each part keeps erased what the board shows of it, rounded to
+      // its own marks (005 FR-18, Q23, Q26).
+      final at = eraseAt(queue, n);
+      final place = at < 0 ? null : queue[at].seq;
+      final e = splitErased(s.parts, s.exact ?? const [], s.points, a);
+      setRemoval(n, e.firstWhole ? null : e.first);
+      if (e.secondWhole) {
+        // Nothing left of part 2, never sent: nor its removal (004 FR-24).
+        drop(local);
+        replaced[local] = null;
+        continue;
+      }
       // A second part from point a (FR-14): the items keep their places,
       // its start goes right before its first point (FR-12).
       final l2 = nextLocal++;
-      parts[local] = (
+      replaced[local] = (
         number: null,
         local: l2,
         color: s.color,
@@ -505,12 +670,15 @@ OutboxStep nextStrokeSend(StrokeOutbox o, int nowMs) {
         points: s.points.sublist(2 * (a - 1)),
         done: s.done,
         before: s.before + a - 1,
-        parts: const [],
+        parts: e.second,
         exact: null,
         // The line drawn since the press counts across both parts (005
         // FR-30, D18).
         lengthBefore: s.lengthBefore + lineLength(s.points.sublist(0, 2 * a)),
       );
+      if (e.second.isNotEmpty) {
+        held.add((local: l2, seq: place ?? o.nextSeq, runs: e.second));
+      }
       if (drawing == local) drawing = l2;
       // The items carrying points are the stroke's last ones.
       var index = k - _carrying(queue, local);
@@ -538,13 +706,10 @@ OutboxStep nextStrokeSend(StrokeOutbox o, int nowMs) {
       continue;
     }
     // Every point applied: its end, if queued, stands as the server's.
-    queue = [
-      for (final i in queue)
-        if (i.local != local) i,
-    ];
+    drop(local);
     if (drawing == local) {
       final l2 = nextLocal++;
-      parts[local] = (
+      replaced[local] = (
         number: null,
         local: l2,
         color: s.color,
@@ -561,34 +726,35 @@ OutboxStep nextStrokeSend(StrokeOutbox o, int nowMs) {
       drawing = l2;
       unstarted = l2; // its first new point makes its start (D7)
     } else {
-      parts[local] = null; // fully applied: shown from incoming
+      replaced[local] = null; // fully applied: shown from incoming
+      if (s.exact != null) {
+        // Not cut: what the board shows erased, rounded (005 FR-18).
+        final parts = _rounded(s);
+        setRemoval(n, _full(parts) ? null : parts);
+      }
     }
   }
 
-  // Removals of strokes gone from the room's board were applied.
-  final erases = [
-    for (final i in queue)
-      if (i.message.type == MessageType.ERASE) i.message.strokes!.single,
-  ];
-  final hidden = {
-    for (final n in erases)
-      if (_pointsOf(incoming, n) != null) n,
-  };
+  // Each removal keeps what the room's board lacks: of a stroke gone from
+  // it, or all shown, it was applied (005 FR-9, FR-13, D6).
+  final shown = {for (final s in incoming.strokes) s.number: s.parts};
   queue = [
     for (final i in queue)
-      if (i.message.type != MessageType.ERASE ||
-          hidden.contains(i.message.strokes!.single))
-        i,
+      if (i.message.type != MessageType.ERASE) i else ?_lacking(i, shown),
   ];
+  final unsent = {
+    for (final i in queue)
+      if (i.message.type == MessageType.ERASE)
+        i.message.strokes!.single: _runsOf(i.message),
+  };
   return (
     board: _board(
       visible,
       strokes: [
-        for (final s in incoming.strokes)
-          if (!hidden.contains(s.number)) s,
+        for (final s in incoming.strokes) ?_withRemoval(s, unsent),
         for (final s in own)
-          if (parts.containsKey(s.local))
-            ?parts[s.local]
+          if (replaced.containsKey(s.local))
+            ?replaced[s.local]
           else if (s.number == null)
             s,
       ],
@@ -599,10 +765,7 @@ OutboxStep nextStrokeSend(StrokeOutbox o, int nowMs) {
     outbox: (
       queue: queue,
       inFlight: const [],
-      held: [
-        for (final h in o.held)
-          if (!gone.contains(h.local)) h,
-      ],
+      held: held,
       awaiting: const [],
       startSentMs: const {},
       nextSeq: o.nextSeq,
@@ -610,6 +773,30 @@ OutboxStep nextStrokeSend(StrokeOutbox o, int nowMs) {
       lastSentMs: o.lastSentMs,
     ),
   );
+}
+
+/// Queued `erase` item [i] reduced to what the room's board ([shown]: each
+/// stroke's parts) lacks: null if its stroke is not there or it shows all of
+/// it (applied); a whole removal stays whole.
+OutboxItem? _lacking(OutboxItem i, Map<int?, List<int>> shown) {
+  final n = i.message.strokes!.single;
+  final there = shown[n];
+  if (there == null) return null;
+  final runs = _runsOf(i.message);
+  if (runs == null) return i;
+  final rest = minusRuns(runs, there);
+  if (rest.isEmpty) return null;
+  return (message: _erase(n, rest), seq: i.seq, local: null);
+}
+
+/// Room stroke [s] as the tab shows it with its unsent removal applied
+/// (FR-10): null when hidden (a whole removal, or nothing left).
+Stroke? _withRemoval(Stroke s, Map<int, List<int>?> unsent) {
+  if (!unsent.containsKey(s.number)) return s;
+  final runs = unsent[s.number];
+  if (runs == null) return null;
+  final parts = unionRuns(s.parts, runs);
+  return _full(parts) ? null : _settled(s, s.number, parts);
 }
 
 /// How many items of own stroke [local] carry a point (its start and
@@ -630,19 +817,6 @@ int? _pointsOf(Board b, int n) {
   }
   return null;
 }
-
-Stroke _unnumbered(Stroke s) => (
-  number: null,
-  local: s.local,
-  color: s.color,
-  width: s.width,
-  points: s.points,
-  done: s.done,
-  before: s.before,
-  parts: s.parts,
-  exact: s.exact,
-  lengthBefore: s.lengthBefore,
-);
 
 /// Own stroke [s] as sends: its start, each point, its end if done.
 List<OutboxItem> _whole(Stroke s, int seq) => [
@@ -687,5 +861,5 @@ Board _board(
   eraser: b.eraser,
   erase: b.erase,
   unstarted: unstarted,
-  unsure: b.unsure,
+  unsure: const {}, // resolved (005 D5)
 );
