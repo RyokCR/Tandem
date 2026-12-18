@@ -10,6 +10,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tandem/board_screen.dart';
 import 'package:tandem/colors.dart';
 import 'package:tandem/room_state.dart';
+import 'package:tandem/stretches.dart';
 import 'package:tandem/strokes.dart';
 
 import 'room_client_test.dart' as fake;
@@ -33,9 +34,9 @@ class Harness {
   /// Drawing calls: ('down' | 'move' | 'up', board position or null).
   final drawn = <(String, Offset?)>[];
 
-  /// Selections: ('color', 0..9), ('width', 2 | 4 | 8), ('eraser', 0) or
-  /// ('eraser size', 4 | 12 | 24); each also updates [board] as RoomClient
-  /// does.
+  /// Selections: ('color', 0..9), ('width', 2 | 4 | 8), ('eraser', 0),
+  /// ('stroke eraser', 0) or ('eraser size', 4 | 12 | 24); each also updates
+  /// [board] as RoomClient does.
   final selected = <(String, num)>[];
   var newBoards = 0;
 
@@ -65,6 +66,10 @@ class Harness {
           onToggleEraser: () {
             selected.add(('eraser', 0));
             board.value = selectTool(board.value, Tool.erase);
+          },
+          onToggleStrokeEraser: () {
+            selected.add(('stroke eraser', 0));
+            board.value = selectTool(board.value, Tool.strokeErase);
           },
           onSelectEraserSize: (hit) {
             selected.add(('eraser size', hit));
@@ -107,12 +112,27 @@ Stroke stroke(
   lengthBefore: 0,
 );
 
+/// [s] with erased [parts] (runs) and [exact] spans (005 D1, D5).
+Stroke withParts(Stroke s, List<int> parts, [List<Span>? exact]) => (
+  number: s.number,
+  local: s.local,
+  color: s.color,
+  width: s.width,
+  points: s.points,
+  done: s.done,
+  before: s.before,
+  parts: parts,
+  exact: exact,
+  lengthBefore: s.lengthBefore,
+);
+
 Board boardOf(
   List<Stroke> strokes, {
   int color = 0,
   double width = 4,
   bool notice = false,
   bool erasing = false,
+  Tool? tool,
   double eraser = 12,
 }) => (
   strokes: strokes,
@@ -122,7 +142,7 @@ Board boardOf(
   color: color,
   width: width,
   notice: notice,
-  tool: erasing ? Tool.erase : Tool.draw,
+  tool: tool ?? (erasing ? Tool.erase : Tool.draw),
   eraser: eraser,
   erase: null,
   unstarted: null,
@@ -146,7 +166,7 @@ const outline = Rect.fromLTRB(2, 2, 38, 38);
 const sizeNames = ['Small eraser', 'Medium eraser', 'Large eraser'];
 const hits = [4.0, 12.0, 24.0];
 const sizeCentre = Offset(32, 32);
-const drawingNames = [...controlNames, 'Eraser'];
+const drawingNames = [...controlNames, 'Eraser', 'Stroke eraser'];
 const erasingNames = [...drawingNames, ...sizeNames];
 
 /// The ring: a 2 px statusForeground circle around the centre (a `circle`
@@ -269,12 +289,25 @@ class LayerPixels {
     );
   }
 
-  /// How many pixels differ, leaving out those in [outside] (device pixels).
-  int differsFrom(LayerPixels other, {Rect outside = Rect.zero}) {
+  /// How many pixels differ, leaving out those in [outside] (device pixels)
+  /// and those whose channels all differ by at most [tolerance] levels.
+  int differsFrom(
+    LayerPixels other, {
+    Rect outside = Rect.zero,
+    int tolerance = 0,
+  }) {
     expect(bytes.lengthInBytes, other.bytes.lengthInBytes);
     var n = 0;
     for (var i = 0; i < bytes.lengthInBytes; i += 4) {
       if (bytes.getUint32(i) == other.bytes.getUint32(i)) continue;
+      if (tolerance > 0 &&
+          [0, 1, 2, 3].every(
+            (k) =>
+                (bytes.getUint8(i + k) - other.bytes.getUint8(i + k)).abs() <=
+                tolerance,
+          )) {
+        continue;
+      }
       final p = i ~/ 4;
       final c = Offset(p % width + 0.5, p ~/ width + 0.5);
       if (!outside.contains(c)) n++;
@@ -299,12 +332,17 @@ Future<LayerPixels> layer(WidgetTester t) async {
 }
 
 /// Every pixel of the strokes layer is what a freshly mounted screen shows on
-/// board [b]. Leaves that fresh screen mounted.
-Future<void> expectAsFresh(WidgetTester t, Board b) async {
+/// board [b], within [tolerance] levels per channel. Leaves that fresh screen
+/// mounted.
+Future<void> expectAsFresh(WidgetTester t, Board b, {int tolerance = 0}) async {
   final shown = await layer(t);
   await t.pumpWidget(const SizedBox());
   await Harness(state(Status.connected), b).pump(t);
-  expect(shown.differsFrom(await layer(t)), 0, reason: 'not as drawn afresh');
+  expect(
+    shown.differsFrom(await layer(t), tolerance: tolerance),
+    0,
+    reason: 'not as drawn afresh',
+  );
 }
 
 /// The real RoomClient, on the fake server of room_client_test.dart, behind
@@ -333,6 +371,7 @@ class Room {
         onSelectColor: h.client.selectColor,
         onSelectWidth: h.client.selectWidth,
         onToggleEraser: h.client.toggleEraser,
+        onToggleStrokeEraser: h.client.toggleStrokeEraser,
         onSelectEraserSize: h.client.selectEraserSize,
         onStartNewBoard: () {},
       ),
@@ -1516,22 +1555,23 @@ void main() {
       t.getRect(control('Eraser')),
       red + const Offset(520, 0) & const Size(40, 40),
     );
+    // 005 FR-6, FR-25: the size controls now follow the Stroke eraser control.
     for (final (i, n) in sizeNames.indexed) {
       expect(
         t.getRect(control(n)),
-        red + Offset(560 + 64.0 * i, 0) & const Size(64, 64),
+        red + Offset(600 + 64.0 * i, 0) & const Size(64, 64),
         reason: n,
       );
     }
     Finder row(String n) =>
         find.ancestor(of: control(n), matching: find.byType(ColoredBox)).first;
     for (final n in ['red', 'Eraser']) {
-      expect(t.getRect(row(n)), red & const Size(560, 40));
+      expect(t.getRect(row(n)), red & const Size(600, 40));
     }
     for (final n in sizeNames) {
       expect(
         t.getRect(row(n)),
-        red + const Offset(560, 0) & const Size(192, 64),
+        red + const Offset(600, 0) & const Size(192, 64),
       );
       expect(t.widget<ColoredBox>(row(n)).color, boardBackground);
     }
@@ -1653,7 +1693,7 @@ void main() {
     semantics.dispose();
   });
 
-  testWidgets('003: Tab reaches 14 controls while drawing and 17 while '
+  testWidgets('003: Tab reaches 15 controls while drawing and 18 while '
       'erasing, each showing the outline; Enter and Space toggle the eraser '
       'and select a size; nothing is erased (FR-1, FR-3, FR-4, FR-23, FR-25, '
       'NFR-2)', (t) async {
@@ -1686,18 +1726,20 @@ void main() {
       }
     }
 
+    // 005 FR-25: the Stroke eraser control follows the eraser control, so
+    // 15 controls while drawing and 18 while erasing.
     await tabThrough(drawingNames);
     await key(t, LogicalKeyboardKey.tab); // past the last one
-    expect(focusedControl(t), isNot('Eraser'));
+    expect(focusedControl(t), isNot('Stroke eraser'));
     expect(h.selected, isEmpty);
 
-    await back(1);
+    await back(2);
     expect(focusedControl(t), 'Eraser');
     await key(t, LogicalKeyboardKey.enter);
     expect(h.selected, [('eraser', 0)]);
     expect(h.board.value.tool == Tool.erase, isTrue);
     expect(focusedControl(t), 'Eraser');
-    await tabThrough(sizeNames);
+    await tabThrough(['Stroke eraser', ...sizeNames]);
     await key(t, LogicalKeyboardKey.space); // Large
     await back(2);
     expect(focusedControl(t), 'Small eraser');
@@ -1708,13 +1750,14 @@ void main() {
       ('eraser size', 4),
     ]);
     expect(h.board.value.eraser, 4);
-    await back(1);
+    await back(2);
+    expect(focusedControl(t), 'Eraser');
     await key(t, LogicalKeyboardKey.space); // back to drawing
     expect(h.board.value.tool == Tool.erase, isFalse);
     expect(control('Small eraser'), findsNothing);
     expect(h.drawn, isEmpty);
 
-    // From the start while erasing: all 17 in order.
+    // From the start while erasing: all 18 in order.
     final h2 = Harness(
       state(Status.connected),
       boardOf(const [], erasing: true),
@@ -1884,5 +1927,430 @@ void main() {
     expect(announced(t), [strokeLimitNotice]);
     await h.draw(t, boardOf(const [], notice: true, color: 3));
     expect(announced(t), isEmpty);
+  });
+
+  // Spec 005 (plan D12, D15, Interface, Painting; T8).
+
+  testWidgets('005: the Stroke eraser control right after the eraser control '
+      'whenever that one shows, whichever tool is selected; the size controls '
+      'after it while either eraser is selected (FR-6, FR-25; 004 FR-7, '
+      'FR-9)', (t) async {
+    final semantics = t.ensureSemantics();
+    for (final tool in Tool.values) {
+      final h = Harness(connecting, boardOf(const [], tool: tool));
+      await t.pumpWidget(const SizedBox());
+      await h.pump(t);
+      for (final s in Status.values) {
+        await h.set(t, state(s));
+        final on = s == Status.connected || s == Status.reconnecting;
+        for (final n in ['Eraser', 'Stroke eraser']) {
+          expect(
+            control(n),
+            on ? findsOneWidget : findsNothing,
+            reason: '$n, $s, $tool',
+          );
+        }
+        for (final n in sizeNames) {
+          expect(
+            control(n),
+            on && tool != Tool.draw ? findsOneWidget : findsNothing,
+            reason: '$n, $s, $tool',
+          );
+        }
+      }
+      await h.set(t, state(Status.connected));
+      final red = t.getTopLeft(control('red'));
+      expect(
+        t.getRect(control('Stroke eraser')),
+        red + const Offset(560, 0) & const Size(40, 40),
+        reason: '$tool',
+      );
+      if (tool == Tool.draw) continue;
+      for (final (i, n) in sizeNames.indexed) {
+        expect(
+          t.getRect(control(n)),
+          red + Offset(600 + 64.0 * i, 0) & const Size(64, 64),
+          reason: '$n, $tool',
+        );
+      }
+    }
+    semantics.dispose();
+  });
+
+  testWidgets('005: "Eraser" and "Stroke eraser" are toggle buttons; the '
+      'selected one tells the tool, neither selected means drawing (FR-25, '
+      'FR-27, NFR-3)', (t) async {
+    final semantics = t.ensureSemantics();
+    for (final tool in Tool.values) {
+      final h = Harness(
+        state(Status.connected),
+        boardOf(const [], tool: tool, eraser: 4),
+      );
+      await t.pumpWidget(const SizedBox());
+      await h.pump(t);
+      for (final (n, mine) in [
+        ('Eraser', Tool.erase),
+        ('Stroke eraser', Tool.strokeErase),
+      ]) {
+        expect(
+          t.getSemantics(control(n)),
+          isSemantics(
+            label: n,
+            isButton: true,
+            hasSelectedState: true,
+            isSelected: tool == mine,
+            isInMutuallyExclusiveGroup: false,
+            isFocusable: true,
+            hasTapAction: true,
+          ),
+          reason: '$n, $tool',
+        );
+      }
+      if (tool == Tool.draw) continue;
+      for (final n in sizeNames) {
+        expect(
+          t.getSemantics(control(n)),
+          isSemantics(
+            label: n,
+            isButton: true,
+            isSelected: n == 'Small eraser',
+            isInMutuallyExclusiveGroup: true,
+          ),
+          reason: '$n, $tool',
+        );
+      }
+    }
+    semantics.dispose();
+  });
+
+  testWidgets('005: Tab reaches the Stroke eraser control after the eraser '
+      'control and before the sizes; Enter and Space toggle it, switch '
+      'between the erasers and keep the shared size; its focus outline; '
+      'nothing is erased (FR-6, FR-25, FR-27, FR-29, NFR-3)', (t) async {
+    final semantics = t.ensureSemantics();
+    final h = Harness(state(Status.connected));
+    await h.pump(t);
+    Future<void> back(int times) async {
+      for (var i = 0; i < times; i++) {
+        await t.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+        await key(t, LogicalKeyboardKey.tab);
+        await t.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+      }
+    }
+
+    for (final n in drawingNames) {
+      await key(t, LogicalKeyboardKey.tab);
+      expect(focusedControl(t), n);
+    }
+    expect(control('Stroke eraser'), focusOutline());
+    expect(control('Eraser'), isNot(focusOutline()));
+    await key(t, LogicalKeyboardKey.enter);
+    expect(h.selected, [('stroke eraser', 0)]);
+    expect(h.board.value.tool, Tool.strokeErase);
+    expect(focusedControl(t), 'Stroke eraser');
+    for (final n in sizeNames) {
+      await key(t, LogicalKeyboardKey.tab);
+      expect(focusedControl(t), n);
+    }
+    await key(t, LogicalKeyboardKey.space); // Large, for both erasers
+    expect(h.board.value.eraser, 24);
+    await back(3);
+    expect(focusedControl(t), 'Stroke eraser');
+    await back(1);
+    expect(focusedControl(t), 'Eraser');
+    await key(t, LogicalKeyboardKey.space); // straight to the Eraser
+    expect(h.board.value.tool, Tool.erase);
+    expect(h.board.value.eraser, 24);
+    expect(
+      t.getSemantics(control('Large eraser')),
+      isSemantics(isSelected: true),
+    );
+    await key(t, LogicalKeyboardKey.tab);
+    expect(focusedControl(t), 'Stroke eraser');
+    await key(t, LogicalKeyboardKey.enter); // straight to the Stroke eraser
+    expect(h.board.value.tool, Tool.strokeErase);
+    await key(t, LogicalKeyboardKey.space); // again: drawing
+    expect(h.board.value.tool, Tool.draw);
+    expect(control('Small eraser'), findsNothing);
+    expect(focusedControl(t), 'Stroke eraser');
+    expect(h.selected, [
+      ('stroke eraser', 0),
+      ('eraser size', 24),
+      ('eraser', 0),
+      ('stroke eraser', 0),
+      ('stroke eraser', 0),
+    ]);
+    expect(h.drawn, isEmpty);
+    semantics.dispose();
+  });
+
+  testWidgets('005: the Stroke eraser glyph (a wavy 2 px line and a 2 px '
+      'slash in the toolbar color, no text) and its ring while selected; the '
+      'eraser glyph unchanged (FR-25, NFR-3, D15)', (t) async {
+    final semantics = t.ensureSemantics();
+    PaintPatternPredicate line2() => (method, args) {
+      if (method != #drawPath && method != #drawLine) return false;
+      final paint = args.last as Paint;
+      return paint.color.toARGB32() == statusForeground.toARGB32() &&
+          paint.style == PaintingStyle.stroke &&
+          paint.strokeWidth == 2;
+    };
+    for (final tool in Tool.values) {
+      final h = Harness(state(Status.connected), boardOf(const [], tool: tool));
+      await t.pumpWidget(const SizedBox());
+      await h.pump(t);
+      expect(
+        control('Stroke eraser'),
+        paints
+          ..something(line2())
+          ..something(line2()),
+      );
+      expect(
+        control('Stroke eraser'),
+        tool == Tool.strokeErase ? ring() : isNot(ring()),
+        reason: '$tool',
+      );
+      expect(
+        control('Eraser'),
+        tool == Tool.erase ? ring() : isNot(ring()),
+        reason: '$tool',
+      );
+      expect(
+        find.descendant(
+          of: find.byType(BoardScreen),
+          matching: find.byType(Text),
+        ),
+        findsOneWidget, // the status only
+      );
+    }
+    semantics.dispose();
+  });
+
+  testWidgets('005: the two glyphs, painted at 40 px in one color, differ by '
+      'shape: at least 25% of the pixels inked in either are inked in only '
+      'one (NFR-3, Q21)', (t) async {
+    final dpr = t.view.devicePixelRatio;
+    final side = (40 * dpr).round();
+    Future<List<bool>> inked(Tool tool) async {
+      final recorder = ui.PictureRecorder();
+      final canvas = Canvas(recorder)..scale(dpr);
+      paintToolGlyph(canvas, const Offset(20, 20), tool);
+      final picture = recorder.endRecording();
+      final image = picture.toImageSync(side, side);
+      final bytes = (await t.runAsync(
+        () => image.toByteData(format: ui.ImageByteFormat.rawStraightRgba),
+      ))!;
+      picture.dispose();
+      image.dispose();
+      final out = <bool>[];
+      for (var i = 0; i < bytes.lengthInBytes; i += 4) {
+        final a = bytes.getUint8(i + 3);
+        // One color: every fully inked pixel is the toolbar color.
+        if (a == 255) {
+          expect(
+            Color.fromARGB(
+              255,
+              bytes.getUint8(i),
+              bytes.getUint8(i + 1),
+              bytes.getUint8(i + 2),
+            ).toARGB32(),
+            statusForeground.toARGB32(),
+          );
+        }
+        out.add(a > 0); // any coverage counts as inked
+      }
+      return out;
+    }
+
+    final eraser = await inked(Tool.erase);
+    final strokeEraser = await inked(Tool.strokeErase);
+    var either = 0, onlyOne = 0;
+    for (var i = 0; i < eraser.length; i++) {
+      if (eraser[i] || strokeEraser[i]) either++;
+      if (eraser[i] != strokeEraser[i]) onlyOne++;
+    }
+    expect(eraser.where((x) => x).length, greaterThan(0));
+    expect(strokeEraser.where((x) => x).length, greaterThan(0));
+    // ignore: avoid_print
+    print(
+      'glyphs: $onlyOne of $either inked pixels in only one '
+      '(${(100 * onlyOne / either).toStringAsFixed(1)}%)',
+    );
+    expect(onlyOne / either, greaterThanOrEqualTo(0.25));
+  });
+
+  testWidgets('005: the updated message: its exact text as the status in the '
+      'status colors, announced once without moving focus; the controls '
+      'hidden, a focused one losing focus, none reached by Tab; the board '
+      'and the notice kept (FR-33, NFR-3)', (t) async {
+    final semantics = t.ensureSemantics();
+    final strokes = [
+      stroke(0, 0, 8, [20, 300, 200, 300]),
+    ];
+    for (final from in [Status.connecting, Status.reconnecting]) {
+      final h = Harness(
+        state(from),
+        boardOf(strokes, notice: true, tool: Tool.strokeErase),
+      );
+      await t.pumpWidget(const SizedBox());
+      await h.pump(t);
+      if (from == Status.reconnecting) {
+        for (var i = 0; i < drawingNames.length; i++) {
+          await key(t, LogicalKeyboardKey.tab);
+        }
+        expect(focusedControl(t), 'Stroke eraser');
+      }
+      expect((await layer(t)).at(100, 300), cursorColors[0]);
+      announced(t);
+
+      await h.set(t, state(Status.updated));
+      const text = 'Tandem has been updated. Reload the page to keep working.';
+      expect(statusText(Status.updated), text);
+      expect(announced(t), [text]);
+      expect(find.text(text), findsOneWidget);
+      expect(find.bySemanticsLabel(text), findsOneWidget);
+      expect(t.widget<Text>(find.text(text)).style?.color, statusForeground);
+      expect(
+        t
+            .widget<ColoredBox>(
+              find
+                  .ancestor(
+                    of: find.text(text),
+                    matching: find.byType(ColoredBox),
+                  )
+                  .first,
+            )
+            .color,
+        statusBackground,
+      );
+      expect(find.text(newBoard), findsNothing);
+      for (final n in erasingNames) {
+        expect(control(n), findsNothing, reason: '$n, from $from');
+      }
+      expect(focusedControl(t), isNull);
+      final focus = FocusManager.instance.primaryFocus;
+      expect(
+        focus == null ||
+            focus.context == null ||
+            find
+                .ancestor(
+                  of: find.byWidget(focus.context!.widget),
+                  matching: find.byKey(const Key('board')),
+                )
+                .evaluate()
+                .isEmpty,
+        isTrue,
+        reason: 'focus inside the board: $focus',
+      );
+      for (var i = 0; i < 3; i++) {
+        await key(t, LogicalKeyboardKey.tab);
+        expect(focusedControl(t), isNull);
+      }
+      expect(find.text(strokeLimitNotice), findsOneWidget);
+      // The board as it was (the status bar may wrap, so not every pixel).
+      expect((await layer(t)).at(100, 300), cursorColors[0]);
+      expect(h.board.value.strokes, strokes);
+      await h.set(t, state(Status.updated));
+      expect(announced(t), isEmpty);
+    }
+    semantics.dispose();
+  });
+
+  testWidgets('005: a stroke with erased parts is painted as its remaining '
+      'pieces in its color and width with round ends, nothing in the gap or '
+      'inside the dot, at its place in the stacking order; cached or not '
+      '(FR-2, FR-5, FR-7)', (t) async {
+    // 280 px long: runs [400, 600] erase 112..168, x = 132..188.
+    for (final done in [true, false]) {
+      final under = stroke(0, 2, 8, [100, 60, 100, 140]);
+      final cut = withParts(stroke(1, 1, 8, [20, 100, 300, 100], done: done), [
+        400,
+        600,
+      ]);
+      final over = stroke(2, 3, 8, [250, 60, 250, 140], done: done);
+      // Exact spans (005 D5) too: 60..90 erased, x = 80..110.
+      final exact = withParts(
+        stroke(3, 4, 4, [50, 200, 250, 200], done: done),
+        const [],
+        const [(from: 30.0, to: 60.0)],
+      );
+      final h = Harness(
+        state(Status.connected),
+        boardOf([under, cut, over, exact]),
+      );
+      await t.pumpWidget(const SizedBox());
+      await h.pump(t);
+      final shown = await layer(t);
+      expect(shown.at(60, 100), cursorColors[1], reason: 'done $done');
+      expect(shown.at(220, 100), cursorColors[1], reason: 'done $done');
+      expect(shown.at(100, 100), cursorColors[1], reason: 'over stroke 0');
+      expect(shown.at(250, 100), cursorColors[3], reason: 'under stroke 2');
+      // Round ends: inked on the line just past the end, not at the corner.
+      expect(shown.at(134, 100).a, greaterThan(0));
+      expect(shown.at(186, 100).a, greaterThan(0));
+      expect(shown.at(135.2, 103.2).a, 0);
+      expect(shown.at(184.8, 103.2).a, 0);
+      // Nothing inside a 23 px circle around the gap's centre.
+      var inside = 0;
+      for (var y = 77.0; y <= 123; y += 0.5) {
+        for (var x = 137.0; x <= 183; x += 0.5) {
+          if ((Offset(x, y) - const Offset(160, 100)).distance <= 23 &&
+              shown.at(x, y).a != 0) {
+            inside++;
+          }
+        }
+      }
+      expect(inside, 0, reason: 'done $done');
+      expect(shown.at(60, 200), cursorColors[4]);
+      expect(shown.at(95, 200).a, 0);
+      expect(shown.at(120, 200), cursorColors[4]);
+    }
+  });
+
+  testWidgets('005: a cut redraws only its own area of the cached image, and '
+      'never keeps an erased part\'s old picture (FR-2, FR-10, NFR-1, D12)', (
+    t,
+  ) async {
+    final long = stroke(0, 1, 8, [20, 60, 400, 60]);
+    final crossing = stroke(1, 2, 8, [300, 20, 300, 100]);
+    final h = Harness(state(Status.connected), boardOf([long, crossing]));
+    await h.pump(t);
+    final old = await layer(t);
+    expect(old.at(115, 60), cursorColors[1]);
+
+    // Moved inside its own list: only redrawing its area would show it.
+    crossing.points[0] = crossing.points[2] = 320;
+    // 380 px long: runs [200, 300] erase 76..114, x = 96..134.
+    final once = withParts(long, [200, 300]);
+    await h.draw(t, boardOf([once, crossing]));
+    final now = await layer(t);
+    final b = cutBounds(long, once)!;
+    final area = Rect.fromLTRB(
+      (b.left * old.dpr).floorToDouble(),
+      (b.top * old.dpr).floorToDouble(),
+      (b.right * old.dpr).ceilToDouble(),
+      (b.bottom * old.dpr).ceilToDouble(),
+    );
+    expect(now.differsFrom(old, outside: area), 0);
+    expect(now.at(115, 60).a, 0);
+    expect(now.at(60, 60), cursorColors[1]);
+    expect(now.at(200, 60), cursorColors[1]);
+    expect(now.at(300, 30), cursorColors[2]);
+
+    // A second cut, then the same as drawing the board from nothing.
+    crossing.points[0] = crossing.points[2] = 300;
+    await h.draw(
+      t,
+      boardOf([
+        withParts(long, [200, 300, 500, 550]),
+        crossing,
+      ]),
+    );
+    expect((await layer(t)).at(220, 60).a, 0); // 190..209, x = 210..229
+    // Skia anti-aliases a path of several pieces a few levels differently
+    // from one line, also at caps far from the cut (up to 24 of 255 seen), so
+    // within 48 levels; an erased part left in the image differs by its full
+    // ink.
+    await expectAsFresh(t, h.board.value, tolerance: 48);
   });
 }

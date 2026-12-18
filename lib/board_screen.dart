@@ -8,6 +8,7 @@ import 'package:flutter/semantics.dart';
 
 import 'colors.dart';
 import 'room_state.dart';
+import 'stretches.dart';
 import 'strokes.dart';
 
 /// The one screen: status bar on top, the board below it (plan: Interface).
@@ -23,6 +24,7 @@ class BoardScreen extends StatefulWidget {
     required this.onSelectColor,
     required this.onSelectWidth,
     required this.onToggleEraser,
+    required this.onToggleStrokeEraser,
     required this.onSelectEraserSize,
     required this.onStartNewBoard,
   });
@@ -44,9 +46,12 @@ class BoardScreen extends StatefulWidget {
   final ValueChanged<int> onSelectColor;
   final ValueChanged<double> onSelectWidth;
 
-  /// The eraser control and the eraser size controls, by hit distance
-  /// (RoomClient's toggleEraser/selectEraserSize; 003 FR-3, FR-4, FR-25).
+  /// The eraser control, the Stroke eraser control and the eraser size
+  /// controls, by hit distance (RoomClient's toggleEraser,
+  /// toggleStrokeEraser and selectEraserSize; 003 FR-3, FR-4, FR-25; 005
+  /// FR-25, FR-27, FR-29).
   final VoidCallback onToggleEraser;
+  final VoidCallback onToggleStrokeEraser;
   final ValueChanged<double> onSelectEraserSize;
   final VoidCallback onStartNewBoard;
 
@@ -234,8 +239,9 @@ class _BoardScreenState extends State<BoardScreen> {
                   ),
                 ],
               ),
-              // Not while Connecting (004 FR-9); while Reconnecting as while
-              // Connected (004 FR-7).
+              // Not while Connecting (004 FR-9) or once updated (005 FR-33:
+              // a focused control loses focus as it leaves the tree); while
+              // Reconnecting as while Connected (004 FR-7).
               if (room.status == Status.connected ||
                   room.status == Status.reconnecting)
                 Positioned(
@@ -263,11 +269,12 @@ class _BoardScreenState extends State<BoardScreen> {
     },
   );
 
-  /// The toolbar: 10 color controls, the 3 width controls and the eraser
-  /// control, 40 px each, edge to edge on white so strokes under it don't
-  /// touch them; while erasing, the 3 eraser size controls, 64 px each, in a
-  /// second white row beside it, top-aligned (plan: Interface, D8; FR-7,
-  /// FR-11, NFR-3; 003 FR-1, FR-23, FR-27, NFR-2).
+  /// The toolbar: 10 color controls, the 3 width controls, the eraser
+  /// control and the Stroke eraser control, 40 px each, edge to edge on white
+  /// so strokes under it don't touch them; while either eraser is selected,
+  /// the 3 eraser size controls, 64 px each, in a second white row beside it,
+  /// top-aligned (plan: Interface, D8; FR-7, FR-11, NFR-3; 003 FR-1, FR-23,
+  /// FR-27, NFR-2; 005 FR-6, FR-25, NFR-3).
   Widget _controls(Board b) => Row(
     mainAxisSize: MainAxisSize.min,
     crossAxisAlignment: CrossAxisAlignment.start,
@@ -296,7 +303,13 @@ class _BoardScreenState extends State<BoardScreen> {
               name: 'Eraser',
               selected: b.tool == Tool.erase,
               onSelect: widget.onToggleEraser,
-              glyph: true,
+              glyph: Tool.erase,
+            ),
+            _Control(
+              name: 'Stroke eraser',
+              selected: b.tool == Tool.strokeErase,
+              onSelect: widget.onToggleStrokeEraser,
+              glyph: Tool.strokeErase,
             ),
           ],
         ),
@@ -339,9 +352,9 @@ class _BoardScreenState extends State<BoardScreen> {
 
 /// One 40 px control (64 px for an eraser size [dot]): a button with its
 /// name and selected state for screen readers, in the toolbar's exclusive
-/// group except the eraser control ([glyph], a toggle); Tab reaches it, Enter
-/// and Space (ActivateIntent, and Enter's ButtonActivateIntent on the web)
-/// select it (NFR-3; 003 NFR-2).
+/// group except the two eraser controls ([glyph], toggles); Tab reaches it,
+/// Enter and Space (ActivateIntent, and Enter's ButtonActivateIntent on the
+/// web) select it (NFR-3; 003 NFR-2; 005 NFR-3).
 class _Control extends StatefulWidget {
   const _Control({
     required this.name,
@@ -349,7 +362,7 @@ class _Control extends StatefulWidget {
     required this.onSelect,
     this.swatch,
     this.line,
-    this.glyph = false,
+    this.glyph,
     this.dot,
   });
 
@@ -358,7 +371,7 @@ class _Control extends StatefulWidget {
   final VoidCallback onSelect;
   final Color? swatch;
   final double? line;
-  final bool glyph;
+  final Tool? glyph;
   final double? dot;
 
   @override
@@ -375,7 +388,7 @@ class _ControlState extends State<_Control> {
       container: true,
       button: true,
       selected: widget.selected,
-      inMutuallyExclusiveGroup: !widget.glyph,
+      inMutuallyExclusiveGroup: widget.glyph == null,
       label: widget.name,
       child: FocusableActionDetector(
         actions: {ActivateIntent: select, ButtonActivateIntent: select},
@@ -402,11 +415,11 @@ class _ControlState extends State<_Control> {
   }
 }
 
-/// A 24 px swatch (selected: a white check mark), a 20 px width line, the
-/// eraser glyph (an outlined 18×10 rectangle turned 45°, its lower third
-/// filled) or an eraser size dot; selected: a 2 px ring, radius 15, or 2 px
-/// clear of a larger dot; focused: a 2 px square outline 1–3 px inside the
-/// edge (plan: Interface, D8; 003 Interface).
+/// A 24 px swatch (selected: a white check mark), a 20 px width line, an
+/// eraser glyph ([paintToolGlyph]) or an eraser size dot; selected: a 2 px
+/// ring, radius 15, or 2 px clear of a larger dot; focused: a 2 px square
+/// outline 1–3 px inside the edge (plan: Interface, D8; 003 Interface; 005
+/// Interface).
 class _ControlPainter extends CustomPainter {
   _ControlPainter(
     this.swatch,
@@ -419,7 +432,8 @@ class _ControlPainter extends CustomPainter {
 
   final Color? swatch;
   final double? line, dot;
-  final bool glyph, selected, focused;
+  final Tool? glyph;
+  final bool selected, focused;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -450,21 +464,8 @@ class _ControlPainter extends CustomPainter {
         stroke(statusForeground, line),
       );
     }
-    if (glyph) {
-      canvas
-        ..save()
-        ..translate(c.dx, c.dy)
-        ..rotate(-pi / 4)
-        ..drawRect(
-          Rect.fromCenter(center: Offset.zero, width: 18, height: 10),
-          stroke(statusForeground, 2)..strokeCap = StrokeCap.butt,
-        )
-        ..drawRect(
-          const Rect.fromLTRB(-9, -5, -3, 5),
-          Paint()..color = statusForeground,
-        )
-        ..restore();
-    }
+    final glyph = this.glyph;
+    if (glyph != null) paintToolGlyph(canvas, c, glyph);
     final dot = this.dot;
     if (dot != null) {
       canvas.drawCircle(c, dot / 2, Paint()..color = statusForeground);
@@ -494,6 +495,53 @@ class _ControlPainter extends CustomPainter {
       old.focused != focused;
 }
 
+/// An eraser control's glyph centred on [at], in the toolbar color, no text
+/// (005 D15, NFR-3): [Tool.erase], an outlined 18×10 rectangle turned 45°,
+/// its lower third filled (003 Interface); [Tool.strokeErase], a 2 px wavy
+/// line (a stroke) crossed by a 2 px slash from top left to bottom right.
+void paintToolGlyph(Canvas canvas, Offset at, Tool tool) {
+  Paint line() => Paint()
+    ..color = statusForeground
+    ..style = PaintingStyle.stroke
+    ..strokeWidth = 2;
+  switch (tool) {
+    case Tool.erase:
+      canvas
+        ..save()
+        ..translate(at.dx, at.dy)
+        ..rotate(-pi / 4)
+        ..drawRect(
+          Rect.fromCenter(center: Offset.zero, width: 18, height: 10),
+          line(),
+        )
+        ..drawRect(
+          const Rect.fromLTRB(-9, -5, -3, 5),
+          Paint()..color = statusForeground,
+        )
+        ..restore();
+    case Tool.strokeErase:
+      // Two waves of amplitude 3 px over 22 px.
+      final wave = Path()..moveTo(at.dx - 11, at.dy);
+      for (var x = -10.5; x <= 11; x += 0.5) {
+        wave.lineTo(at.dx + x, at.dy - 3 * sin(x * 2 * pi / 11));
+      }
+      canvas
+        ..drawPath(
+          wave,
+          line()
+            ..strokeCap = StrokeCap.round
+            ..strokeJoin = StrokeJoin.round,
+        )
+        ..drawLine(
+          at + const Offset(-8, -8),
+          at + const Offset(8, 8),
+          line()..strokeCap = StrokeCap.round,
+        );
+    case Tool.draw:
+      break;
+  }
+}
+
 /// The finished leading strokes as one image, and each of them as it was
 /// drawn with its bounds (+1 px), by identity in paint order, kept until its
 /// area is cleared (003 D7; 004 D14).
@@ -510,12 +558,14 @@ class _StrokeCache {
   }
 }
 
-/// Every stroke in board order (FR-4, FR-10, FR-14, FR-18). The finished
+/// Every stroke in board order (FR-4, FR-10, FR-14, FR-18), a stroke with
+/// erased parts as its remaining pieces (005 FR-2, FR-5). The finished
 /// leading strokes come from [cache], extended as more of them finish; an
 /// erased one, or one whose picture is no longer the one drawn (a new room
 /// life's, or a cut one's first part), is cleared from it by area, redrawing
-/// only the cached strokes that overlap that area; the rest are painted as
-/// paths (D7, NFR-4; 003 D7; 004 D14).
+/// only the cached strokes that overlap that area: for a stroke that only
+/// lost parts, the area of the newly erased line ([cutBounds], 005 D12); the
+/// rest are painted as paths (D7, NFR-4; 003 D7; 004 D14).
 class _Strokes extends CustomPainter {
   _Strokes(this.board, this.cache, this.dpr) : super(repaint: board);
 
@@ -550,6 +600,10 @@ class _Strokes extends CustomPainter {
       if (samePicture(was.stroke, s)) {
         // The board's newest, so the next check compares the same list.
         cache.drawn[s.number!] = (stroke: s, bounds: was.bounds);
+      } else if (cutBounds(was.stroke, s) case final cut?) {
+        // Its pieces lie inside its old ink: only the erased line changes.
+        cache.drawn[s.number!] = (stroke: s, bounds: was.bounds);
+        dirty.add(cut);
       } else {
         dirty
           ..add(was.bounds)
@@ -627,10 +681,28 @@ class _Strokes extends CustomPainter {
   }
 
   /// A line of the stroke's width through its points, round ends and joins;
-  /// one point is a dot of that diameter (FR-4).
+  /// one point is a dot of that diameter (FR-4). With erased parts, one
+  /// subpath per remaining piece, each with round ends (005 FR-2).
   static void _stroke(Canvas canvas, Stroke s) {
     final p = s.points;
     final paint = Paint()..color = cursorColors[s.color];
+    final exact = s.exact ?? const <Span>[];
+    if (s.parts.isNotEmpty || exact.isNotEmpty) {
+      final cum = cumulative(p);
+      // A line of length 0 is never cut, only removed whole (Definitions).
+      if (cum.last > 0) {
+        final path = Path();
+        for (final piece in remaining(s.parts, exact, cum.last)) {
+          final q = polyline(p, cum, piece);
+          path.moveTo(q[0], q[1]);
+          for (var i = 2; i < q.length; i += 2) {
+            path.lineTo(q[i], q[i + 1]);
+          }
+        }
+        _line(canvas, path, paint, s.width);
+        return;
+      }
+    }
     if (p.length == 2) {
       canvas.drawCircle(Offset(p[0], p[1]), s.width / 2, paint);
       return;
@@ -639,11 +711,15 @@ class _Strokes extends CustomPainter {
     for (var i = 2; i < p.length; i += 2) {
       path.lineTo(p[i], p[i + 1]);
     }
+    _line(canvas, path, paint, s.width);
+  }
+
+  static void _line(Canvas canvas, Path path, Paint paint, double width) {
     canvas.drawPath(
       path,
       paint
         ..style = PaintingStyle.stroke
-        ..strokeWidth = s.width
+        ..strokeWidth = width
         ..strokeCap = StrokeCap.round
         ..strokeJoin = StrokeJoin.round,
     );

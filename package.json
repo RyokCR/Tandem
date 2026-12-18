@@ -5,8 +5,7 @@
   "scripts": {
     "test": "vitest run",
     "gen": "node protocol/gen.mjs",
-    "dev": "flutter build web --no-web-resources-cdn && wrangler dev",
-    "deploy": "flutter build web --release --no-web-resources-cdn && wrangler deploy"
+    "dev": "flutter build web --no-web-resources-cdn --dart-define=TANDEM_VERSION=dev && wrangler dev"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "^1.9.2",

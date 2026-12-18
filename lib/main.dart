@@ -18,6 +18,14 @@ import 'room_id.dart';
 import 'room_state.dart';
 import 'strokes.dart';
 
+/// This build's version (spec 005 plan D7): the deploy run's
+/// `<run_id>-<run_attempt>`, compiled in with
+/// `--dart-define=TANDEM_VERSION=…`; "dev" for local builds.
+const tandemVersion = String.fromEnvironment(
+  'TANDEM_VERSION',
+  defaultValue: 'dev',
+);
+
 void main() {
   // The app owns the address bar and history (D8); semantics on from the
   // start so screen readers get the status without opting in (D10).
@@ -46,6 +54,7 @@ void main() {
         onSelectColor: (_) {},
         onSelectWidth: (_) {},
         onToggleEraser: () {},
+        onToggleStrokeEraser: () {},
         onSelectEraserSize: (_) {},
         onStartNewBoard: startNewBoard,
       ),
@@ -61,18 +70,18 @@ void main() {
   final tab = newRoomId(Random.secure());
   // One socket per join attempt (spec 004 D8), a keyed join: the attempt's
   // number and the answers received since page load (P7: the schema's join
-  // query). Spec 005: v states the tab's version, "dev" until T8 compiles
-  // it in (plan D7).
+  // query). Spec 005: v states the tab's version (plan D7).
   StreamChannel<dynamic> connect(int conn, int seen) {
     final channel = WebSocketChannel.connect(
       Uri.parse(
-        '$scheme://${location.host}/ws/$id?tab=$tab&conn=$conn&seen=$seen&v=dev',
+        '$scheme://${location.host}/ws/$id?tab=$tab&conn=$conn&seen=$seen'
+        '&v=${Uri.encodeQueryComponent(tandemVersion)}',
       ),
     );
     return measure ? _timed(channel) : channel;
   }
 
-  final client = RoomClient(connect, nowMs, 'dev');
+  final client = RoomClient(connect, nowMs, tandemVersion);
   // The browser's own leave dialog while anything is unsent (spec 004 D9,
   // FR-20); in-flight changes don't count.
   web.window.addEventListener(
@@ -95,6 +104,7 @@ void main() {
     onSelectColor: client.selectColor,
     onSelectWidth: client.selectWidth,
     onToggleEraser: client.toggleEraser,
+    onToggleStrokeEraser: client.toggleStrokeEraser,
     onSelectEraserSize: client.selectEraserSize,
     onStartNewBoard: startNewBoard,
   );
@@ -121,20 +131,28 @@ void main() {
 }
 
 /// Spec 003 (plan D9): `erase` for each stroke the gesture just removed, with
-/// its identity, logged in the pointer handler. An own stroke the server has
-/// not numbered yet has no identity and is not logged.
+/// its identity, logged in the pointer handler. Spec 005 (plan D14): `cut`
+/// for each stroke it cut (it stays, with more erased parts). An own stroke
+/// the server has not numbered yet has no identity and is not logged.
 void _logRemoved(ValueListenable<Board> board, VoidCallback gesture) {
   final before = board.value.strokes;
   gesture();
-  final kept = {
-    for (final s in board.value.strokes)
-      s.local != null ? 'l${s.local}' : 'n${s.number}',
-  };
+  String key(Stroke s) => s.local != null ? 'l${s.local}' : 'n${s.number}';
+  final kept = {for (final s in board.value.strokes) key(s): s};
   for (final s in before) {
-    final key = s.local != null ? 'l${s.local}' : 'n${s.number}';
-    if (s.number != null && !kept.contains(key)) _log('erase', '${s.number}');
+    if (s.number == null) continue;
+    final now = kept[key(s)];
+    if (now == null) {
+      _log('erase', '${s.number}');
+    } else if (!_sameParts(s, now)) {
+      _log('cut', '${s.number}');
+    }
   }
 }
+
+bool _sameParts(Stroke a, Stroke b) =>
+    listEquals(a.parts, b.parts) &&
+    listEquals(a.exact ?? const [], b.exact ?? const []);
 
 /// The machine's clock, comparable across tabs (NFR-1), in ms.
 double _now() {
@@ -209,9 +227,12 @@ void _logShown(ValueListenable<RoomState> state) {
 /// 250,000 points, log none) and `board` with the strokes and points (NFR-2).
 /// Spec 003 (plan D9): `erased-shown` for each identity the previous frame
 /// showed and this one does not (NFR-1, NFR-4); point counts keyed by identity.
+/// Spec 005 (plan D14): `cut-shown` for each identity both frames show with
+/// different erased parts (NFR-1, NFR-2).
 void _logBoard(ValueListenable<Board> board) {
   final own = <int, int>{}; // local id -> points logged
   var shown = <int, int>{}; // identity -> points at the last frame
+  var shownStrokes = <int, Stroke>{}; // identity -> stroke at the last frame
   var scheduled = false;
   void logPoints(String kind, List<double> ps, int from) {
     for (var i = from; i < ps.length; i += 2) {
@@ -241,7 +262,14 @@ void _logBoard(ValueListenable<Board> board) {
           logPoints('point-shown', s.points, shown[s.number]!);
         }
       }
+      for (final s in numbered) {
+        final was = shownStrokes[s.number];
+        if (was != null && !_sameParts(was, s)) {
+          _log('cut-shown', '${s.number}');
+        }
+      }
       shown = {for (final s in numbered) s.number!: s.points.length};
+      shownStrokes = {for (final s in numbered) s.number!: s};
       final points = b.strokes.fold(0, (n, s) => n + s.points.length ~/ 2);
       _log('board', '${strokeCount(b)} $points');
       final frameStart =
