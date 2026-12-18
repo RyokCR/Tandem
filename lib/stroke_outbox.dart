@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'protocol.g.dart';
 import 'stretches.dart';
 import 'strokes.dart';
@@ -16,10 +18,15 @@ typedef OutboxItem = ({Message message, int seq, int? local});
 /// sent on the current connection, by local (003 FR-32); [nextSeq]: the next
 /// removal's number; [seen]: answers taken since page load; [lastSentMs]:
 /// when the tab's last stroke send went out, on any connection (004 FR-12).
+/// A held removal of own unanswered stroke [local] (003 FR-13): [seq] its
+/// place in the order; [runs] what it erases: null the whole stroke, empty
+/// none yet (only exact spans, never sent: 005 D5), else runs (005 D6).
+typedef HeldRemoval = ({int local, int seq, List<int>? runs});
+
 typedef StrokeOutbox = ({
   List<OutboxItem> queue,
   List<OutboxItem> inFlight,
-  List<({int local, int seq})> held,
+  List<HeldRemoval> held,
   List<int> awaiting,
   Map<int, int> startSentMs,
   int nextSeq,
@@ -50,13 +57,14 @@ const StrokeOutbox emptyOutbox = (
 const strokeSpacingMs = 50; // FR-15: at most 20 sends per second
 const maxPointsPerSend = 10; // FR-15
 const maxErasePerSend = 10; // 003 FR-12
+const maxEraseBytes = 1024; // 005 FR-13, FR-22
 const answerTimeoutMs = 5000; // 003 FR-32
 
 StrokeOutbox _with(
   StrokeOutbox o, {
   List<OutboxItem>? queue,
   List<OutboxItem>? inFlight,
-  List<({int local, int seq})>? held,
+  List<HeldRemoval>? held,
   List<int>? awaiting,
   Map<int, int>? startSentMs,
   int? nextSeq,
@@ -87,35 +95,87 @@ StrokeOutbox queueStroke(StrokeOutbox o, List<Message> send, int? local) =>
         ],
       );
 
-/// Each removal gets the next seq: an own unanswered stroke's is held until
-/// [takeAnswer] (003 FR-13, 004 FR-23), any other waits as an `erase` item
-/// (FR-12). An own unanswered stroke whose start is still queued and not
-/// awaiting an answer has had none of its changes sent: its items leave the
-/// queue and its removal is dropped (004 FR-24, Q26, Q32).
-StrokeOutbox queueRemovals(StrokeOutbox o, List<Stroke> removed) {
-  if (removed.isEmpty) return o;
+/// What a removal erases: null the whole stroke, empty none yet (only
+/// exact spans: 005 D5), else runs. Uniting is harmless (005 FR-9).
+List<int>? _unite(List<int>? a, List<int>? b) =>
+    a == null || b == null ? null : unionRuns(a, b);
+
+/// What queued `erase` item [m] erases, as [_unite] takes it.
+List<int>? _runsOf(Message m) {
+  final p = m.parts ?? const [];
+  if (p.isEmpty) return const [];
+  final d = decodeParts(p.single)!;
+  return d.whole ? null : d.runs;
+}
+
+/// One stroke's unsent removal per stroke (005 D6): [removed] strokes are
+/// removed whole, [cut] ones lose the cut's runs, in that order.
+///
+/// A removal of an own unanswered stroke is held until [takeAnswer] (003
+/// FR-13, 004 FR-23), any other waits as an `erase` item (FR-12). Each
+/// joins the stroke's unsent removal (queued item or held entry) where it
+/// already is, a whole removal replacing it, a cut uniting with it (005
+/// FR-13, FR-14); a stroke with none gets a new one with the next seq. A
+/// cut is held also when none of its stroke's changes was sent (005 FR-15);
+/// one with only exact spans makes or keeps an entry with no runs, never
+/// sent (005 D5). An own unanswered stroke removed whole whose start is
+/// still queued and not awaiting an answer has had none of its changes
+/// sent: its items and held removal are dropped (004 FR-24, Q26, Q32).
+StrokeOutbox queueRemovals(
+  StrokeOutbox o,
+  List<Stroke> removed, [
+  List<Cut> cut = const [],
+]) {
+  if (removed.isEmpty && cut.isEmpty) return o;
   var queue = [...o.queue];
   final held = [...o.held];
   var seq = o.nextSeq;
-  for (final s in removed) {
+  void add(Stroke s, List<int>? runs) {
     final local = s.local;
     if (local != null && s.number == null) {
       final unsent =
+          runs == null &&
           !o.awaiting.contains(local) &&
           queue.any(
             (i) => i.local == local && i.message.type == MessageType.START,
           );
+      final at = held.indexWhere((h) => h.local == local);
       if (unsent) {
         queue = [
           for (final i in queue)
             if (i.local != local) i,
         ];
+        if (at >= 0) held.removeAt(at);
+      } else if (at >= 0) {
+        final h = held[at];
+        held[at] = (local: local, seq: h.seq, runs: _unite(h.runs, runs));
       } else {
-        held.add((local: local, seq: seq++));
+        held.add((local: local, seq: seq++, runs: runs));
       }
-    } else {
-      queue.add((message: _erase(s.number!), seq: seq++, local: null));
+      return;
     }
+    final n = s.number!;
+    final at = queue.indexWhere(
+      (i) =>
+          i.message.type == MessageType.ERASE && i.message.strokes!.single == n,
+    );
+    if (at >= 0) {
+      final i = queue[at];
+      queue[at] = (
+        message: _erase(n, _unite(_runsOf(i.message), runs)),
+        seq: i.seq,
+        local: null,
+      );
+    } else {
+      queue.add((message: _erase(n, runs), seq: seq++, local: null));
+    }
+  }
+
+  for (final s in removed) {
+    add(s, null);
+  }
+  for (final c in cut) {
+    add(c.stroke, c.runs);
   }
   return _with(o, queue: queue, held: held, nextSeq: seq);
 }
@@ -151,7 +211,10 @@ StrokeOutbox queueRemovals(StrokeOutbox o, List<Stroke> removed) {
             ]
           : h == null
           ? null
-          : [...o.queue, (message: _erase(number), seq: h.seq, local: null)],
+          : [
+              ...o.queue,
+              (message: _erase(number, h.runs), seq: h.seq, local: null),
+            ],
       inFlight: number == null
           ? [
               for (final i in o.inFlight.sublist(at + 1))
@@ -167,28 +230,69 @@ StrokeOutbox queueRemovals(StrokeOutbox o, List<Stroke> removed) {
 
 /// The connection is lost (004 FR-13, FR-23): what was sent on it goes back
 /// in front of the queue in send order, with its seqs; 003 FR-32's clocks
-/// stop. [StrokeOutbox.awaiting], [StrokeOutbox.held] and
-/// [StrokeOutbox.lastSentMs] are kept: the next send is still at least 50 ms
-/// after the last one (FR-12).
-StrokeOutbox lostConnection(StrokeOutbox o) => (
-  queue: [...o.inFlight, ...o.queue],
-  inFlight: const [],
-  held: o.held,
-  awaiting: o.awaiting,
-  startSentMs: const {},
-  nextSeq: o.nextSeq,
-  seen: o.seen,
-  lastSentMs: o.lastSentMs,
-);
+/// stop. A returned `erase` item absorbs the later unsent ones of its
+/// stroke, at the earlier place and seq, so a stroke keeps one unsent
+/// removal (005 FR-13, D6). [StrokeOutbox.awaiting], [StrokeOutbox.held]
+/// and [StrokeOutbox.lastSentMs] are kept: the next send is still at least
+/// 50 ms after the last one (FR-12).
+StrokeOutbox lostConnection(StrokeOutbox o) {
+  final queue = <OutboxItem>[];
+  final erasing = <int, int>{}; // stroke -> index of its removal in queue
+  for (final i in [...o.inFlight, ...o.queue]) {
+    if (i.message.type != MessageType.ERASE) {
+      queue.add(i);
+      continue;
+    }
+    final n = i.message.strokes!.single;
+    final at = erasing[n];
+    if (at == null) {
+      erasing[n] = queue.length;
+      queue.add(i);
+    } else {
+      final e = queue[at];
+      queue[at] = (
+        message: _erase(n, _unite(_runsOf(e.message), _runsOf(i.message))),
+        seq: e.seq,
+        local: null,
+      );
+    }
+  }
+  return (
+    queue: queue,
+    inFlight: const [],
+    held: o.held,
+    awaiting: o.awaiting,
+    startSentMs: const {},
+    nextSeq: o.nextSeq,
+    seen: o.seen,
+    lastSentMs: o.lastSentMs,
+  );
+}
 
 /// Unsent changes: queued or held; in-flight ones don't count (004 FR-20,
 /// Q29, Q31).
 bool hasUnsent(StrokeOutbox o) => o.queue.isNotEmpty || o.held.isNotEmpty;
 
-/// A whole removal: spec 005 FR-22 requires `parts`, and `""` is the whole
-/// stroke (non-empty, so RoomClient's encoding keeps it).
-Message _erase(int number) =>
-    Message(type: MessageType.ERASE, strokes: [number], parts: const ['']);
+/// A removal of stroke [number] (005 plan: Protocol): [runs] null → `""`,
+/// the whole stroke (non-empty, so [encodeClientMessage] keeps it); else
+/// its canonical entry; no runs → no entry, never sendable (005 D5).
+Message _erase(int number, [List<int>? runs]) => Message(
+  type: MessageType.ERASE,
+  strokes: [number],
+  parts: runs == null
+      ? const ['']
+      : runs.isEmpty
+      ? const []
+      : [encodeRuns(runs)],
+);
+
+/// The text RoomClient sends for [m]: the server rejects any key it doesn't
+/// expect, so absent fields (written as null by the generated code, or as
+/// `[]` for lists) are dropped. No valid client message carries an empty
+/// list.
+String encodeClientMessage(Message m) => jsonEncode(
+  m.toJson()..removeWhere((_, v) => v == null || (v is List && v.isEmpty)),
+);
 
 /// The next send (003 plan: Algorithm, outbox; 002 FR-15, FR-16; 003 FR-12,
 /// FR-13, FR-30, FR-32): [OutboxStep.expired] once a held removal's stroke
@@ -221,8 +325,10 @@ OutboxStep nextStrokeSend(StrokeOutbox o, int nowMs) {
     for (final i in q)
       if (i.message.type == MessageType.ERASE) i.seq,
   ];
-  bool sendable(OutboxItem i) =>
-      i.message.type == MessageType.ERASE || pending.every((s) => s >= i.seq);
+  // A removal with no runs yet keeps its place but is never sent (005 D5).
+  bool sendable(OutboxItem i) => i.message.type == MessageType.ERASE
+      ? i.message.parts?.isNotEmpty ?? false
+      : pending.every((s) => s >= i.seq);
   final first = q.indexWhere(sendable);
   if (first < 0) return wait(deadline);
   final last = o.lastSentMs;
@@ -234,27 +340,38 @@ OutboxStep nextStrokeSend(StrokeOutbox o, int nowMs) {
   final type = head.message.type;
   final taken = {first};
   var send = head.message;
-  if (type == MessageType.POINTS || type == MessageType.ERASE) {
-    final erase = type == MessageType.ERASE;
-    final merged = [...?(erase ? send.strokes : send.points)];
-    final cap = erase ? maxErasePerSend : 2 * maxPointsPerSend;
+  if (type == MessageType.POINTS) {
+    final merged = [...send.points!];
     for (var i = first + 1; i < q.length; i++) {
       if (!sendable(q[i])) continue;
       if (q[i].message.type != type) break;
-      final more = erase ? q[i].message.strokes! : q[i].message.points!;
-      if (merged.length + more.length > cap) break;
+      final more = q[i].message.points!;
+      if (merged.length + more.length > 2 * maxPointsPerSend) break;
       merged.addAll(more);
       taken.add(i);
     }
-    send = erase
-        ? Message(
-            type: type,
-            strokes: [for (final n in merged) n as int],
-            parts: [
-              for (final i in taken.toList()..sort()) ...?q[i].message.parts,
-            ],
-          )
-        : Message(type: type, points: [for (final p in merged) p as double]);
+    send = Message(type: type, points: merged);
+  } else if (type == MessageType.ERASE) {
+    // One item per stroke is ever queued (005 D6), so one removal of a
+    // stroke per message; at most 10 removals and 1024 bytes (005 FR-13).
+    final strokes = [...send.strokes!], parts = [...send.parts!];
+    for (var i = first + 1; i < q.length; i++) {
+      if (!sendable(q[i])) continue;
+      if (q[i].message.type != type) break;
+      if (strokes.length + 1 > maxErasePerSend) break;
+      final more = Message(
+        type: type,
+        strokes: [...strokes, ...q[i].message.strokes!],
+        parts: [...parts, ...q[i].message.parts!],
+      );
+      if (utf8.encode(encodeClientMessage(more)).length > maxEraseBytes) {
+        break;
+      }
+      strokes.addAll(q[i].message.strokes!);
+      parts.addAll(q[i].message.parts!);
+      taken.add(i);
+    }
+    send = Message(type: type, strokes: strokes, parts: parts);
   }
   final rest = [
     for (var i = 0; i < q.length; i++)

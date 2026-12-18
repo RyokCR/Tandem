@@ -43,6 +43,24 @@ Change queue(List<Message> ms, [int? local]) =>
 Change remove(List<Stroke> ss) =>
     (o) => queueRemovals(o, ss);
 
+/// Spec 005: an erase step's cut of [s] (as it was before the step): the
+/// newly erased [runs] and [exact] spans.
+Cut cutOf(Stroke s, List<int> runs, [List<Span> exact = const []]) =>
+    (stroke: s, runs: runs, exact: exact);
+Change cutting(List<Cut> cs) =>
+    (o) => queueRemovals(o, const [], cs);
+
+/// An erase message as it reaches the wire: [entries] parallel to [ns].
+String partsJson(List<int> ns, List<String> entries) =>
+    '{"parts":[${entries.map((e) => '"$e"').join(',')}],'
+    '"strokes":[${ns.join(',')}],"type":"erase"}';
+
+/// Runs of 500 one-stretch parts: every other stretch from [offset] (0 or
+/// 1), the most one removal can carry (005 FR-23); from 0 the longest entry.
+List<int> heaviest([int offset = 0]) => [
+  for (var k = 0; k < 500; k++) ...[offset + 2 * k, offset + 2 * k + 1],
+];
+
 /// The next answer, which must be for own stroke [local] (004 D6).
 Change answer(int local, int? number) => (o) {
   final r = takeAnswer(o, number);
@@ -362,8 +380,9 @@ void main() {
     expect(maxErasePerSend, 10);
   });
 
-  test('10 identities of 9007199254740991 encode to <= 1024 bytes (FR-12)', () {
-    final big = [for (var i = 0; i < 12; i++) other(9007199254740991)];
+  test('10 16-digit identities encode to <= 1024 bytes (FR-12)', () {
+    // Distinct strokes: removals of one stroke join (005 FR-13).
+    final big = [for (var i = 0; i < 12; i++) other(9007199254740991 - i)];
     final send = nextStrokeSend(queueRemovals(emptyOutbox, big), 0).send!;
     expect(send.strokes!.length, 10);
     final bytes = utf8.encode(encode(send)).length;
@@ -563,8 +582,9 @@ void main() {
     expect(lost.sent.map((s) => s.$1), [0, 50]);
   });
 
-  test('random drawing and erasing: sends >= 50 ms apart; erases of <= 10 '
-      'strokes and <= 1024 bytes, in the order removals became sendable, each '
+  test('random drawing and erasing, whole and in part (005): sends >= 50 ms '
+      'apart; erases of <= 10 strokes and <= 1024 bytes, one unsent removal '
+      'a stroke carrying everything cut of it since its last one, in the order removals became sendable, each '
       'within 50 ms of the later of its oldest removal and the previous send; '
       'own removals after their end and acceptance, dropped on refusal; an own '
       'stroke erased before its start was sent never sent, nor its removal; '
@@ -575,7 +595,7 @@ void main() {
       'FR-12, FR-24, Q26)', () {
     final random = Random(3);
     var heldAccepted = 0, heldDropped = 0, blockedStarts = 0, erases = 0;
-    var unsentDropped = 0, refusedCut = 0;
+    var unsentDropped = 0, refusedCut = 0, cutsMade = 0, joined = 0;
     for (var round = 0; round < 300; round++) {
       var o = emptyOutbox;
       int? wake;
@@ -618,6 +638,10 @@ void main() {
             );
             final carried = sendable.sublist(first, first + m.strokes!.length);
             expect(m.strokes, [for (final x in carried) x.number]);
+            expect(m.parts, [
+              for (final x in carried)
+                x.runs == null ? '' : encodeRuns(x.runs!),
+            ]);
             expect(
               now,
               lessThanOrEqualTo(
@@ -686,6 +710,19 @@ void main() {
         }
       }
 
+      /// The stroke's removal not yet sent or dropped, if any (005 FR-13:
+      /// at most one).
+      _Rem? unsentOf(Stroke s) => rems
+          .where(
+            (x) =>
+                x.sentAt == null &&
+                x.droppedAt == null &&
+                (s.local != null
+                    ? x.local == s.local
+                    : x.local == null && x.number == s.number),
+          )
+          .firstOrNull;
+
       void onErase(int t) {
         final cands = <Stroke>[
           for (final n in others) other(n),
@@ -695,17 +732,57 @@ void main() {
         ]..shuffle(random);
         if (cands.isEmpty) return;
         final ss = cands.take(1 + random.nextInt(min(12, cands.length)));
+        final removed = <Stroke>[];
+        final cuts = <Cut>[];
         for (final s in ss) {
-          final x = _Rem(s.local, s.number);
-          rems.add(x);
+          if (random.nextInt(3) != 0) {
+            removed.add(s);
+            continue;
+          }
+          // Spec 005: a cut, never leaving nothing (runs within 1…999).
+          final List<int> runs;
+          if (random.nextInt(4) == 0) {
+            final from = 1 + random.nextInt(2);
+            runs = [
+              for (var k = 0; from + 2 * k + 1 <= 999; k++) ...[
+                from + 2 * k,
+                from + 2 * k + 1,
+              ],
+            ];
+          } else {
+            final a = 1 + random.nextInt(990);
+            runs = [a, a + 1 + random.nextInt(8)];
+          }
+          cuts.add(cutOf(s, runs));
+        }
+        // queueRemovals takes the whole removals first, then the cuts.
+        for (final s in removed) {
           if (s.local == null) {
             others.remove(s.number);
           } else {
             erased.add(s.local!);
           }
-          if (s.local != null &&
+          final unsent =
+              s.local != null &&
               s.number == null &&
-              !startSent.contains(s.local)) {
+              !startSent.contains(s.local);
+          final prior = unsentOf(s);
+          if (prior != null) {
+            // 005 FR-13: the whole removal takes the unsent one's place.
+            prior.runs = null;
+            joined++;
+            if (unsent) {
+              // 005 FR-15, 004 FR-24: erased completely before any send.
+              prior.droppedAt = t;
+              heldBy.remove(s.local);
+              dropped.add(s.local!);
+              unsentDropped++;
+            }
+            continue;
+          }
+          final x = _Rem(s.local, s.number);
+          rems.add(x);
+          if (unsent) {
             // 004 FR-24: never sent, so neither is its removal.
             x.droppedAt = t;
             dropped.add(s.local!);
@@ -717,7 +794,26 @@ void main() {
             sendable.add(x);
           }
         }
-        o = queueRemovals(o, ss.toList());
+        for (final c in cuts) {
+          final s = c.stroke;
+          cutsMade++;
+          final prior = unsentOf(s);
+          if (prior != null) {
+            prior.runs = unionRuns(prior.runs!, c.runs);
+            joined++;
+            continue;
+          }
+          final x = _Rem(s.local, s.number)..runs = c.runs;
+          rems.add(x);
+          if (s.local != null && s.number == null) {
+            // Held, also before any send (005 FR-15).
+            heldBy[s.local!] = x;
+          } else {
+            x.availableAt = t;
+            sendable.add(x);
+          }
+        }
+        o = queueRemovals(o, removed, cuts);
       }
 
       void draw(List<Message> ms, int l) {
@@ -814,13 +910,440 @@ void main() {
     print(
       'held accepted $heldAccepted, dropped $heldDropped, blocked starts '
       '$blockedStarts, erase sends $erases, dropped unsent $unsentDropped, '
-      'refused with items dropped $refusedCut',
+      'refused with items dropped $refusedCut, cuts $cutsMade, joined '
+      '$joined',
     );
     expect(heldAccepted, greaterThan(50));
     expect(heldDropped, greaterThan(10));
     expect(blockedStarts, greaterThan(50));
     expect(unsentDropped, greaterThan(5));
     expect(refusedCut, greaterThan(5));
+    expect(cutsMade, greaterThan(500));
+    expect(joined, greaterThan(100));
+  });
+
+  // Spec 005 (plan D6, Algorithm: Outbox order and packing).
+
+  group('removals of parts (005 D6)', () {
+    StrokeOutbox sendAt(StrokeOutbox o, int now) {
+      final r = nextStrokeSend(o, now);
+      expect(r.send, isNotNull, reason: 'a send at $now');
+      return r.outbox;
+    }
+
+    List<String> encoded(List<OutboxItem> items) => [
+      for (final i in items) encode(i.message),
+    ];
+    List<int> seqs(List<OutboxItem> items) => [for (final i in items) i.seq];
+    int bytes(Message m) => utf8.encode(encode(m)).length;
+
+    /// Held entries as lists (records compare lists by identity).
+    List<List<Object?>> heldOf(StrokeOutbox o) => [
+      for (final h in o.held) [h.local, h.seq, h.runs],
+    ];
+
+    /// [sent] carries [removals] (identity, entry) in order, each message at
+    /// most 10 removals and 1024 bytes, and each but the last as full as
+    /// allowed: the next removal would break one of the limits.
+    void expectPacked(List<Message> sent, List<(int, String)> removals) {
+      expect([
+        for (final m in sent)
+          for (var k = 0; k < m.strokes!.length; k++)
+            (m.strokes![k], m.parts![k]),
+      ], removals);
+      var at = 0;
+      for (final m in sent) {
+        expect(m.strokes!.length, inInclusiveRange(1, 10));
+        expect(m.parts!.length, m.strokes!.length);
+        expect(m.strokes!.toSet().length, m.strokes!.length);
+        expect(bytes(m), lessThanOrEqualTo(1024));
+        at += m.strokes!.length;
+        if (at < removals.length) {
+          final (n, e) = removals[at];
+          final more = Message(
+            type: MessageType.ERASE,
+            strokes: [...m.strokes!, n],
+            parts: [...m.parts!, e],
+          );
+          expect(
+            more.strokes!.length > 10 || bytes(more) > 1024,
+            isTrue,
+            reason: 'a message of ${m.strokes!.length} had room for $n',
+          );
+        }
+      }
+    }
+
+    test('a drag along strokes: what is erased of each and not sent is one '
+        'removal, at the place of its first part erased, one per message '
+        '(FR-13)', () {
+      var o = cutting([
+        cutOf(other(5), [10, 12]),
+      ])(emptyOutbox);
+      o = sendAt(o, 0);
+      expect(encoded(o.inFlight), [
+        partsJson(
+          [5],
+          [
+            encodeRuns([10, 12]),
+          ],
+        ),
+      ]);
+      o = cutting([
+        cutOf(other(5), [12, 14]),
+        cutOf(other(6), [0, 2]),
+      ])(o);
+      o = cutting([
+        cutOf(other(6), [2, 4]),
+        cutOf(other(5), [14, 16]),
+      ])(o);
+      o = cutting([
+        cutOf(other(5), [20, 22]),
+      ])(o);
+      expect(encoded(o.queue), [
+        partsJson(
+          [5],
+          [
+            encodeRuns([12, 16, 20, 22]),
+          ],
+        ),
+        partsJson(
+          [6],
+          [
+            encodeRuns([0, 4]),
+          ],
+        ),
+      ]);
+      expect(seqs(o.queue), [1, 2]);
+      expect(o.nextSeq, 3);
+      final r = nextStrokeSend(o, 50);
+      expect(
+        encode(r.send!),
+        partsJson(
+          [5, 6],
+          [
+            encodeRuns([12, 16, 20, 22]),
+            encodeRuns([0, 4]),
+          ],
+        ),
+      );
+      expect(r.outbox.queue, isEmpty);
+    });
+
+    test('a whole removal replaces the stroke\'s unsent removal in its place '
+        '(FR-13, FR-28)', () {
+      var o = cutting([
+        cutOf(other(5), [10, 12]),
+        cutOf(other(6), [0, 2]),
+      ])(emptyOutbox);
+      o = queueRemovals(o, [other(5)]);
+      expect(encoded(o.queue), [
+        eraseJson([5]),
+        partsJson(
+          [6],
+          [
+            encodeRuns([0, 2]),
+          ],
+        ),
+      ]);
+      expect(seqs(o.queue), [0, 1]);
+      expect(o.nextSeq, 2);
+    });
+
+    test('cuts of an own unanswered stroke join its held removal in place; '
+        'released with its runs at accepted; a whole removal replaces it in '
+        'place (FR-13, FR-14)', () {
+      var o = queueStroke(emptyOutbox, [start(0, 0), end], 0);
+      o = sendAt(o, 0); // its start awaits an answer
+      o = cutting([
+        cutOf(own(0), [100, 110]),
+      ])(o);
+      expect(heldOf(o), [
+        [
+          0,
+          0,
+          [100, 110],
+        ],
+      ]);
+      o = queueRemovals(o, [other(3)]); // seq 1
+      o = queueStroke(o, [start(5, 5), end], 1); // seq 2, behind both
+      o = cutting([
+        cutOf(own(0), [105, 120]),
+      ])(o);
+      expect(heldOf(o), [
+        [
+          0,
+          0,
+          [100, 120],
+        ],
+      ]);
+      expect(o.nextSeq, 2);
+
+      final held = o;
+      final r = drive([(0, (_) => held), (1000, answer(0, 7))]);
+      expect(wire(r.sent), [
+        (50, endJson),
+        (100, eraseJson([3])),
+        (
+          1000,
+          partsJson(
+            [7],
+            [
+              encodeRuns([100, 120]),
+            ],
+          ),
+        ),
+        (1050, '{"color":3,"points":[5.0,5.0],"type":"start","width":4.0}'),
+        (1100, endJson),
+      ]);
+
+      final whole = queueRemovals(held, [own(0)]);
+      expect(whole.held, [(local: 0, seq: 0, runs: null)]);
+      expect(whole.nextSeq, 2);
+      final released = takeAnswer(whole, 7).outbox;
+      expect(encoded(released.queue).last, eraseJson([7]));
+      expect(released.queue.last.seq, 0);
+    });
+
+    test('a removal returned by a loss absorbs the later unsent removals of '
+        'its stroke, at the earlier place and seq; one removal of a stroke '
+        'per message (FR-13)', () {
+      var o = cutting([
+        cutOf(other(5), [10, 20]),
+      ])(emptyOutbox);
+      o = sendAt(o, 0); // in flight, seq 0
+      o = cutting([
+        cutOf(other(5), [30, 40]),
+      ])(o); // seq 1
+      o = sendAt(o, 50); // in flight too
+      o = cutting([
+        cutOf(other(9), [0, 5]),
+        cutOf(other(5), [50, 60]),
+      ])(o); // seq 2, 3
+      o = queueRemovals(o, [other(4)]); // seq 4
+      o = lostConnection(o);
+      expect(o.inFlight, isEmpty);
+      expect(encoded(o.queue), [
+        partsJson(
+          [5],
+          [
+            encodeRuns([10, 20, 30, 40, 50, 60]),
+          ],
+        ),
+        partsJson(
+          [9],
+          [
+            encodeRuns([0, 5]),
+          ],
+        ),
+        eraseJson([4]),
+      ]);
+      expect(seqs(o.queue), [0, 2, 4]);
+      final r = nextStrokeSend(o, 100);
+      expect(r.send!.strokes, [5, 9, 4]);
+
+      // A whole removal made since: the returned removal becomes whole.
+      var w = cutting([
+        cutOf(other(5), [10, 20]),
+      ])(emptyOutbox);
+      w = sendAt(w, 0);
+      w = queueStroke(w, [start(0, 0), end], null); // seq 1
+      w = queueRemovals(w, [other(5)]); // seq 1
+      w = lostConnection(w);
+      expect(encoded(w.queue), [
+        eraseJson([5]),
+        startJson,
+        endJson,
+      ]);
+      expect(seqs(w.queue), [0, 1, 1]);
+    });
+
+    test('packing: at most 10 removals and 1024 bytes a message, in order, '
+        'each message as full as allowed (FR-13, FR-22)', () {
+      List<Message> sendsOf(List<Cut> cuts, [List<Stroke> removed = const []]) {
+        final r = drive([(0, (o) => queueRemovals(o, removed, cuts))]);
+        expect(
+          [for (final s in r.sent) s.$1],
+          [for (var k = 0; k < r.sent.length; k++) 50 * k],
+        );
+        return [for (final s in r.sent) s.$2];
+      }
+
+      // By count: 12 small cuts go 10, then 2.
+      final small = [
+        for (var n = 0; n < 12; n++) cutOf(other(n), [n, n + 3]),
+      ];
+      final bySize = sendsOf(small);
+      expect([for (final m in bySize) m.strokes!.length], [10, 2]);
+      expectPacked(bySize, [
+        for (final c in small) (c.stroke.number!, encodeRuns(c.runs)),
+      ]);
+
+      // By bytes: the longest entry, 16-digit identities: 5, then 2.
+      const id = 9007199254740991;
+      expect(encodeRuns(heaviest()).length, 169);
+      final heavy = [
+        for (var i = 0; i < 7; i++) cutOf(other(id - i), heaviest()),
+      ];
+      final byBytes = sendsOf(heavy);
+      expect([for (final m in byBytes) m.strokes!.length], [5, 2]);
+      expectPacked(byBytes, [
+        for (final c in heavy) (c.stroke.number!, encodeRuns(c.runs)),
+      ]);
+
+      // Random mixes of sizes and whole removals, all queued at once.
+      final random = Random(5);
+      var bytesBound = 0;
+      for (var round = 0; round < 200; round++) {
+        final cuts = <Cut>[];
+        final removed = <Stroke>[];
+        final expected = <(int, String)>[];
+        final count = 1 + random.nextInt(40);
+        for (var k = 0; k < count; k++) {
+          final n = random.nextBool() ? id - k : k;
+          if (random.nextInt(5) == 0) {
+            removed.add(other(n));
+            continue;
+          }
+          final List<int> runs;
+          switch (random.nextInt(3)) {
+            case 0:
+              runs = heaviest(random.nextInt(2));
+            case 1:
+              final a = random.nextInt(900);
+              runs = [
+                for (var j = 0; j < 1 + random.nextInt(40); j++) ...[
+                  a + 2 * j,
+                  a + 2 * j + 1,
+                ],
+              ];
+            default:
+              final a = random.nextInt(990);
+              runs = [a, a + 1 + random.nextInt(9)];
+          }
+          cuts.add(cutOf(other(n), runs));
+        }
+        // Whole removals first, then the cuts, as queueRemovals takes them.
+        for (final s in removed) {
+          expected.add((s.number!, ''));
+        }
+        for (final c in cuts) {
+          expected.add((c.stroke.number!, encodeRuns(c.runs)));
+        }
+        final sent = sendsOf(cuts, removed);
+        expectPacked(sent, expected);
+        for (var k = 0; k + 1 < sent.length; k++) {
+          if (sent[k].strokes!.length < 10) bytesBound++;
+        }
+      }
+      expect(bytesBound, greaterThan(20));
+    });
+
+    test('a removal with no runs yet (only exact spans, D5) keeps its place '
+        'but is never sent: later removals pass it, later strokes wait; a cut '
+        'with runs makes it sendable (FR-13)', () {
+      var o = cutting([
+        cutOf(other(5), const [], const [(from: 1.0, to: 2.0)]),
+      ])(emptyOutbox); // seq 0
+      o = queueRemovals(o, [other(6)]); // seq 1
+      o = queueStroke(o, [start(0, 0), end], null); // seq 2
+      var r = nextStrokeSend(o, 0);
+      expect(encode(r.send!), eraseJson([6]));
+      r = nextStrokeSend(r.outbox, 50);
+      expect(r.send, isNull);
+      expect(r.wakeAtMs, isNull);
+      expect(hasUnsent(r.outbox), isTrue);
+      o = cutting([
+        cutOf(other(5), [3, 4]),
+      ])(r.outbox);
+      expect(seqs(o.queue), [0, 2, 2]);
+      r = nextStrokeSend(o, 60);
+      expect(
+        encode(r.send!),
+        partsJson(
+          [5],
+          [
+            encodeRuns([3, 4]),
+          ],
+        ),
+      );
+      r = nextStrokeSend(r.outbox, 110);
+      expect(encode(r.send!), startJson);
+    });
+
+    test('ceiling: 500 removals of 500 parts each, with 16-digit identities, '
+        'go out in at most 200 erase messages (100: 5 each), each <= 1024 '
+        'bytes, in order; a stroke started behind them goes within 10 s of '
+        'pacing (FR-13, FR-21)', () {
+      const id = 9007199254740991;
+      final cuts = [
+        for (var i = 0; i < 500; i++) cutOf(other(id - i), heaviest(i % 2)),
+      ];
+      final r = drive([
+        (0, cutting(cuts)),
+        (0, queue([start(0, 0), end])),
+      ]);
+      final erases = [
+        for (final s in r.sent)
+          if (s.$2.type == MessageType.ERASE) s,
+      ];
+      final startAt = r.sent
+          .firstWhere((s) => s.$2.type == MessageType.START)
+          .$1;
+      // ignore: avoid_print
+      print(
+        'ceiling: ${erases.length} erase messages, largest '
+        '${erases.map((s) => bytes(s.$2)).reduce(max)} bytes, start at '
+        '$startAt ms',
+      );
+      expect(erases.length, lessThanOrEqualTo(200));
+      expect(erases.length, 100);
+      expectPacked(
+        [for (final s in erases) s.$2],
+        [for (final c in cuts) (c.stroke.number!, encodeRuns(c.runs))],
+      );
+      expect(startAt, lessThanOrEqualTo(10000));
+      expect(startAt, 5000);
+      expect(wire(r.sent).last, (5050, endJson));
+    });
+
+    test('FR-15: an own stroke partly erased before any of its changes was '
+        'sent goes as drawn, then its removal; erased completely, neither '
+        '(004 FR-24 unchanged)', () {
+      final drawn = queueStroke(emptyOutbox, [start(0, 0), pt(1, 1), end], 0);
+      final partly = cutting([
+        cutOf(own(0), [0, 10]),
+      ])(drawn);
+      expect(heldOf(partly), [
+        [
+          0,
+          0,
+          [0, 10],
+        ],
+      ]);
+      expect(partly.queue, hasLength(3));
+      final r = drive([(0, (_) => partly), (500, answer(0, 7))]);
+      expect(wire(r.sent), [
+        (0, startJson),
+        (50, '{"points":[1.0,1.0],"type":"points"}'),
+        (100, endJson),
+        (
+          500,
+          partsJson(
+            [7],
+            [
+              encodeRuns([0, 10]),
+            ],
+          ),
+        ),
+      ]);
+
+      final whole = queueRemovals(partly, [own(0)]);
+      expect(whole.queue, isEmpty);
+      expect(whole.held, isEmpty);
+      expect(hasUnsent(whole), isFalse);
+      expect(drive([(0, (_) => whole)]).sent, isEmpty);
+    });
   });
 
   // Spec 004 (plan D6).
@@ -913,7 +1436,7 @@ void main() {
       expect(o.lastSentMs, 100);
       expect(o.startSentMs, isEmpty);
       expect(o.awaiting, [0]);
-      expect(o.held, [(local: 0, seq: 0)]);
+      expect(o.held, [(local: 0, seq: 0, runs: null)]);
       expect(encoded(o.queue), [
         startJson,
         endJson,
@@ -1038,10 +1561,10 @@ void main() {
       var o = queueStroke(emptyOutbox, [start(0, 0), end], 0);
       o = sendAt(o, 0);
       final held = queueRemovals(o, [own(0)]);
-      expect(held.held, [(local: 0, seq: 0)]);
+      expect(held.held, [(local: 0, seq: 0, runs: null)]);
       expect(held.queue, hasLength(1));
       final lost = queueRemovals(lostConnection(o), [own(0)]);
-      expect(lost.held, [(local: 0, seq: 0)]);
+      expect(lost.held, [(local: 0, seq: 0, runs: null)]);
       expect(encoded(lost.queue), [startJson, endJson]);
     });
 
@@ -1053,7 +1576,7 @@ void main() {
       o = takeAnswer(o, 7).outbox; // the end still queued
       final r = queueRemovals(o, [own(0)]);
       expect(encoded(r.queue), [endJson]);
-      expect(r.held, [(local: 0, seq: 0)]);
+      expect(r.held, [(local: 0, seq: 0, runs: null)]);
     });
 
     test('hasUnsent: queued or held changes count, in-flight ones do not '
@@ -1880,4 +2403,8 @@ class _Rem {
   final int? local;
   int? number;
   int? availableAt, sentAt, droppedAt;
+
+  /// What it erases (spec 005): null the whole stroke, else the union of
+  /// the runs cut while unsent.
+  List<int>? runs;
 }

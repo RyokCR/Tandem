@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:stream_channel/stream_channel.dart';
 import 'package:tandem/room_client.dart';
 import 'package:tandem/room_state.dart';
+import 'package:tandem/stretches.dart';
 import 'package:tandem/strokes.dart';
 
 const welcome = '{"type":"welcome","color":2}';
@@ -1324,6 +1325,38 @@ void main() {
         expect(h.board.erase, isNull);
         h.elapseMs(60000);
         expect(h.sentMessages, ['{"parts":[""],"strokes":[0],"type":"erase"}']);
+      });
+    });
+
+    test('005: an Eraser cut goes on the wire as {strokes, parts}; what a '
+        'drag erases of the stroke before the next send goes as one removal '
+        '(005 FR-1, FR-13, FR-22)', () {
+      fakeAsync((async) {
+        final h = Harness(async)..receive(welcome);
+        h.receive(sStart(0, 4, 4, [0, 100]));
+        h.receive(sPoints(0, [1000, 100]));
+        h.receive(sEnd(0));
+        h.client.toggleEraser(); // the Eraser, Medium: c = 12 + 4 / 2
+        h.client.strokeDown(const Offset(500, 100));
+        async.flushMicrotasks();
+        expect(h.sent, [
+          (0, '{"parts":["486:____8"],"strokes":[0],"type":"erase"}'),
+        ]);
+        h.elapseMs(10);
+        h.client.strokeMove(const Offset(520, 100));
+        h.elapseMs(10);
+        h.client.strokeMove(const Offset(540, 100));
+        h.client.strokeUp(const Offset(540, 100));
+        expect(h.board.strokes.single.parts, [486, 554]);
+        h.elapseMs(1000);
+        expect(h.sent, [
+          (0, '{"parts":["486:____8"],"strokes":[0],"type":"erase"}'),
+          (
+            50,
+            '{"parts":["${encodeRuns([514, 554])}"],"strokes":[0],'
+                '"type":"erase"}',
+          ),
+        ]);
       });
     });
   });

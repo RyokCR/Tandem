@@ -111,6 +111,7 @@ class RoomClient {
     _outbox = queueRemovals(
       queueStroke(_outbox, step.send, local),
       step.removed,
+      step.cut,
     );
     _pump();
   }
@@ -303,14 +304,9 @@ class RoomClient {
     _channel = null;
   }
 
-  /// The server rejects any key it doesn't expect, so absent fields (written
-  /// as null by the generated code, or as `[]` for `points`) are dropped. No
-  /// valid client message carries an empty list.
-  void _send(Message m) => _channel!.sink.add(
-    jsonEncode(
-      m.toJson()..removeWhere((_, v) => v == null || (v is List && v.isEmpty)),
-    ),
-  );
+  /// As [encodeClientMessage], which the outbox also uses to keep an erase
+  /// message within 1024 bytes (005 FR-13).
+  void _send(Message m) => _channel!.sink.add(encodeClientMessage(m));
 }
 
 /// [hasUnsent] of the outbox (the getter's name hides it in the class).
