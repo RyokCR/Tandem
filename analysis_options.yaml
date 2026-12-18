@@ -12,6 +12,7 @@ include: package:flutter_lints/flutter.yaml
 analyzer:
   exclude:
     - lib/protocol.g.dart  # generated from protocol/messages.schema.json by `npm run gen`
+    - test/spec004/protocol.g.dart  # spec 004's generated file, copied verbatim (plan 005 D10)
 
 linter:
   # The lint rules applied to this project can be customized in the

@@ -3,8 +3,17 @@ import 'dart:ui';
 
 import 'protocol.g.dart';
 
-/// Disconnected is never shown (spec 004 FR-1, FR-6; plan D12).
-enum Status { connecting, connected, reconnecting, invalidLink, roomFull }
+/// Disconnected is never shown (spec 004 FR-1, FR-6; plan D12). [updated]:
+/// refused for the tab's version, or admitted without it stated; set only by
+/// RoomClient, and no server message or loss moves it (005 FR-33, FR-36).
+enum Status {
+  connecting,
+  connected,
+  reconnecting,
+  invalidLink,
+  roomFull,
+  updated,
+}
 
 /// [cursors]: other participants' live cursors, color index -> board position.
 typedef RoomState = ({Status status, Map<int, Offset> cursors});
@@ -21,7 +30,12 @@ String statusText(Status s) => switch (s) {
   Status.roomFull =>
     'This board is full. Reload the page later to try again, or start a new '
         'board.',
+  Status.updated => 'Tandem has been updated. Reload the page to keep working.',
 };
+
+/// A `welcome` admits the tab only when it states the tab's own [version]
+/// (005 FR-36): spec 004's states none.
+bool admits(Message welcome, String version) => welcome.version == version;
 
 /// Status changes allowed on a server message; cursors only while connected
 /// (FR-9, FR-12, FR-14, FR-15). `welcome` admits from Connecting or

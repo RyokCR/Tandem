@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { expect, it } from "vitest";
 // @ts-expect-error: gen.mjs is plain JavaScript without type declarations.
@@ -62,4 +63,33 @@ it("generated protocol code matches protocol/messages.schema.json (run `npm run 
   const { dart, ts } = await generate();
   expect(read("lib/protocol.g.dart")).toBe(dart);
   expect(read("server/src/protocol.ts")).toBe(ts);
+});
+
+// Spec 004's six client files as committed in 330d559, copied verbatim into test/spec004/ (005 plan
+// D10): their git blob hashes (`git ls-tree 330d559 lib/`), so a copy changed by one byte fails.
+const spec004Blobs: Record<string, string> = {
+  "protocol.g.dart": "5e97042c21bf967b0c4e76db4a865de3f5227ce4",
+  "room_client.dart": "8b6507592e3cc8fddfe82b4ae10b057516e254bf",
+  "room_state.dart": "a7ccb6d01d360df495fca5bf9710d8f46ec45fab",
+  "stroke_outbox.dart": "95cb106a6650eb563d98daecd37e7cb0aec7dcef",
+  "strokes.dart": "7e304f5adeb56bcfc9878dd1c45f58a58176c6f3",
+  "throttle.dart": "ed5daa9edd5f207788bbcae7a2e848aad7ca13d4",
+};
+
+/** Git's blob hash of [text]: SHA-1 of `blob <byte length>\0` and the bytes. */
+function gitBlobHash(text: string): string {
+  const bytes = Buffer.from(text, "utf8");
+  return createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
+}
+
+it("git blob hash: an empty blob and a one-byte change (005 D10)", () => {
+  expect(gitBlobHash("")).toBe("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391");
+  expect(gitBlobHash("a\n")).toBe("78981922613b2afb6025042ff6bd878ac1994e85");
+  expect(gitBlobHash("b\n")).not.toBe(gitBlobHash("a\n"));
+});
+
+it("test/spec004/ holds spec 004's six client files exactly as in 330d559 (005 FR-32, D10)", () => {
+  for (const [name, blob] of Object.entries(spec004Blobs)) {
+    expect(gitBlobHash(read(`test/spec004/${name}`)), name).toBe(blob);
+  }
 });

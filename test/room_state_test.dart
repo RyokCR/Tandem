@@ -6,6 +6,8 @@ RoomState state(Status status, [Map<int, Offset> cursors = const {}]) =>
     (status: status, cursors: cursors);
 
 final welcome = Message(type: MessageType.WELCOME, color: 2);
+final welcomeV = Message(type: MessageType.WELCOME, color: 2, version: 'v1');
+final outdated = Message(type: MessageType.OUTDATED, version: 'v2');
 final full = Message(type: MessageType.FULL);
 final ping = Message(type: MessageType.PING);
 final pong = Message(type: MessageType.PONG);
@@ -19,7 +21,16 @@ void expectState(RoomState actual, Status status, Map<int, Offset> cursors) {
 }
 
 void main() {
-  final allMessages = [welcome, full, ping, pong, cursor(1, 10, 20), hide(1)];
+  final allMessages = [
+    welcome,
+    welcomeV,
+    outdated,
+    full,
+    ping,
+    pong,
+    cursor(1, 10, 20),
+    hide(1),
+  ];
 
   group('applyServerMessage', () {
     test('connecting + welcome -> connected, no cursors (FR-6)', () {
@@ -123,8 +134,13 @@ void main() {
       }
     });
 
-    test('roomFull and invalidLink never change (FR-20)', () {
-      for (final status in [Status.roomFull, Status.invalidLink]) {
+    test('roomFull, invalidLink and updated never change (FR-20; 005 '
+        'FR-33)', () {
+      for (final status in [
+        Status.roomFull,
+        Status.invalidLink,
+        Status.updated,
+      ]) {
         for (final m in allMessages) {
           expectState(applyServerMessage(state(status), m), status, {});
         }
@@ -151,6 +167,7 @@ void main() {
         Status.reconnecting,
         Status.roomFull,
         Status.invalidLink,
+        Status.updated,
       ]) {
         expectState(applyConnectionLost(state(status)), status, {});
       }
@@ -189,6 +206,8 @@ void main() {
       Status.roomFull:
           'This board is full. Reload the page later to try again, or start '
           'a new board.',
+      Status.updated:
+          'Tandem has been updated. Reload the page to keep working.',
     };
     test('every status has its text; there is no disconnected status', () {
       expect(texts.keys.toSet(), Status.values.toSet());
@@ -196,6 +215,19 @@ void main() {
       for (final MapEntry(:key, :value) in texts.entries) {
         expect(statusText(key), value, reason: key.name);
       }
+    });
+  });
+
+  group('admits (005 FR-36)', () {
+    test('only a welcome stating the tab\'s own version', () {
+      expect(admits(welcomeV, 'v1'), isTrue);
+      expect(admits(welcomeV, 'v2'), isFalse);
+      expect(admits(welcome, 'v1'), isFalse); // no version (spec 004)
+      expect(
+        admits(Message(type: MessageType.WELCOME, version: ''), 'v1'),
+        isFalse,
+      );
+      expect(admits(welcomeV, 'V1'), isFalse);
     });
   });
 

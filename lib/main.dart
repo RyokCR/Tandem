@@ -72,7 +72,7 @@ void main() {
     return measure ? _timed(channel) : channel;
   }
 
-  final client = RoomClient(connect, nowMs);
+  final client = RoomClient(connect, nowMs, 'dev');
   // The browser's own leave dialog while anything is unsent (spec 004 D9,
   // FR-20); in-flight changes don't count.
   web.window.addEventListener(

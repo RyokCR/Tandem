@@ -23,15 +23,18 @@ typedef Connect = StreamChannel<dynamic> Function(int conn, int seen);
 /// Thin I/O around the room connection (plan: RoomClient; 004 plan D8):
 /// makes join attempts one at a time through [Connect], keeps trying while
 /// Connecting or Reconnecting at the pace of the retry run (004 FR-2, FR-5),
-/// and stops only at the room-full message.
+/// and stops only at the room-full message or the updated message (005
+/// FR-33, FR-36; plan D16).
 class RoomClient {
-  /// [nowMs]: a monotonic millisecond clock.
-  RoomClient(this._connect, this._nowMs) {
+  /// [nowMs]: a monotonic millisecond clock; [version]: the tab's version,
+  /// which [Connect] states in every join (005 plan D7).
+  RoomClient(this._connect, this._nowMs, this._version) {
     _attempt();
   }
 
   final Connect _connect;
   final int Function() _nowMs;
+  final String _version;
   final _state = ValueNotifier<RoomState>(connecting);
 
   /// The current attempt's socket (null between attempts and after the
@@ -53,9 +56,13 @@ class RoomClient {
   ValueListenable<RoomState> get state => _state;
 
   /// Own changes unsent: queued or held, while Connected or Reconnecting;
-  /// in-flight ones don't count (004 FR-20, Q29, Q31). For the leave-page
+  /// in-flight ones don't count (004 FR-20, Q29, Q31). While updated: the
+  /// own strokes a new room life would get (005 FR-33, Definitions: unsent
+  /// changes of a tab showing the updated message). For the leave-page
   /// confirmation.
-  bool get hasUnsent => _outboxHasUnsent(_outbox);
+  bool get hasUnsent => _state.value.status == Status.updated
+      ? unsentWhole(_board.value, _outbox).isNotEmpty
+      : _outboxHasUnsent(_outbox);
 
   /// The strokes and the selection (spec 002 plan D9).
   ValueListenable<Board> get board => _board;
@@ -84,14 +91,17 @@ class RoomClient {
   void selectWidth(double width) =>
       _select(withSelection(_board.value, width: width));
 
-  /// The eraser control (the Eraser, 005 FR-27) and the eraser size
-  /// controls; ignored unless Connected or Reconnecting (003 FR-3, FR-4,
-  /// FR-25; 004 FR-7, FR-9).
+  /// The eraser control (the Eraser), the Stroke eraser control and the
+  /// eraser size controls; ignored unless Connected or Reconnecting (003
+  /// FR-3, FR-4, FR-25; 004 FR-7, FR-9; 005 FR-27, FR-29, FR-33).
   void toggleEraser() => _select(selectTool(_board.value, Tool.erase));
+  void toggleStrokeEraser() =>
+      _select(selectTool(_board.value, Tool.strokeErase));
   void selectEraserSize(double hit) =>
       _select(withEraser(_board.value, hit: hit));
 
-  /// Admitted at least once and not stopped: Connected or Reconnecting.
+  /// Admitted at least once and not stopped: Connected or Reconnecting
+  /// (never updated, 005 FR-33).
   bool get _working =>
       _state.value.status == Status.connected ||
       _state.value.status == Status.reconnecting;
@@ -168,6 +178,14 @@ class RoomClient {
     final m = _parse(raw);
     if (m == null) return;
     final was = _state.value.status;
+    if ((was == Status.connecting || was == Status.reconnecting) &&
+        (m.type == MessageType.OUTDATED ||
+            (m.type == MessageType.WELCOME && !admits(m, _version)))) {
+      // Refused for the tab's version, or admitted without it stated: left
+      // before anything is sent or applied (005 FR-33, FR-36). Only the
+      // current attempt's messages arrive here (004 Q33).
+      return _stop();
+    }
     if (was == Status.connected) {
       _restartWatchdog();
       if (m.type == MessageType.PING) _send(Message(type: MessageType.PONG));
@@ -295,6 +313,17 @@ class RoomClient {
     _state.value = applyConnectionLost(_state.value);
     final run = _runStartMs = runAfterLoss(_runStartMs, _connectedSinceMs, now);
     _schedule(nextAttemptAtMs(run, _attemptStartMs, now));
+  }
+
+  /// Stops for good, showing the updated message: the attempt closed, the
+  /// stroke and cursor wakes cancelled, no further attempt (one attempt at a
+  /// time: none is scheduled while one is current); the board stays as it
+  /// is (005 FR-33, FR-36; plan D16).
+  void _stop() {
+    _closeAttempt();
+    _strokeWake?.cancel();
+    _wake?.cancel();
+    _state.value = (status: Status.updated, cursors: const {});
   }
 
   void _schedule(int atMs) {
