@@ -596,6 +596,7 @@ void main() {
     final random = Random(3);
     var heldAccepted = 0, heldDropped = 0, blockedStarts = 0, erases = 0;
     var unsentDropped = 0, refusedCut = 0, cutsMade = 0, joined = 0;
+    var checkedAfterStart = 0; // items checked after their start was sent
     for (var round = 0; round < 300; round++) {
       var o = emptyOutbox;
       int? wake;
@@ -680,6 +681,22 @@ void main() {
             if (m.type == MessageType.END) endAt[sending!] = now;
             sentTokens[sending!] =
                 (sentTokens[sending!] ?? 0) + tokens([m]).length;
+          }
+        }
+        // Why an own removal can never overtake its stroke's end (003
+        // FR-13, 005 FR-14): once a stroke's start has been sent, no pending
+        // removal has a smaller seq than its remaining items, so they are
+        // never held back and go out ahead of any removal naming it.
+        final pending = [
+          for (final h in o.held) h.seq,
+          for (final i in o.queue)
+            if (i.message.type == MessageType.ERASE) i.seq,
+        ];
+        for (final i in o.queue) {
+          if (i.message.type != MessageType.ERASE &&
+              startSent.contains(i.local)) {
+            expect(pending, everyElement(greaterThanOrEqualTo(i.seq)));
+            checkedAfterStart++;
           }
         }
         final w = r.wakeAtMs;
@@ -911,7 +928,7 @@ void main() {
       'held accepted $heldAccepted, dropped $heldDropped, blocked starts '
       '$blockedStarts, erase sends $erases, dropped unsent $unsentDropped, '
       'refused with items dropped $refusedCut, cuts $cutsMade, joined '
-      '$joined',
+      '$joined, items checked after their start $checkedAfterStart',
     );
     expect(heldAccepted, greaterThan(50));
     expect(heldDropped, greaterThan(10));
@@ -920,6 +937,7 @@ void main() {
     expect(refusedCut, greaterThan(5));
     expect(cutsMade, greaterThan(500));
     expect(joined, greaterThan(100));
+    expect(checkedAfterStart, greaterThan(1000));
   });
 
   // Spec 005 (plan D6, Algorithm: Outbox order and packing).
@@ -1343,6 +1361,54 @@ void main() {
       expect(whole.held, isEmpty);
       expect(hasUnsent(whole), isFalse);
       expect(drive([(0, (_) => whole)]).sent, isEmpty);
+    });
+
+    test("an own stroke's removal released or queued while its end is still "
+        'waiting, with removals of other strokes pending, goes out after its '
+        'end and never with an earlier removal ahead of it (003 FR-13, 005 '
+        'FR-14; regression check after T5)', () {
+      final points = [for (var i = 1; i <= 25; i++) pt(i.toDouble(), 0)];
+      // Held, then released by `accepted` while 25 points and the end wait.
+      final held = drive([
+        (0, cutting([cutOf(other(9), [10, 12])])), // sent at 0
+        (10, queue([start(0, 0), ...points, end], 0)),
+        (20, remove([other(7)])),
+        (20, cutting([cutOf(own(0), [100, 200])])),
+        (60, answer(0, 2000)), // the start went at 50
+      ]);
+      // Already numbered when erased, its end not yet sent.
+      final numbered = drive([
+        (0, cutting([cutOf(other(9), [10, 12])])),
+        (10, queue([start(0, 0), ...points, end], 0)),
+        (60, answer(0, 2000)),
+        (70, remove([other(7)])),
+        (70, cutting([cutOf(own(0, 2000), [100, 200])])),
+      ]);
+      for (final r in [held, numbered]) {
+        final ends = [
+          for (final (t, m) in r.sent)
+            if (m.type == MessageType.END) t,
+        ];
+        expect(ends, [250]);
+        expect(wire(r.sent).sublist(r.sent.length - 2), [
+          (250, endJson),
+          (
+            300,
+            partsJson(
+              [7, 2000],
+              [
+                '',
+                encodeRuns([100, 200]),
+              ],
+            ),
+          ),
+        ]);
+        for (final (t, m) in r.sent) {
+          if (m.type == MessageType.ERASE && m.strokes!.contains(2000)) {
+            expect(t, greaterThan(ends.single));
+          }
+        }
+      }
     });
   });
 
