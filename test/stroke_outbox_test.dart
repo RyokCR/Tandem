@@ -3,6 +3,7 @@ import 'dart:math';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tandem/protocol.g.dart';
+import 'package:tandem/stretches.dart';
 import 'package:tandem/stroke_outbox.dart';
 import 'package:tandem/strokes.dart';
 
@@ -59,6 +60,9 @@ Stroke other(int number) => (
   points: const [0, 0],
   done: true,
   before: 0,
+  parts: const [],
+  exact: null,
+  lengthBefore: 0,
 );
 Stroke own(int local, [int? number]) => (
   number: number,
@@ -68,6 +72,9 @@ Stroke own(int local, [int? number]) => (
   points: const [0, 0],
   done: true,
   before: 0,
+  parts: const [],
+  exact: null,
+  lengthBefore: 0,
 );
 
 /// Drives [nextStrokeSend] like RoomClient's pump: each change is applied at
@@ -1231,6 +1238,11 @@ void main() {
       t.o = r.outbox;
       expect(t.board.drawing, 1);
       expect(t.board.strokes.last.before, 200);
+      // 005 FR-30: the line drawn since the press counts across both parts.
+      expect(
+        t.board.strokes.last.lengthBefore,
+        lineLength(List.generate(402, (i) => (i ~/ 2).toDouble())),
+      );
       expect(t.board.strokes.last.points.length, 2 * 100);
       expect(encoded(t.o.queue).first, startAt([200, 200]));
       expect(t.o.queue, hasLength(1 + 99));
@@ -1321,6 +1333,56 @@ void main() {
         expect(r.board.unstarted, 1);
         expect(r.board.strokes.last.points, [0, 0]);
         expect(r.board.strokes.last.before, 0);
+        expect(r.board.strokes.last.lengthBefore, 0);
+        // 005 FR-30: a part that already had a line before it (a stroke cut
+        // twice) keeps counting it, every point applied or not.
+        for (final xs in [
+          <double>[0],
+          <double>[0, 1, 2],
+        ]) {
+          t = _Tab();
+          t.draw(xs, release: false);
+          t.send(); // the start only
+          t.answer(7);
+          t.lose();
+          final s = t.board.strokes.last;
+          t.board = (
+            strokes: [
+              (
+                number: s.number,
+                local: s.local,
+                color: s.color,
+                width: s.width,
+                points: s.points,
+                done: s.done,
+                before: s.before,
+                parts: s.parts,
+                exact: s.exact,
+                lengthBefore: 1000,
+              ),
+            ],
+            drawing: t.board.drawing,
+            lastPointMs: t.board.lastPointMs,
+            nextLocal: t.board.nextLocal,
+            color: t.board.color,
+            width: t.board.width,
+            notice: t.board.notice,
+            tool: t.board.tool,
+            eraser: t.board.eraser,
+            erase: t.board.erase,
+            unstarted: t.board.unstarted,
+            unsure: t.board.unsure,
+          );
+          r = t.rejoin(
+            room({
+              7: [0, 0],
+            }),
+            cutStroke: 7,
+            cutCount: 1,
+          );
+          expect(r.board.strokes.last.points, [for (final x in xs) ...[x, x]]);
+          expect(r.board.strokes.last.lengthBefore, 1000);
+        }
       },
     );
 
@@ -1568,8 +1630,7 @@ void main() {
         t.draw([0, 1]);
         t.lose();
         final v = withEraser(
-          withSelection(t.board, color: 9, width: 8),
-          erasing: true,
+          selectTool(withSelection(t.board, color: 9, width: 8), Tool.erase),
           hit: 24,
         );
         final b = (
@@ -1580,17 +1641,18 @@ void main() {
           color: v.color,
           width: v.width,
           notice: true,
-          erasing: v.erasing,
+          tool: v.tool,
           eraser: v.eraser,
-          erase: (at: const Offset(3, 3), hit: 12.0),
+          erase: (at: const Offset(3, 3), hit: 12.0, tool: Tool.erase),
           unstarted: null,
+          unsure: const <int>{},
         );
         final r = readmit(b, room({}), t.o, sameLife: true).board;
         expect(
-          (r.color, r.width, r.notice, r.erasing, r.eraser),
-          (9, 8.0, true, true, 24.0),
+          (r.color, r.width, r.notice, r.tool, r.eraser),
+          (9, 8.0, true, Tool.erase, 24.0),
         );
-        expect(r.erase, (at: const Offset(3, 3), hit: 12.0));
+        expect(r.erase, (at: const Offset(3, 3), hit: 12.0, tool: Tool.erase));
         expect(r.lastPointMs, 77);
       },
     );
@@ -1761,10 +1823,11 @@ class _Tab {
       color: board.color,
       width: board.width,
       notice: board.notice,
-      erasing: board.erasing,
+      tool: board.tool,
       eraser: board.eraser,
       erase: board.erase,
       unstarted: board.unstarted,
+      unsure: board.unsure,
     );
     o = queueRemovals(o, gone);
   }

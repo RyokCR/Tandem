@@ -294,14 +294,14 @@ class _BoardScreenState extends State<BoardScreen> {
               ),
             _Control(
               name: 'Eraser',
-              selected: b.erasing,
+              selected: b.tool == Tool.erase,
               onSelect: widget.onToggleEraser,
               glyph: true,
             ),
           ],
         ),
       ),
-      if (b.erasing)
+      if (b.tool != Tool.draw)
         ColoredBox(
           key: _sizes,
           color: boardBackground,

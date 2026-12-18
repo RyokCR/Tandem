@@ -3,12 +3,21 @@ import 'dart:ui';
 import 'package:flutter/foundation.dart' show listEquals;
 
 import 'protocol.g.dart';
+import 'stretches.dart';
+
+/// The tools (spec 005 Definitions: tool; plan D13): drawing, erasing with
+/// the Eraser, stroke erasing with the Stroke eraser.
+enum Tool { draw, erase, strokeErase }
 
 /// [number]: the stroke's identity given by the server (003 D2), null while
 /// the tab's own stroke is unanswered; [local]: an id for the tab's own strokes; [points]: flat
 /// `[x0, y0, x1, y1, …]` board positions; [before]: points drawn in an
 /// earlier part of the same press (0, or k − 1 for the second part of a
-/// stroke cut after its k-th point, 004 FR-8, FR-14).
+/// stroke cut after its k-th point, 004 FR-8, FR-14); [parts]: its erased
+/// parts as runs of cut marks (`const []` when none, 005 D1); [exact]: on
+/// the drawer's board, unrounded erasures of a stroke the server may have
+/// cut (005 D5); [lengthBefore]: the line length drawn in an earlier part
+/// of the same press (005 FR-30, D18).
 typedef Stroke = ({
   int? number,
   int? local,
@@ -17,6 +26,9 @@ typedef Stroke = ({
   List<double> points,
   bool done,
   int before,
+  List<int> parts,
+  List<Span>? exact,
+  double lengthBefore,
 });
 
 /// [strokes] in paint order: numbered strokes by ascending identity (gaps
@@ -24,11 +36,13 @@ typedef Stroke = ({
 /// D4). [drawing]: `local` of the own stroke in progress (answers are
 /// matched to own strokes by the outbox, 004 D6); [color], [width]: the
 /// selection; [notice]: the stroke-limit notice shows (FR-23,
-/// FR-24); [erasing]: the tool (003 FR-3); [eraser]: the selected hit distance
-/// (003 FR-25); [erase]: the erase in progress, its path's last position and
-/// its hit distance (003 D8); [unstarted]: the local of a second part in
-/// progress whose start is not made yet: its first new point makes it (004
-/// D7).
+/// FR-24); [tool]: the selected tool (005 FR-27, D13); [eraser]: the
+/// selected hit distance, shared by both erasers (003 FR-25, 005 FR-29);
+/// [erase]: the erase in progress, its path's last position, its hit
+/// distance and its tool (003 D8, 005 D13); [unstarted]: the local of a
+/// second part in progress whose start is not made yet: its first new point
+/// makes it (004 D7); [unsure]: locals of own strokes the server may have
+/// cut (005 D5).
 typedef Board = ({
   List<Stroke> strokes,
   int? drawing,
@@ -37,17 +51,28 @@ typedef Board = ({
   int color,
   double width,
   bool notice,
-  bool erasing,
+  Tool tool,
   double eraser,
-  ({Offset at, double hit})? erase,
+  ({Offset at, double hit, Tool tool})? erase,
   int? unstarted,
+  Set<int> unsure,
 });
 
 /// [send]: the messages to queue, each `points` carrying one point.
 typedef StrokeStep = ({Board board, List<Message> send});
 
-/// [removed]: the strokes an erase removed from the board, in removal order.
-typedef BoardStep = ({Board board, List<Message> send, List<Stroke> removed});
+/// A stroke that lost parts but stays on the board: [stroke] as it was
+/// before the step, the newly erased [runs] and [exact] spans (005 plan).
+typedef Cut = ({Stroke stroke, List<int> runs, List<Span> exact});
+
+/// [removed]: the strokes an erase removed from the board, in removal order;
+/// [cut]: the strokes it cut, in board order (005 FR-1, FR-3).
+typedef BoardStep = ({
+  Board board,
+  List<Message> send,
+  List<Stroke> removed,
+  List<Cut> cut,
+});
 
 const eraserHits = [4.0, 12.0, 24.0]; // Small, Medium, Large (003 FR-26)
 const defaultEraserHit = 12.0; // 003 FR-24
@@ -64,10 +89,11 @@ const Board emptyBoard = (
   color: 0,
   width: 4,
   notice: false,
-  erasing: false,
+  tool: Tool.draw,
   eraser: defaultEraserHit,
   erase: null,
   unstarted: null,
+  unsure: {},
 );
 
 /// No strokes; the own cursor color and Medium selected (FR-8, FR-12);
@@ -80,26 +106,34 @@ Board admittedBoard(int ownColor) => (
   color: ownColor,
   width: 4,
   notice: false,
-  erasing: false,
+  tool: Tool.draw,
   eraser: defaultEraserHit,
   erase: null,
   unstarted: null,
+  unsure: const {},
 );
 
 /// The selection changed (RoomClient's selectColor/selectWidth); strokes
 /// already started keep theirs (FR-9, FR-13); selects drawing (003 FR-4).
 Board withSelection(Board b, {int? color, double? width}) =>
-    _copy(b, color: color, width: width, erasing: false);
+    _copy(b, color: color, width: width, tool: Tool.draw);
 
-/// The eraser control ([erasing]) and the eraser size controls ([hit]); an
-/// erase in progress keeps its own hit distance (003 FR-3, FR-4, FR-25).
-Board withEraser(Board b, {bool? erasing, double? hit}) =>
-    _copy(b, erasing: erasing, eraser: hit);
+/// The eraser size controls: one selection both erasers share; an erase in
+/// progress keeps its own hit distance (003 FR-25, 005 FR-29).
+Board withEraser(Board b, {double? hit}) => _copy(b, eraser: hit);
+
+/// The eraser control ([Tool.erase]) or the Stroke eraser control
+/// ([Tool.strokeErase]): the selected one again selects drawing, otherwise
+/// that tool, never passing through drawing (005 FR-27). An erase in
+/// progress keeps its tool (D13).
+Board selectTool(Board b, Tool control) =>
+    _copy(b, tool: b.tool == control ? Tool.draw : control);
 
 /// A server `start`/`points`/`end`/`erase` (plan: Algorithm, client board;
 /// 003 D4); anything else, `accepted`/`refused` included (see [answerStroke],
 /// 004 D6), or anything that doesn't fit returns [b] unchanged (002 FR-17 to
-/// FR-20; FR-14, FR-16, FR-19, FR-29).
+/// FR-20; FR-14, FR-16, FR-19, FR-29). An `erase` carries `parts` parallel
+/// to `strokes` (005 FR-8, FR-22).
 Board applyStrokeMessage(Board b, Message m) {
   final n = m.stroke;
   final ps = m.points;
@@ -126,6 +160,9 @@ Board applyStrokeMessage(Board b, Message m) {
             points: ps!,
             done: false,
             before: 0,
+            parts: const [],
+            exact: null,
+            lengthBefore: 0,
           )),
       ),
     MessageType.POINTS when s != null && !s.done && pointsOk() => _copy(
@@ -140,7 +177,7 @@ Board applyStrokeMessage(Board b, Message m) {
       b,
       strokes: _replace(b.strokes, i, _stroke(s, done: true)),
     ),
-    MessageType.ERASE => _erase(b, m.strokes ?? const []),
+    MessageType.ERASE => _received(b, m.strokes, m.parts),
     _ => b,
   };
 }
@@ -171,38 +208,54 @@ Board answerStroke(Board b, int local, int? number) {
   );
 }
 
-/// Removes the numbered strokes named in [ns] (FR-14).
-Board _erase(Board b, List<int> ns) =>
-    _removeWhere(b, (s) => s.number != null && ns.contains(s.number)).board;
-
-/// Removes the strokes [gone] picks, in board order; the notice hides if any
-/// was removed and fewer than 500 remain (003 FR-19). [b] itself if none.
-({Board board, List<Stroke> removed}) _removeWhere(
-  Board b,
-  bool Function(Stroke) gone,
-) {
-  final removed = <Stroke>[], kept = <Stroke>[];
-  for (final s in b.strokes) {
-    (gone(s) ? removed : kept).add(s);
+/// Applies each removal, in order, to the numbered stroke it names (005
+/// plan: applyStrokeMessage): `""` removes it (003 FR-14); runs that fit a
+/// finished stroke are united with its parts, and full parts remove it
+/// (005 FR-3, FR-9); anything else is ignored (005 FR-12). Removing hides
+/// the notice when fewer than 500 remain (003 FR-19); a cut never does
+/// (005 FR-20). [b] itself if nothing changed, or if [parts] is not
+/// parallel to [ns].
+Board _received(Board b, List<int>? ns, List<String>? parts) {
+  if (ns == null || parts == null || ns.length != parts.length) return b;
+  var strokes = b.strokes;
+  var removed = false;
+  for (var k = 0; k < ns.length; k++) {
+    final i = strokes.indexWhere((s) => s.number == ns[k]);
+    final d = i < 0 ? null : decodeParts(parts[k]);
+    if (d == null) continue;
+    final s = strokes[i];
+    if (!d.whole) {
+      if (!s.done || !partsFit(d.runs, lineLength(s.points))) continue;
+      final union = unionRuns(s.parts, d.runs);
+      if (!_full(union)) {
+        if (!listEquals(union, s.parts)) {
+          strokes = _replace(strokes, i, _stroke(s, parts: union));
+        }
+        continue;
+      }
+    }
+    strokes = [...strokes]..removeAt(i);
+    removed = true;
   }
-  if (removed.isEmpty) return (board: b, removed: const []);
-  return (
-    board: _copy(
-      b,
-      strokes: kept,
-      notice: b.notice && kept.length >= maxStrokes,
-    ),
-    removed: removed,
+  if (identical(strokes, b.strokes)) return b;
+  return _copy(
+    b,
+    strokes: strokes,
+    notice: removed ? b.notice && strokes.length >= maxStrokes : null,
   );
 }
+
+/// Runs that erase the whole line (005 FR-3).
+bool _full(List<int> runs) =>
+    runs.length == 2 && runs[0] == 0 && runs[1] == maxMarks;
 
 /// A press over the board (for erasing, [erasingGesture]) at [p]: starts a
 /// stroke or an erase by the tool; ignored while either is in progress (a
 /// second finger, 003 FR-5 to FR-7).
 BoardStep pressBoard(Board b, Offset p, int nowMs) {
   if (b.drawing != null || b.erase != null) return _none(b);
-  if (!b.erasing) return _drawn(pressStroke(b, p, nowMs));
-  return _along(_copy(b, erase: (at: p, hit: b.eraser)), p);
+  if (b.tool == Tool.draw) return _drawn(pressStroke(b, p, nowMs));
+  return _along(_copy(b, erase: (at: p, hit: b.eraser, tool: b.tool)), p);
 }
 
 /// A pointer move; [p] null when not over the board, which ends the stroke or
@@ -227,24 +280,78 @@ Board endErase(Board b) => b.erase == null ? b : _copy(b, erase: null);
 /// The current or next gesture erases, so "over the board for erasing"
 /// applies (003 Definitions).
 bool erasingGesture(Board b) =>
-    b.erase != null || (b.drawing == null && b.erasing);
+    b.erase != null || (b.drawing == null && b.tool != Tool.draw);
 
-/// Removes every finished stroke the eraser path's new part (from the erase's
-/// last position to [p]) touches, then moves the erase to [p] (003 FR-7,
-/// FR-8, FR-10).
+/// The erase step for the eraser path's new part (from the erase's last
+/// position to [p]), with the erase's own tool and hit distance, on every
+/// finished stroke, then moves the erase to [p] (003 FR-7, FR-8, FR-10;
+/// 005 plan Algorithm: Erase step). Cut strokes keep their place (005
+/// FR-5); removing hides the notice when fewer than 500 remain (003 FR-19),
+/// a cut never does (005 FR-20).
 BoardStep _along(Board b, Offset p) {
   final e = b.erase!;
-  final r = _removeWhere(b, (s) => s.done && touches(e.at, p, e.hit, s));
+  final kept = <Stroke>[], removed = <Stroke>[], cut = <Cut>[];
+  for (final s in b.strokes) {
+    final r = s.done ? _eraseOne(e, p, s) : null;
+    if (r == null) {
+      kept.add(s);
+    } else if (r.now == null) {
+      removed.add(s);
+    } else {
+      kept.add(r.now!);
+      cut.add((stroke: s, runs: r.runs, exact: const []));
+    }
+  }
+  final changed = removed.isNotEmpty || cut.isNotEmpty;
   return (
-    board: _copy(r.board, erase: (at: p, hit: e.hit)),
+    board: _copy(
+      b,
+      strokes: changed ? kept : null,
+      notice: removed.isEmpty ? null : b.notice && kept.length >= maxStrokes,
+      erase: (at: p, hit: e.hit, tool: e.tool),
+    ),
     send: const [],
-    removed: r.removed,
+    removed: removed,
+    cut: cut,
   );
 }
 
-BoardStep _none(Board b) => (board: b, send: const [], removed: const []);
+/// What the segment [e].at–[p] does to finished stroke [s]: null if
+/// nothing; `now` null if it removes [s] whole; else [s] with the newly
+/// erased [runs] united into its parts.
+/// Stroke eraser: [pieceTouches] removes it whole (005 FR-28).
+/// Eraser: a line of length 0 touched goes whole; otherwise the line within
+/// cutting distance, clipped to the remaining pieces (nothing of zero
+/// length, FR-4), rounded out to cut marks (FR-1, FR-23); full → whole
+/// (FR-3).
+({Stroke? now, List<int> runs})? _eraseOne(
+  ({Offset at, double hit, Tool tool}) e,
+  Offset p,
+  Stroke s,
+) {
+  const whole = (now: null, runs: <int>[]);
+  if (e.tool == Tool.strokeErase) {
+    return pieceTouches(e.at, p, e.hit, s) ? whole : null;
+  }
+  // Cheap first: no point of the line within cutting distance, no cut.
+  if (!touches(e.at, p, e.hit, s)) return null;
+  final length = lineLength(s.points);
+  if (length == 0) return whole;
+  final spans = clip(
+    withinReach(e.at, p, e.hit + s.width / 2, s.points),
+    remaining(s.parts, s.exact ?? const [], length),
+  );
+  if (spans.isEmpty) return null;
+  final runs = roundOut(spans, length);
+  final parts = unionRuns(s.parts, runs);
+  if (_full(parts)) return (now: null, runs: runs);
+  return (now: _stroke(s, parts: parts), runs: runs);
+}
+
+BoardStep _none(Board b) =>
+    (board: b, send: const [], removed: const [], cut: const []);
 BoardStep _drawn(StrokeStep r) =>
-    (board: r.board, send: r.send, removed: const []);
+    (board: r.board, send: r.send, removed: const [], cut: const []);
 
 /// The segment [a]–[b] (a point when equal) comes within [hit] + half the
 /// stroke's width of its centre line, inclusive (003 Definitions: touches,
@@ -319,7 +426,60 @@ Rect strokeBounds(Stroke s) {
 /// value (at once when both hold the same list object). The other fields
 /// don't show (004 D14, FR-14 to FR-17).
 bool samePicture(Stroke a, Stroke b) =>
-    a.color == b.color && a.width == b.width && listEquals(a.points, b.points);
+    a.color == b.color &&
+    a.width == b.width &&
+    listEquals(a.points, b.points) &&
+    listEquals(a.parts, b.parts) &&
+    listEquals(a.exact ?? const [], b.exact ?? const []);
+
+/// When [now] differs from [was] only by more erased parts or exact spans:
+/// the bounds of the newly erased line (its polylines' boxes), inflated by
+/// half the width + 1 px; else null (005 D12).
+Rect? cutBounds(Stroke was, Stroke now) {
+  if (was.color != now.color ||
+      was.width != now.width ||
+      !listEquals(was.points, now.points)) {
+    return null;
+  }
+  final wasExact = was.exact ?? const <Span>[];
+  final nowExact = now.exact ?? const <Span>[];
+  if (!listEquals(unionRuns(was.parts, now.parts), now.parts) ||
+      !wasExact.every(nowExact.contains)) {
+    return null;
+  }
+  final length = lineLength(now.points);
+  final fresh = [
+    ...spansOf(minusRuns(now.parts, was.parts), length),
+    for (final x in nowExact)
+      if (!wasExact.contains(x)) x,
+  ];
+  if (fresh.isEmpty) return null;
+  final cum = cumulative(now.points);
+  Rect? box;
+  for (final span in fresh) {
+    final ps = polyline(now.points, cum, span);
+    for (var i = 0; i + 1 < ps.length; i += 2) {
+      final r = Rect.fromLTRB(ps[i], ps[i + 1], ps[i], ps[i + 1]);
+      box = box?.expandToInclude(r) ?? r;
+    }
+  }
+  return box!.inflate(now.width / 2 + 1);
+}
+
+/// Spec 003's [touches] on each remaining piece of [s] (its [polyline]);
+/// on a stroke with no erased part, [touches] itself (005 FR-28,
+/// Definitions: touches).
+bool pieceTouches(Offset a, Offset b, double hit, Stroke s) {
+  final exact = s.exact ?? const <Span>[];
+  if (!touches(a, b, hit, s)) return false; // the whole line: cheap first
+  if (s.parts.isEmpty && exact.isEmpty) return true;
+  final cum = cumulative(s.points);
+  for (final piece in remaining(s.parts, exact, cum.last)) {
+    final line = _stroke(s, points: polyline(s.points, cum, piece));
+    if (touches(a, b, hit, line)) return true;
+  }
+  return false;
+}
 
 /// The image cache's plan, both lists of identities in paint order: the
 /// [cached] ones no longer in [prefix] (removed) and how many leading
@@ -358,6 +518,9 @@ StrokeStep pressStroke(Board b, Offset p, int nowMs) {
     points: pt,
     done: false,
     before: 0,
+    parts: const <int>[],
+    exact: null,
+    lengthBefore: 0.0,
   );
   return (
     board: _copy(
@@ -449,12 +612,17 @@ int _own(Board b) => b.strokes.indexWhere((s) => s.local == b.drawing);
 
 /// Appends [pt] to the own stroke in progress; the 500th point since the
 /// press, counting an earlier part's ([Stroke.before]), ends it (FR-22; 004
-/// FR-8). An unstarted second part's first new point makes its start first,
-/// at the part's single point (004 D7).
+/// FR-8). A point that would take the line drawn since the press, counting
+/// an earlier part's ([Stroke.lengthBefore]), past 10,000 px is not added
+/// and ends it first (005 FR-30, D18). An unstarted second part's first new
+/// point makes its start first, at the part's single point (004 D7).
 StrokeStep _record(Board b, List<double> pt, int nowMs) {
   final i = _own(b);
   final s = b.strokes[i];
   final points = [...s.points, ...pt];
+  if (s.lengthBefore + lineLength(points) > maxLineLength) {
+    return _end(b, const []);
+  }
   final next = _copy(
     b,
     strokes: _replace(b.strokes, i, _stroke(s, points: points)),
@@ -490,7 +658,13 @@ StrokeStep _end(Board b, List<Message> send) => (
 
 List<Stroke> _replace(List<Stroke> l, int i, Stroke s) => [...l]..[i] = s;
 
-Stroke _stroke(Stroke s, {int? number, List<double>? points, bool? done}) => (
+Stroke _stroke(
+  Stroke s, {
+  int? number,
+  List<double>? points,
+  bool? done,
+  List<int>? parts,
+}) => (
   number: number ?? s.number,
   local: s.local,
   color: s.color,
@@ -498,6 +672,9 @@ Stroke _stroke(Stroke s, {int? number, List<double>? points, bool? done}) => (
   points: points ?? s.points,
   done: done ?? s.done,
   before: s.before,
+  parts: parts ?? s.parts,
+  exact: s.exact,
+  lengthBefore: s.lengthBefore,
 );
 
 const _keep = Object();
@@ -511,7 +688,7 @@ Board _copy(
   int? color,
   double? width,
   bool? notice,
-  bool? erasing,
+  Tool? tool,
   double? eraser,
   Object? erase = _keep,
   Object? unstarted = _keep,
@@ -523,10 +700,11 @@ Board _copy(
   color: color ?? b.color,
   width: width ?? b.width,
   notice: notice ?? b.notice,
-  erasing: erasing ?? b.erasing,
+  tool: tool ?? b.tool,
   eraser: eraser ?? b.eraser,
   erase: identical(erase, _keep)
       ? b.erase
-      : erase as ({Offset at, double hit})?,
+      : erase as ({Offset at, double hit, Tool tool})?,
   unstarted: identical(unstarted, _keep) ? b.unstarted : unstarted as int?,
+  unsure: b.unsure,
 );

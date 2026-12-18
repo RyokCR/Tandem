@@ -112,8 +112,10 @@ void main() {
         if (p != null) _log('sent', '${p.dx} ${p.dy}');
         client.pointer(p);
       },
-      onStrokeDown: (p) => _logRemoved(client.board, () => client.strokeDown(p)),
-      onStrokeMove: (p) => _logRemoved(client.board, () => client.strokeMove(p)),
+      onStrokeDown: (p) =>
+          _logRemoved(client.board, () => client.strokeDown(p)),
+      onStrokeMove: (p) =>
+          _logRemoved(client.board, () => client.strokeMove(p)),
     ),
   );
 }

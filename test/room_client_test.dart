@@ -741,7 +741,12 @@ void main() {
         ];
         expect(view(h.board), drawn);
         expect(
-          (h.board.color, h.board.width, h.board.erasing, h.board.eraser),
+          (
+            h.board.color,
+            h.board.width,
+            h.board.tool == Tool.erase,
+            h.board.eraser,
+          ),
           (5, 8.0, true, 24.0),
         );
         expect(h.sent, isEmpty);
@@ -751,7 +756,12 @@ void main() {
         expect(h.status, Status.connected);
         expect(view(h.board), drawn);
         expect(
-          (h.board.color, h.board.width, h.board.erasing, h.board.eraser),
+          (
+            h.board.color,
+            h.board.width,
+            h.board.tool == Tool.erase,
+            h.board.eraser,
+          ),
           (5, 8.0, true, 24.0),
         );
       });
@@ -1039,7 +1049,11 @@ void main() {
   });
 
   group('erasing (spec 003)', () {
-    String sErase(List<int> ns) => jsonEncode({'type': 'erase', 'strokes': ns});
+    String sErase(List<int> ns) => jsonEncode({
+      'type': 'erase',
+      'strokes': ns,
+      'parts': [for (final _ in ns) ''],
+    });
 
     /// Two finished server strokes: 0 at (10, 10), 1 at (100, 100).
     Harness twoStrokes(FakeAsync async) {
@@ -1055,16 +1069,16 @@ void main() {
         'the size controls select (FR-2, FR-3, FR-4, FR-24)', () {
       fakeAsync((async) {
         final h = Harness(async)..receive(welcome);
-        expect((h.board.erasing, h.board.eraser), (false, 12.0));
+        expect((h.board.tool == Tool.erase, h.board.eraser), (false, 12.0));
         h.client.toggleEraser();
-        expect(h.board.erasing, isTrue);
+        expect(h.board.tool == Tool.erase, isTrue);
         h.client.selectEraserSize(24);
-        expect((h.board.erasing, h.board.eraser), (true, 24.0));
+        expect((h.board.tool == Tool.erase, h.board.eraser), (true, 24.0));
         h.client.toggleEraser();
-        expect((h.board.erasing, h.board.eraser), (false, 24.0));
+        expect((h.board.tool == Tool.erase, h.board.eraser), (false, 24.0));
         h.client.toggleEraser();
         h.client.selectColor(3);
-        expect((h.board.erasing, h.board.color), (false, 3));
+        expect((h.board.tool == Tool.erase, h.board.color), (false, 3));
         expect(h.sent, isEmpty);
       });
     });
@@ -1077,7 +1091,7 @@ void main() {
         connecting.client.toggleEraser();
         connecting.client.selectEraserSize(4);
         expect(
-          (connecting.board.erasing, connecting.board.eraser),
+          (connecting.board.tool == Tool.erase, connecting.board.eraser),
           (false, 12.0),
         );
 
@@ -1085,7 +1099,10 @@ void main() {
         lost.lose();
         lost.client.toggleEraser();
         lost.client.selectEraserSize(4);
-        expect((lost.board.erasing, lost.board.eraser), (false, 4.0));
+        expect(
+          (lost.board.tool == Tool.erase, lost.board.eraser),
+          (false, 4.0),
+        );
         lost.client.toggleEraser();
         lost.client.strokeDown(const Offset(10, 10));
         lost.client.strokeMove(const Offset(100, 100));

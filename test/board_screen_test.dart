@@ -64,10 +64,7 @@ class Harness {
           },
           onToggleEraser: () {
             selected.add(('eraser', 0));
-            board.value = withEraser(
-              board.value,
-              erasing: !board.value.erasing,
-            );
+            board.value = selectTool(board.value, Tool.erase);
           },
           onSelectEraserSize: (hit) {
             selected.add(('eraser size', hit));
@@ -105,6 +102,9 @@ Stroke stroke(
   points: points,
   done: done,
   before: 0,
+  parts: const [],
+  exact: null,
+  lengthBefore: 0,
 );
 
 Board boardOf(
@@ -122,10 +122,11 @@ Board boardOf(
   color: color,
   width: width,
   notice: notice,
-  erasing: erasing,
+  tool: erasing ? Tool.erase : Tool.draw,
   eraser: eraser,
   erase: null,
   unstarted: null,
+  unsure: const {},
 );
 
 /// The 13 controls' names, in Tab order (Definitions, NFR-3).
@@ -897,8 +898,13 @@ void main() {
         'FR-7)', (t) async {
       final r = await cutAndReadmitted(t);
       r.act((h) {
+        // 005 FR-1, FR-3: the Eraser (Medium, cutting distance 14) erases all
+        // of the second part (200 to 300) and none of the first, which ends
+        // at 200: a drag from its end to 0.05 px past cutting distance of
+        // the cut place, which rounding takes to the part's start.
         h.client.toggleEraser();
-        h.client.strokeDown(const Offset(280, 200));
+        h.client.strokeDown(const Offset(300, 200));
+        h.client.strokeMove(const Offset(214.05, 200));
       });
       await t.pump();
       await expectFirstPartOnly(t, r);
@@ -1689,7 +1695,7 @@ void main() {
     expect(focusedControl(t), 'Eraser');
     await key(t, LogicalKeyboardKey.enter);
     expect(h.selected, [('eraser', 0)]);
-    expect(h.board.value.erasing, isTrue);
+    expect(h.board.value.tool == Tool.erase, isTrue);
     expect(focusedControl(t), 'Eraser');
     await tabThrough(sizeNames);
     await key(t, LogicalKeyboardKey.space); // Large
@@ -1704,7 +1710,7 @@ void main() {
     expect(h.board.value.eraser, 4);
     await back(1);
     await key(t, LogicalKeyboardKey.space); // back to drawing
-    expect(h.board.value.erasing, isFalse);
+    expect(h.board.value.tool == Tool.erase, isFalse);
     expect(control('Small eraser'), findsNothing);
     expect(h.drawn, isEmpty);
 
@@ -1795,7 +1801,7 @@ void main() {
       ('color', 5),
       ('eraser', 0),
     ]);
-    expect(h.board.value.erasing, isTrue);
+    expect(h.board.value.tool == Tool.erase, isTrue);
     expect(h.drawn.where((d) => d.$2 != null), isEmpty, reason: '${h.drawn}');
 
     // An erase dragged over a size control ends there.
@@ -1837,10 +1843,11 @@ void main() {
       color: b.color,
       width: b.width,
       notice: true,
-      erasing: true,
+      tool: Tool.erase,
       eraser: b.eraser,
       erase: null,
       unstarted: null,
+      unsure: const {},
     ));
     await mouse.moveTo(o + const Offset(300, 300));
     await mouse.down(o + const Offset(300, 300));

@@ -1,4 +1,5 @@
 import 'protocol.g.dart';
+import 'stretches.dart';
 import 'strokes.dart';
 
 /// A queued send: a `start`/`points`/`end` ([seq]: removals with a smaller
@@ -387,6 +388,11 @@ OutboxStep nextStrokeSend(StrokeOutbox o, int nowMs) {
         points: s.points.sublist(2 * (a - 1)),
         done: s.done,
         before: s.before + a - 1,
+        parts: const [],
+        exact: null,
+        // The line drawn since the press counts across both parts (005
+        // FR-30, D18).
+        lengthBefore: s.lengthBefore + lineLength(s.points.sublist(0, 2 * a)),
       );
       if (drawing == local) drawing = l2;
       // The items carrying points are the stroke's last ones.
@@ -429,6 +435,11 @@ OutboxStep nextStrokeSend(StrokeOutbox o, int nowMs) {
         points: s.points.sublist(2 * (a - 1), 2 * a),
         done: false,
         before: s.before + a - 1,
+        parts: const [],
+        exact: null,
+        // The line drawn since the press counts across both parts (005
+        // FR-30, D18).
+        lengthBefore: s.lengthBefore + lineLength(s.points.sublist(0, 2 * a)),
       );
       drawing = l2;
       unstarted = l2; // its first new point makes its start (D7)
@@ -511,6 +522,9 @@ Stroke _unnumbered(Stroke s) => (
   points: s.points,
   done: s.done,
   before: s.before,
+  parts: s.parts,
+  exact: s.exact,
+  lengthBefore: s.lengthBefore,
 );
 
 /// Own stroke [s] as sends: its start, each point, its end if done.
@@ -552,8 +566,9 @@ Board _board(
   color: b.color,
   width: b.width,
   notice: b.notice,
-  erasing: b.erasing,
+  tool: b.tool,
   eraser: b.eraser,
   erase: b.erase,
   unstarted: unstarted,
+  unsure: b.unsure,
 );

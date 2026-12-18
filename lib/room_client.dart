@@ -84,10 +84,10 @@ class RoomClient {
   void selectWidth(double width) =>
       _select(withSelection(_board.value, width: width));
 
-  /// The eraser control and the eraser size controls; ignored unless
-  /// Connected or Reconnecting (003 FR-3, FR-4, FR-25; 004 FR-7, FR-9).
-  void toggleEraser() =>
-      _select(withEraser(_board.value, erasing: !_board.value.erasing));
+  /// The eraser control (the Eraser, 005 FR-27) and the eraser size
+  /// controls; ignored unless Connected or Reconnecting (003 FR-3, FR-4,
+  /// FR-25; 004 FR-7, FR-9).
+  void toggleEraser() => _select(selectTool(_board.value, Tool.erase));
   void selectEraserSize(double hit) =>
       _select(withEraser(_board.value, hit: hit));
 

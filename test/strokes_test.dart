@@ -1,8 +1,10 @@
 import 'dart:math';
 import 'dart:ui';
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tandem/protocol.g.dart';
+import 'package:tandem/stretches.dart';
 import 'package:tandem/stroke_outbox.dart';
 import 'package:tandem/strokes.dart';
 
@@ -19,7 +21,13 @@ Message pointsMsg(int n, List<double> points) =>
 Message end(int n) => Message(type: MessageType.END, stroke: n);
 Message accepted(int n) => Message(type: MessageType.ACCEPTED, stroke: n);
 final refused = Message(type: MessageType.REFUSED);
-Message erase(List<int> ns) => Message(type: MessageType.ERASE, strokes: ns);
+/// An erase as the server forwards it: [parts] parallel to [ns], `""` (a
+/// whole removal) for each by default (005 FR-8, FR-22).
+Message erase(List<int> ns, [List<String>? parts]) => Message(
+  type: MessageType.ERASE,
+  strokes: ns,
+  parts: parts ?? [for (final _ in ns) ''],
+);
 
 /// What RoomClient puts on the wire (null and empty fields dropped).
 List<Map<String, dynamic>> wire(List<Message> ms) => [
@@ -74,10 +82,11 @@ Board removeLocally(Board b, List<Stroke> gone) => (
   color: b.color,
   width: b.width,
   notice: b.notice,
-  erasing: b.erasing,
+  tool: b.tool,
   eraser: b.eraser,
   erase: b.erase,
   unstarted: b.unstarted,
+  unsure: b.unsure,
 );
 
 /// A board with finished numbered strokes 0, 1, … through [points] (flat
@@ -90,9 +99,17 @@ Board boardWith(List<List<double>> points, {double w = 4}) {
   return b;
 }
 
-/// [b] with erasing selected and eraser hit distance [hit].
-Board erasingWith(Board b, [double hit = 12]) =>
-    withEraser(withEraser(b, erasing: true), hit: hit);
+/// [b] with a finished one-point stroke numbered 3 (after 0 to 2).
+Board boardWithDot(Board b) =>
+    applyStrokeMessage(applyStrokeMessage(b, start(3, 0, 4, [7, 7])), end(3));
+
+/// [b] with [tool] selected (spec 003's whole-stroke erasing is the Stroke
+/// eraser's, 005 FR-28) and eraser hit distance [hit].
+Board erasingWith(
+  Board b, [
+  double hit = 12,
+  Tool tool = Tool.strokeErase,
+]) => withEraser(b.tool == tool ? b : selectTool(b, tool), hit: hit);
 
 Stroke strokeOf(List<double> points, double width) => (
   number: 0,
@@ -102,30 +119,53 @@ Stroke strokeOf(List<double> points, double width) => (
   points: points,
   done: true,
   before: 0,
+  parts: const [],
+  exact: null,
+  lengthBefore: 0,
 );
 
+/// A stroke on the model server: its runs (005 D1) change as removals of
+/// parts are applied.
+class ServerStroke {
+  ServerStroke(this.color, this.width, this.points);
+  final int color;
+  final double width;
+  final List<double> points;
+  List<int> runs = const [];
+}
+
 /// Test model of the Room's stroke handling (server/src/index.ts, D3, 003
-/// D2/D3): it gives starts identities in arrival order (never reused),
-/// answers the drawer with `accepted`, forwards the stroke with its identity
-/// to the others, applies erases to finished strokes on its board (ignoring
-/// the rest) and forwards only what it removed, and sends the board to a
-/// joiner. A tab matches each `accepted`/`refused` to its oldest start still
-/// awaiting an answer, in send order, and applies it with [answerStroke]
-/// (004 D6). A tab's removal of its own unanswered stroke is held until its
-/// `accepted` (FR-13, as RoomClient with the outbox). Each tab's messages to
-/// and from the server wait in queues that the test delivers one at a time,
-/// in the order it chooses.
+/// D2/D3, 005 Algorithm: Server): it gives starts identities in arrival
+/// order (never reused), answers the drawer with `accepted`, forwards the
+/// stroke with its identity to the others, discards a `points` that would
+/// take a stroke's line past 10,000 px (005 FR-31), applies removals to
+/// finished strokes on its board (whole, or runs that fit by union; full →
+/// deleted; the rest ignored) and forwards only the applied ones, and sends
+/// the board to a joiner, each cut stroke's runs in an `erase` after its
+/// end (005 FR-10). A tab matches each `accepted`/`refused` to its oldest
+/// start still awaiting an answer, in send order, and applies it with
+/// [answerStroke] (004 D6). A tab's removal of its own unanswered stroke is
+/// held until its `accepted`, cuts joining it by union (FR-13; 005 FR-14).
+/// Each tab's messages to and from the server wait in queues that the test
+/// delivers one at a time, in the order it chooses.
 class Sim {
   final boards = <int, Board>{};
   final up = <int, List<Message>>{};
   final down = <int, List<Message>>{};
-  final strokes = <int, ({int color, double width, List<double> points})>{};
-  final held = <int, Set<int>>{};
+  final strokes = <int, ServerStroke>{};
+
+  /// Per tab: held removals of own unanswered strokes by local, null runs
+  /// for a whole removal.
+  final held = <int, Map<int, List<int>?>>{};
   final awaiting = <int, List<int>>{};
   final _done = <int>{};
   final _drawing = <int, int>{};
   var _next = 0;
-  var erased = 0;
+
+  /// Whole removals applied; removals of parts applied; strokes deleted
+  /// because their parts became full; `points` discarded for the length;
+  /// strokes finished longer than 9,000 px.
+  var erased = 0, cutsApplied = 0, fullByParts = 0, discarded = 0, long = 0;
 
   void join(int tab) {
     boards[tab] = admittedBoard(tab);
@@ -136,6 +176,8 @@ class Sim {
       for (final MapEntry(key: n, value: s) in strokes.entries) ...[
         start(n, s.color, s.width, [...s.points]),
         if (_done.contains(n)) end(n),
+        if (_done.contains(n) && s.runs.isNotEmpty)
+          erase([n], [encodeRuns(s.runs)]),
       ],
     ];
   }
@@ -149,9 +191,9 @@ class Sim {
     }
   }
 
-  /// The tab erases its finished strokes that [pick] chooses: removed from
-  /// its board at once; numbered ones sent in one `erase`, own unanswered
-  /// ones held (FR-7, FR-12, FR-13).
+  /// The tab erases its finished strokes that [pick] chooses, whole: removed
+  /// from its board at once; numbered ones sent in one `erase`, own
+  /// unanswered ones held (003 FR-7, FR-12, FR-13).
   void eraseOn(int tab, bool Function(Stroke) pick) {
     final gone = [
       for (final s in boards[tab]!.strokes)
@@ -159,15 +201,60 @@ class Sim {
     ];
     if (gone.isEmpty) return;
     boards[tab] = removeLocally(boards[tab]!, gone);
-    final ns = [
-      for (final s in gone)
-        if (s.number != null) s.number!,
-    ];
-    if (ns.isNotEmpty) up[tab]!.add(erase(ns));
-    held[tab]!.addAll([
-      for (final s in gone)
-        if (s.number == null) s.local!,
-    ]);
+    _sendRemovals(tab, gone, const []);
+  }
+
+  /// One erase with [tool] and hit distance [hit] along [path] (a press,
+  /// moves, a release), by the board's own erase step (005 FR-1, FR-28);
+  /// ignored while the tab draws (003 FR-6). Returns whether it removed or
+  /// cut anything.
+  bool eraseAt(int tab, Tool tool, double hit, List<Offset> path) {
+    var b = boards[tab]!;
+    if (b.drawing != null) return false;
+    final removed = <Stroke>[], cut = <Cut>[];
+    void take(BoardStep r) {
+      b = r.board;
+      removed.addAll(r.removed);
+      cut.addAll(r.cut);
+      expect(r.send, isEmpty);
+    }
+
+    take(pressBoard(erasingWith(b, hit, tool), path.first, 0));
+    for (final p in path.skip(1)) {
+      take(moveBoard(b, p, 0));
+    }
+    take(releaseBoard(b, null, 0));
+    boards[tab] = b;
+    _sendRemovals(tab, removed, cut);
+    return removed.isNotEmpty || cut.isNotEmpty;
+  }
+
+  /// Numbered strokes' cuts and removals go in one `erase` (cuts by their
+  /// newly erased runs, whole removals as `""`); own unanswered ones are
+  /// held, cuts joining the held runs.
+  void _sendRemovals(int tab, List<Stroke> removed, List<Cut> cut) {
+    final ns = <int>[], parts = <String>[];
+    final h = held[tab]!;
+    for (final c in cut) {
+      final s = c.stroke;
+      if (s.number != null) {
+        ns.add(s.number!);
+        parts.add(encodeRuns(c.runs));
+      } else if (!h.containsKey(s.local)) {
+        h[s.local!] = c.runs;
+      } else if (h[s.local] != null) {
+        h[s.local!] = unionRuns(h[s.local]!, c.runs);
+      }
+    }
+    for (final s in removed) {
+      if (s.number != null) {
+        ns.add(s.number!);
+        parts.add('');
+      } else {
+        h[s.local!] = null;
+      }
+    }
+    if (ns.isNotEmpty) up[tab]!.add(erase(ns, parts));
   }
 
   void serve(int tab) {
@@ -181,28 +268,46 @@ class Sim {
     switch (m.type) {
       case MessageType.START:
         final n = _next++;
-        strokes[n] = (color: m.color!, width: m.width!, points: [...m.points!]);
+        strokes[n] = ServerStroke(m.color!, m.width!, [...m.points!]);
         _drawing[tab] = n;
         down[tab]!.add(accepted(n));
         others(() => start(n, m.color!, m.width!, [...m.points!]));
       case MessageType.POINTS:
         final n = _drawing[tab]!;
-        strokes[n]!.points.addAll(m.points!);
+        final ps = strokes[n]!.points;
+        if (lineLength([...ps, ...m.points!]) > maxLineLength) {
+          discarded++;
+          return;
+        }
+        ps.addAll(m.points!);
         others(() => pointsMsg(n, [...m.points!]));
       case MessageType.END:
         final n = _drawing.remove(tab)!;
         _done.add(n);
+        if (lineLength(strokes[n]!.points) > 9000) long++;
         others(() => end(n));
       case MessageType.ERASE:
-        final gone = [
-          for (final n in m.strokes!)
-            if (strokes.containsKey(n) && _done.contains(n)) n,
-        ];
-        for (final n in gone) {
-          strokes.remove(n);
+        final ns = <int>[], parts = <String>[];
+        for (final (i, n) in m.strokes!.indexed) {
+          final s = strokes[n];
+          if (s == null || !_done.contains(n)) continue;
+          final d = decodeParts(m.parts![i])!;
+          if (d.whole) {
+            strokes.remove(n);
+            erased++;
+          } else {
+            if (!partsFit(d.runs, lineLength(s.points))) continue;
+            s.runs = unionRuns(s.runs, d.runs);
+            cutsApplied++;
+            if (listEquals(s.runs, const [0, maxMarks])) {
+              strokes.remove(n);
+              fullByParts++;
+            }
+          }
+          ns.add(n);
+          parts.add(m.parts![i]);
         }
-        erased += gone.length;
-        if (gone.isNotEmpty) others(() => erase(gone));
+        if (ns.isNotEmpty) others(() => erase(ns, parts));
       default:
         fail('unexpected ${m.type}');
     }
@@ -217,8 +322,12 @@ class Sim {
     final local = awaiting[tab]!.removeAt(0);
     final n = m.type == MessageType.ACCEPTED ? m.stroke : null;
     boards[tab] = answerStroke(boards[tab]!, local, n);
-    if (held[tab]!.remove(local) && n != null) {
-      up[tab]!.add(erase([n]));
+    final h = held[tab]!;
+    if (h.containsKey(local)) {
+      final runs = h.remove(local);
+      if (n != null) {
+        up[tab]!.add(erase([n], [runs == null ? '' : encodeRuns(runs)]));
+      }
     }
   }
 
@@ -235,17 +344,19 @@ class Sim {
   }
 
   /// Every board holds the server's strokes in identity order, with their
-  /// identities, points, colors and widths; every own stroke was answered
-  /// (P3, 002 FR-18, FR-14, FR-16, FR-29).
+  /// identities, points, colors, widths and erased parts (005 FR-9); every
+  /// own stroke was answered (P3, 002 FR-18, FR-14, FR-16, FR-29).
   void expectSameBoards() {
     for (final MapEntry(key: tab, value: b) in boards.entries) {
       expect(b.strokes.map((s) => s.number), strokes.keys, reason: 'tab $tab');
       expect(
         [
-          for (final s in b.strokes) [s.color, s.width, s.points, s.done],
+          for (final s in b.strokes)
+            [s.color, s.width, s.points, s.done, s.parts, s.exact ?? []],
         ],
         [
-          for (final s in strokes.values) [s.color, s.width, s.points, true],
+          for (final s in strokes.values)
+            [s.color, s.width, s.points, true, s.runs, <Span>[]],
         ],
         reason: 'tab $tab',
       );
@@ -561,7 +672,7 @@ void main() {
       expect(b.strokes, isEmpty);
       expect(b.drawing, isNull);
       expect(b.notice, isFalse);
-      expect(b.erasing, isFalse);
+      expect(b.tool, Tool.draw);
       expect(b.eraser, 12.0);
       expect(b.erase, isNull);
     }
@@ -1132,8 +1243,12 @@ void main() {
     /// A board whose numbered stroke 7 is followed by the own second part 1
     /// in progress, at [points] with [before] points in the first part;
     /// [unstarted]: its start is not made yet.
-    Board part(List<double> points, {int before = 0, bool unstarted = true}) =>
-        (
+    Board part(
+      List<double> points, {
+      int before = 0,
+      bool unstarted = true,
+      double lengthBefore = 0,
+    }) => (
           strokes: [
             (
               number: 7,
@@ -1143,6 +1258,9 @@ void main() {
               points: const [0, 0, 5, 5],
               done: true,
               before: 0,
+              parts: const [],
+              exact: null,
+              lengthBefore: 0,
             ),
             (
               number: null,
@@ -1152,6 +1270,9 @@ void main() {
               points: points,
               done: false,
               before: before,
+              parts: const [],
+              exact: null,
+              lengthBefore: lengthBefore,
             ),
           ],
           drawing: 1,
@@ -1160,10 +1281,11 @@ void main() {
           color: 6,
           width: 2,
           notice: false,
-          erasing: false,
+          tool: Tool.draw,
           eraser: defaultEraserHit,
           erase: null,
           unstarted: unstarted ? 1 : null,
+          unsure: const {},
         );
 
     test('new strokes have before 0, from a press and from the server', () {
@@ -1286,6 +1408,62 @@ void main() {
       expect(e.drawing, isNull);
     });
 
+    test('005 FR-30: a second part counts the line drawn since the press '
+        'with lengthBefore; the cap comes before the 500-point rule', () {
+      // 9,980 px before + 10 here: (20, 0) makes exactly 10,000 and is the
+      // 500th point, so it is recorded and ends the stroke.
+      var r = moveStroke(
+        part(
+          [0, 0, 10, 0],
+          before: 497,
+          unstarted: false,
+          lengthBefore: 9980,
+        ),
+        const Offset(20, 0),
+        16,
+      );
+      expect(wire(r.send), [
+        pointsWire([20, 0]),
+        endWire,
+      ]);
+      // (20.1, 0) would pass 10,000: the stroke ends at its previous point,
+      // without the point, before the 500-point rule.
+      r = moveStroke(
+        part(
+          [0, 0, 10, 0],
+          before: 497,
+          unstarted: false,
+          lengthBefore: 9980,
+        ),
+        const Offset(20.1, 0),
+        16,
+      );
+      expect(wire(r.send), [endWire]);
+      expect(r.board.drawing, isNull);
+      expect(r.board.strokes.last.points, [0, 0, 10, 0]);
+      expect(r.board.strokes.last.done, isTrue);
+      // An unstarted part whose first new point would pass it: removed, no
+      // start, nothing sent (as with no new point, 004 FR-14).
+      r = moveStroke(
+        part([5, 5], lengthBefore: 9999),
+        const Offset(7, 5),
+        16,
+      );
+      expect(r.send, isEmpty);
+      expect(r.board.strokes, hasLength(1));
+      expect(r.board.drawing, isNull);
+      expect(r.board.unstarted, isNull);
+      r = moveStroke(
+        part([5, 5], lengthBefore: 9998),
+        const Offset(7, 5),
+        16,
+      );
+      expect(wire(r.send), [
+        startWire(2, 8, [5, 5]),
+        pointsWire([7, 5]),
+      ]);
+    });
+
     test('a started second part ends as any stroke: release at its last '
         'point sends only the end', () {
       final r = releaseStroke(
@@ -1308,39 +1486,40 @@ void main() {
       color: 1,
       width: 4.0,
       notice: true,
-      erasing: true,
+      tool: Tool.strokeErase,
       eraser: 24.0,
       erase: null,
       unstarted: null,
+      unsure: const <int>{},
     );
     final c = withSelection(b, color: 9);
     expect((c.color, c.width), (9, 4.0));
-    expect(c.erasing, isFalse);
+    expect(c.tool, Tool.draw);
     final w = withSelection(c, width: 8);
     expect((w.color, w.width), (9, 8.0));
     expect(
       (w.strokes, w.drawing, w.lastPointMs, w.nextLocal, w.notice),
       (b.strokes, 0, 7, 1, true),
     );
-    expect((w.erasing, w.eraser), (false, 24.0));
+    expect((w.tool, w.eraser), (Tool.draw, 24.0));
     // The color or width already selected still selects drawing (FR-4).
-    final same = withSelection(withEraser(w, erasing: true), color: 9);
-    expect((same.erasing, same.color, same.width), (false, 9, 8.0));
+    final same = withSelection(selectTool(w, Tool.erase), color: 9);
+    expect((same.tool, same.color, same.width), (Tool.draw, 9, 8.0));
   });
 
-  test('withEraser toggles the tool and sets the eraser size, kept across '
-      'tools; an erase in progress keeps its own size (FR-3, FR-4, FR-25)', () {
-    final b = withEraser(admittedBoard(1), erasing: true);
-    expect((b.erasing, b.eraser), (true, 12.0));
+  test('withEraser sets the eraser size, kept across tools; an erase in '
+      'progress keeps its own size (003 FR-25; 005 FR-27 for the toggle)', () {
+    final b = selectTool(admittedBoard(1), Tool.erase);
+    expect((b.tool, b.eraser), (Tool.erase, 12.0));
     final large = withEraser(b, hit: 24);
-    expect((large.erasing, large.eraser), (true, 24.0));
-    final drawing = withEraser(large, erasing: false);
-    expect((drawing.erasing, drawing.eraser), (false, 24.0));
-    expect(withEraser(drawing, erasing: true).eraser, 24.0);
+    expect((large.tool, large.eraser), (Tool.erase, 24.0));
+    final drawing = selectTool(large, Tool.erase);
+    expect((drawing.tool, drawing.eraser), (Tool.draw, 24.0));
+    expect(selectTool(drawing, Tool.erase).eraser, 24.0);
     final held = pressBoard(large, const Offset(5, 5), 0).board;
     final small = withEraser(held, hit: 4);
     expect(small.eraser, 4.0);
-    expect(small.erase, (at: const Offset(5, 5), hit: 24.0));
+    expect(small.erase, (at: const Offset(5, 5), hit: 24.0, tool: Tool.erase));
     expect((small.color, small.width), (1, 4.0));
     expect(small.strokes, isEmpty);
   });
@@ -1467,7 +1646,10 @@ void main() {
       expect(r.send, isEmpty);
       expect(r.board.drawing, isNull);
       expect(r.board.nextLocal, 2);
-      expect(r.board.erase, (at: const Offset(50, 50), hit: 12.0));
+      expect(
+        r.board.erase,
+        (at: const Offset(50, 50), hit: 12.0, tool: Tool.strokeErase),
+      );
     });
 
     test('a press with nothing in reach removes nothing; the erase is in '
@@ -1481,7 +1663,10 @@ void main() {
       expect(r.removed, isEmpty);
       expect(r.send, isEmpty);
       expect(r.board.strokes, b.strokes);
-      expect(r.board.erase, (at: const Offset(10, 10), hit: 12.0));
+      expect(
+        r.board.erase,
+        (at: const Offset(10, 10), hit: 12.0, tool: Tool.strokeErase),
+      );
     });
 
     test('a press while erasing in a full room erases and never shows the '
@@ -1622,7 +1807,7 @@ void main() {
         [300, 300],
       ]);
       var r = pressBoard(b, const Offset(1, 1), 0);
-      final switched = withEraser(r.board, erasing: true);
+      final switched = selectTool(r.board, Tool.strokeErase);
       r = moveBoard(switched, const Offset(300, 300), 16);
       expect(wire(r.send), [
         pointsWire([300, 300]),
@@ -1645,11 +1830,11 @@ void main() {
       );
       for (final change in [
         (Board b) => withSelection(b, color: 3),
-        (Board b) => withEraser(b, erasing: false),
+        (Board b) => selectTool(b, Tool.strokeErase),
       ]) {
         var r = pressBoard(b, const Offset(0, 100), 0);
         final switched = change(r.board);
-        expect(switched.erasing, isFalse);
+        expect(switched.tool, Tool.draw);
         r = moveBoard(switched, const Offset(100, 100), 5);
         expect(removed(r), [0]);
         expect(r.send, isEmpty);
@@ -1667,7 +1852,7 @@ void main() {
       ]);
       final drawing = pressBoard(b, const Offset(1, 1), 0).board;
       final d2 = pressBoard(
-        withEraser(drawing, erasing: true),
+        selectTool(drawing, Tool.strokeErase),
         const Offset(100, 100),
         5,
       );
@@ -1679,7 +1864,7 @@ void main() {
       expect(identical(e2.board, erasing), isTrue);
       expect(e2.removed, isEmpty);
       final e3 = pressBoard(
-        withEraser(erasing, erasing: false),
+        selectTool(erasing, Tool.strokeErase),
         const Offset(5, 5),
         5,
       );
@@ -1711,7 +1896,7 @@ void main() {
       b = applyStrokeMessage(b, start(500, 0, 4, [5, 5000])); // in progress
       b = pressBoard(b, const Offset(1, 1), 0).board;
       expect(b.notice, isTrue);
-      b = withEraser(b, erasing: true);
+      b = selectTool(b, Tool.strokeErase);
       var r = pressBoard(b, const Offset(0, 0), 0);
       expect(removed(r), [0]);
       expect(strokeCount(r.board), 500);
@@ -1767,7 +1952,7 @@ void main() {
       final e = endErase(p);
       expect(e.erase, isNull);
       expect(e.strokes, b.strokes);
-      expect(e.erasing, isTrue);
+      expect(e.tool, Tool.strokeErase);
       expect(identical(endErase(e), e), isTrue);
       expect(moveBoard(e, const Offset(100, 100), 5).removed, isEmpty);
     });
@@ -1776,11 +1961,13 @@ void main() {
         'over the board for erasing)', () {
       final b = admittedBoard(0);
       expect(erasingGesture(b), isFalse);
-      expect(erasingGesture(withEraser(b, erasing: true)), isTrue);
-      final drawing = pressBoard(b, Offset.zero, 0).board;
-      expect(erasingGesture(withEraser(drawing, erasing: true)), isFalse);
-      final erasing = pressBoard(erasingWith(b), Offset.zero, 0).board;
-      expect(erasingGesture(withEraser(erasing, erasing: false)), isTrue);
+      for (final t in [Tool.erase, Tool.strokeErase]) {
+        expect(erasingGesture(selectTool(b, t)), isTrue);
+        final drawing = pressBoard(b, Offset.zero, 0).board;
+        expect(erasingGesture(selectTool(drawing, t)), isFalse);
+        final erasing = pressBoard(erasingWith(b, 12, t), Offset.zero, 0).board;
+        expect(erasingGesture(selectTool(erasing, t)), isTrue);
+      }
     });
   });
 
@@ -1906,6 +2093,9 @@ void main() {
       List<double> points = const [1, 2, 3, 4],
       bool done = true,
       int before = 0,
+      List<int> parts = const [],
+      List<Span>? exact,
+      double lengthBefore = 0,
     }) => (
       number: number,
       local: local,
@@ -1914,6 +2104,9 @@ void main() {
       points: points,
       done: done,
       before: before,
+      parts: parts,
+      exact: exact,
+      lengthBefore: lengthBefore,
     );
 
     expect(samePicture(a, a), isTrue);
@@ -1923,6 +2116,20 @@ void main() {
     expect(samePicture(like(), like(local: 3)), isTrue);
     expect(samePicture(like(), like(done: false)), isTrue);
     expect(samePicture(like(), like(before: 9)), isTrue);
+    expect(samePicture(like(), like(lengthBefore: 9)), isTrue);
+    // 005: erased parts and exact spans show (D12, FR-2).
+    expect(samePicture(like(parts: [1, 2]), like(parts: [1, 2])), isTrue);
+    expect(samePicture(like(), like(exact: const [])), isTrue);
+    expect(samePicture(like(parts: [1, 2]), like(parts: [1, 3])), isFalse);
+    expect(samePicture(like(), like(parts: [1, 2])), isFalse);
+    expect(
+      samePicture(
+        like(exact: [(from: 1, to: 2)]),
+        like(exact: [(from: 1, to: 2)]),
+      ),
+      isTrue,
+    );
+    expect(samePicture(like(), like(exact: [(from: 1, to: 2)])), isFalse);
 
     expect(samePicture(a, like(color: a.color + 1)), isFalse);
     expect(samePicture(a, like(width: 8)), isFalse);
@@ -1960,6 +2167,488 @@ void main() {
     ]);
     expect(p([0, 2], [0, 1, 2]), isNull);
     expect(p([2, 0], [0, 2]), isNull);
+  });
+
+
+  group('005: tools (FR-27, FR-29)', () {
+    test('selectTool: every transition; switching erasers never passes '
+        'through drawing; a color or width selects drawing; one size', () {
+      final draw = admittedBoard(1);
+      expect(draw.tool, Tool.draw);
+      final erase = selectTool(draw, Tool.erase);
+      final stroke = selectTool(draw, Tool.strokeErase);
+      expect(erase.tool, Tool.erase);
+      expect(stroke.tool, Tool.strokeErase);
+      expect(selectTool(erase, Tool.erase).tool, Tool.draw);
+      expect(selectTool(erase, Tool.strokeErase).tool, Tool.strokeErase);
+      expect(selectTool(stroke, Tool.erase).tool, Tool.erase);
+      expect(selectTool(stroke, Tool.strokeErase).tool, Tool.draw);
+      for (final b in [erase, stroke]) {
+        expect(withSelection(b, color: 1).tool, Tool.draw);
+        expect(withSelection(b, width: 4).tool, Tool.draw);
+      }
+      // One size for both erasers (FR-29).
+      final large = withEraser(stroke, hit: 24);
+      expect(selectTool(large, Tool.erase).eraser, 24.0);
+      final back = selectTool(selectTool(large, Tool.erase), Tool.erase);
+      expect(back.eraser, 24.0);
+      // Nothing else changes.
+      final s = selectTool(large, Tool.erase);
+      expect(
+        (s.strokes, s.color, s.width, s.notice, s.erase, s.nextLocal),
+        (large.strokes, 1, 4.0, false, null, 0),
+      );
+    });
+
+    test('an erase keeps the tool and size it started with; the new ones '
+        'apply from the next press (FR-27 last bullet)', () {
+      final b = erasingWith(
+        boardWith([
+          [0, 0, 1000, 0],
+          [0, 300, 1000, 300],
+        ]),
+        12,
+        Tool.erase,
+      );
+      var r = pressBoard(b, const Offset(500, 0), 0);
+      expect(
+        r.board.erase,
+        (at: const Offset(500, 0), hit: 12.0, tool: Tool.erase),
+      );
+      final switched = withEraser(
+        selectTool(r.board, Tool.strokeErase),
+        hit: 24,
+      );
+      expect((switched.tool, switched.eraser), (Tool.strokeErase, 24.0));
+      r = moveBoard(switched, const Offset(600, 0), 5);
+      expect(r.removed, isEmpty);
+      expect(r.cut.single.runs, [514, 614]);
+      expect(r.board.strokes.first.parts, [486, 614]);
+      expect(
+        r.board.erase,
+        (at: const Offset(600, 0), hit: 12.0, tool: Tool.erase),
+      );
+      r = moveBoard(r.board, const Offset(700, 0), 10);
+      expect(r.removed, isEmpty);
+      expect(r.cut.single.runs, [614, 714]);
+      r = releaseBoard(r.board, null, 10);
+      r = pressBoard(r.board, const Offset(100, 300), 20);
+      expect(r.board.erase!.tool, Tool.strokeErase);
+      expect(r.removed.single.number, 1);
+    });
+  });
+
+  group('005: the Eraser (FR-1 to FR-5, FR-20, FR-26)', () {
+    final line = boardWith([
+      [0, 0, 1000, 0],
+    ]);
+    Board eraser(Board b, [double hit = 12]) => erasingWith(b, hit, Tool.erase);
+
+    test('a press in the middle cuts the stroke in place: runs rounded out, '
+        'two pieces, nothing removed or sent (FR-1, FR-2, FR-5)', () {
+      final r = pressBoard(eraser(line), const Offset(500, 0), 0);
+      expect(r.removed, isEmpty);
+      expect(r.send, isEmpty);
+      final c = r.cut.single;
+      expect(identical(c.stroke, line.strokes.single), isTrue);
+      expect(c.runs, [486, 514]);
+      expect(c.exact, isEmpty);
+      final s = r.board.strokes.single;
+      expect(s.number, 0);
+      expect(s.points, [0, 0, 1000, 0]);
+      expect(s.parts, [486, 514]);
+      expect(s.exact, isNull);
+      expect(remaining(s.parts, const [], 1000), [
+        (from: 0.0, to: 486.0),
+        (from: 514.0, to: 1000.0),
+      ]);
+    });
+
+    test('a press at an end shortens the stroke: one piece (edge case)', () {
+      final r = pressBoard(eraser(line), Offset.zero, 0);
+      expect(r.cut.single.runs, [0, 14]);
+      expect(remaining(r.board.strokes.single.parts, const [], 1000), [
+        (from: 14.0, to: 1000.0),
+      ]);
+    });
+
+    test('nothing on erased parts, at exactly cutting distance, or beyond '
+        '(FR-4)', () {
+      final cut = pressBoard(eraser(line), const Offset(500, 0), 0).board;
+      for (final p in [
+        const Offset(500, 0), // inside the gap: only erased parts
+        const Offset(500, 14), // d = c: an isolated point
+        const Offset(300, 14.1),
+      ]) {
+        final r = pressBoard(endErase(cut), p, 0);
+        expect(r.cut, isEmpty, reason: '$p');
+        expect(r.removed, isEmpty, reason: '$p');
+        expect(r.board.strokes, cut.strokes, reason: '$p');
+      }
+      // Small (c = 6) from inside the gap exactly at cutting distance of the
+      // piece's end mark (486) erases nothing; closer, it cuts.
+      final small = withEraser(endErase(cut), hit: 4);
+      expect(pressBoard(small, const Offset(492, 0), 0).cut, isEmpty);
+      expect(pressBoard(small, const Offset(491.5, 0), 0).cut, isNotEmpty);
+    });
+
+    test('a dot, and a stroke of repeated points, are removed whole; a cut '
+        'leaving nothing removes the stroke whole (FR-3)', () {
+      final b = eraser(
+        boardWith([
+          [50, 50],
+          [300, 300, 300, 300],
+          [600, 0, 610, 0],
+        ]),
+      );
+      expect(
+        pressBoard(b, const Offset(50, 60), 0).removed.map((s) => s.number),
+        [0],
+      );
+      expect(
+        pressBoard(b, const Offset(300, 310), 0).removed.map((s) => s.number),
+        [1],
+      );
+      final r = pressBoard(b, const Offset(605, 0), 0);
+      expect(r.removed.map((s) => s.number), [2]);
+      expect(r.cut, isEmpty);
+      expect(r.board.strokes.map((s) => s.number), [0, 1]);
+      // The rest of a cut stroke: a drag over the remaining piece.
+      final half = applyStrokeMessage(line, erase([0], [encodeRuns([0, 500])]));
+      var e = pressBoard(eraser(half), const Offset(500, 0), 0);
+      expect(e.removed, isEmpty);
+      expect(e.board.strokes.single.parts, [0, 514]);
+      e = moveBoard(e.board, const Offset(1000, 0), 5);
+      expect(e.removed.single.number, 0);
+      expect(e.cut, isEmpty);
+      expect(e.board.strokes, isEmpty);
+    });
+
+    test('stacked strokes are all cut and keep their order; an own '
+        'unanswered one too; a stroke in progress is untouched until a later '
+        'segment passes it finished (FR-1, FR-5, FR-26)', () {
+      var b = boardWith([
+        [0, 0, 1000, 0],
+        [500, -500, 500, 500],
+        [0, 10, 1000, 10],
+      ]);
+      b = applyStrokeMessage(b, start(3, 0, 4, [0, 5, 1000, 5]));
+      b = drawn(b); // own, unanswered, at (1, 1)
+      final own = pressStroke(b, const Offset(400, 6), 0).board;
+      b = releaseStroke(
+        moveStroke(own, const Offset(600, 6), 16).board,
+        null,
+        20,
+      ).board;
+      final r = pressBoard(eraser(b), const Offset(500, 5), 0);
+      expect(r.removed, isEmpty);
+      expect(r.cut.map((c) => (c.stroke.number, c.stroke.local)), [
+        (0, null),
+        (1, null),
+        (2, null),
+        (null, 1),
+      ]);
+      expect(r.board.strokes.map((s) => s.number), [0, 1, 2, 3, null, null]);
+      expect(r.board.strokes[1].parts, [491, 519]);
+      expect(r.board.strokes[3].parts, isEmpty); // in progress
+      // Finished during the erase: only later segments erase it.
+      final m = moveBoard(
+        applyStrokeMessage(r.board, end(3)),
+        const Offset(500, 6),
+        5,
+      );
+      expect(m.cut.map((c) => c.stroke.number), contains(3));
+      expect(m.board.strokes[3].parts, isNotEmpty);
+    });
+
+    test('a cut never hides the notice; a whole removal below 500 does '
+        '(FR-20)', () {
+      var b = boardWith([
+        for (var i = 0; i < 500; i++) [i * 100.0, 0, i * 100.0 + 50, 0],
+      ]);
+      b = pressStroke(b, const Offset(1, 1), 0).board;
+      expect(b.notice, isTrue);
+      var r = pressBoard(eraser(b, 4), const Offset(25, 0), 0);
+      expect(r.cut, hasLength(1));
+      expect(r.board.notice, isTrue);
+      r = moveBoard(r.board, const Offset(-10, 0), 5);
+      r = moveBoard(r.board, const Offset(60, 0), 10);
+      expect(r.removed.single.number, 0);
+      expect(r.board.notice, isFalse);
+    });
+
+    test('a drag cuts each touched stroke once per step, by what the new '
+        'segment reaches', () {
+      var r = pressBoard(eraser(line), const Offset(100, 0), 0);
+      r = moveBoard(r.board, const Offset(200, 5), 5);
+      expect(r.cut.single.runs, [114, 214]);
+      expect(r.board.strokes.single.parts, [86, 214]);
+    });
+  });
+
+  group('005: the Stroke eraser (FR-28)', () {
+    final half = applyStrokeMessage(
+      boardWith([
+        [0, 0, 1000, 0],
+      ]),
+      erase([0], [encodeRuns([400, 600])]),
+    );
+
+    test('touching one piece removes the whole stroke, every piece', () {
+      final r = pressBoard(
+        erasingWith(half, 4, Tool.strokeErase),
+        const Offset(100, 0),
+        0,
+      );
+      expect(r.removed.single.number, 0);
+      expect(r.cut, isEmpty);
+      expect(r.board.strokes, isEmpty);
+    });
+
+    test('through a gap it touches nothing; pieceTouches inclusive at a '
+        'piece\'s round end', () {
+      final b = erasingWith(half, 4, Tool.strokeErase);
+      final r = pressBoard(b, const Offset(500, 0), 0);
+      expect(r.removed, isEmpty);
+      expect(r.cut, isEmpty);
+      final s = half.strokes.single;
+      expect(
+        pieceTouches(const Offset(406, 0), const Offset(406, 0), 4, s),
+        isTrue,
+      );
+      expect(
+        pieceTouches(const Offset(406.1, 0), const Offset(406.1, 0), 4, s),
+        isFalse,
+      );
+      expect(
+        pieceTouches(const Offset(594, 0), const Offset(594, 0), 4, s),
+        isTrue,
+      );
+      expect(
+        pieceTouches(const Offset(450, -50), const Offset(550, 50), 4, s),
+        isFalse,
+      );
+      expect(
+        pieceTouches(const Offset(550, -10), const Offset(650, 10), 4, s),
+        isTrue,
+      );
+      // Without erased parts: touches itself.
+      final whole = boardWith([
+        [0, 0, 1000, 0],
+      ]).strokes.single;
+      expect(
+        pieceTouches(const Offset(500, 6), const Offset(500, 6), 4, whole),
+        isTrue,
+      );
+      expect(
+        pieceTouches(const Offset(500, 6.1), const Offset(500, 6.1), 4, whole),
+        isFalse,
+      );
+    });
+  });
+
+  group('005: received removals (FR-3, FR-8, FR-9, FR-12, FR-19, FR-20)', () {
+    final line = boardWith([
+      [0, 0, 1000, 0],
+      [0, 100, 1000, 100],
+    ]);
+    List<List<int>> partsOf(Board b) => [for (final s in b.strokes) s.parts];
+    String e(List<int> runs) => encodeRuns(runs);
+
+    test('removals of parts are united, in any order and repeated', () {
+      final a = erase([0], [e([100, 200])]), b = erase([0], [e([150, 300])]);
+      final c = erase([0, 1], [e([500, 501]), e([0, 10])]);
+      final orders = [
+        [a, b, c],
+        [c, b, a],
+        [b, a, a, c, b],
+      ];
+      for (final ms in orders) {
+        var x = line;
+        for (final m in ms) {
+          x = applyStrokeMessage(x, m);
+        }
+        expect(partsOf(x), [
+          [100, 300, 500, 501],
+          [0, 10],
+        ]);
+        expect(x.strokes.map((s) => s.number), [0, 1]);
+      }
+    });
+
+    test('parts that together leave nothing remove the stroke and free its '
+        'count; several removals of one stroke in one message', () {
+      for (final ms in [
+        [erase([0], [e([0, 500])]), erase([0], [e([500, 1000])])],
+        [erase([0], [e([500, 1000])]), erase([0], [e([0, 500])])],
+        [erase([0, 0], [e([0, 600]), e([400, 1000])])],
+        [erase([0, 0], [e([0, 10]), ''])],
+      ]) {
+        var x = line;
+        for (final m in ms) {
+          x = applyStrokeMessage(x, m);
+        }
+        expect(x.strokes.map((s) => s.number), [1]);
+        expect(strokeCount(x), 1);
+      }
+    });
+
+    test('a whole removal after parts, and parts after a whole removal', () {
+      var x = applyStrokeMessage(line, erase([0], [e([10, 20])]));
+      x = applyStrokeMessage(x, erase([0]));
+      expect(x.strokes.map((s) => s.number), [1]);
+      final late = applyStrokeMessage(x, erase([0], [e([30, 40])]));
+      expect(identical(late, x), isTrue);
+    });
+
+    test('impossible removals are ignored, the rest applied (FR-12)', () {
+      var b = applyStrokeMessage(line, start(2, 0, 4, [0, 200, 1000, 200]));
+      b = boardWithDot(b);
+      for (final (n, entry) in [
+        (9, e([0, 10])), // not on the board
+        (2, e([0, 10])), // in progress
+        (3, e([0, 10])), // a part of a one-point stroke
+        (0, '0:A'), // no bit
+        (0, '999:_'), // beyond mark 1000
+        (0, '01:A'), // not well-formed
+      ]) {
+        final x = applyStrokeMessage(b, erase([n, 1], [entry, e([5, 6])]));
+        expect(partsOf(x), [
+          const <int>[],
+          [5, 6],
+          const <int>[],
+          const <int>[],
+        ], reason: '$n $entry');
+      }
+      // Parts not parallel to the identities: the message is ignored.
+      for (final m in [
+        erase([0, 1], [e([5, 6])]),
+        Message(type: MessageType.ERASE, strokes: [0]),
+      ]) {
+        expect(identical(applyStrokeMessage(b, m), b), isTrue);
+      }
+    });
+
+    test('the notice hides only on a whole removal leaving fewer than 500 '
+        '(FR-20)', () {
+      Board noticed(Board b) => pressStroke(b, const Offset(1, 1), 0).board;
+      final full = noticed(
+        boardWith([
+          for (var i = 0; i < 500; i++) [i * 100.0, 0, i * 100.0 + 50, 0],
+        ]),
+      );
+      expect(full.notice, isTrue);
+      final cut = applyStrokeMessage(full, erase([0], [e([0, 500])]));
+      expect(cut.notice, isTrue);
+      expect(strokeCount(cut), 500);
+      final gone = applyStrokeMessage(cut, erase([0], [e([500, 1000])]));
+      expect(gone.notice, isFalse);
+      expect(strokeCount(gone), 499);
+      // A refused stroke's notice with fewer than 500 on the board stays
+      // through a cut, and hides at a whole removal (003 FR-19, Q18).
+      final refusedNotice = answerStroke(drawn(line), 0, null);
+      expect(refusedNotice.notice, isTrue);
+      final kept = applyStrokeMessage(refusedNotice, erase([0], [e([0, 9])]));
+      expect(kept.strokes.first.parts, [0, 9]);
+      expect(kept.notice, isTrue);
+      expect(applyStrokeMessage(kept, erase([1])).notice, isFalse);
+    });
+  });
+
+  group('005 FR-30: the 10,000 px cap', () {
+    test('a stroke ends at its previous point when the next would pass '
+        '10,000 px; exactly 10,000 goes on; a new press continues', () {
+      var r = pressStroke(admittedBoard(0), Offset.zero, 0);
+      var t = 0;
+      for (var k = 1; k <= 10; k++) {
+        r = moveStroke(r.board, Offset(k * 1000.0, 0), t += 16);
+        expect(wire(r.send), [
+          pointsWire([k * 1000.0, 0]),
+        ]);
+      }
+      expect(lineLength(r.board.strokes.single.points), 10000);
+      expect(r.board.drawing, 0);
+      final at = r.board;
+      for (final p in [const Offset(10000.1, 0), const Offset(9999.9, 0)]) {
+        final m = moveStroke(at, p, t + 16);
+        expect(wire(m.send), [endWire]);
+        expect(m.board.drawing, isNull);
+        expect(m.board.strokes.single.points, at.strokes.single.points);
+        expect(m.board.strokes.single.done, isTrue);
+        final rel = releaseStroke(at, p, t + 16);
+        expect(wire(rel.send), [endWire]);
+        expect(rel.board.strokes.single.points, at.strokes.single.points);
+      }
+      final ended = moveStroke(at, const Offset(10000.1, 0), t + 16).board;
+      final next = pressStroke(ended, const Offset(10000.1, 0), t + 32);
+      expect(wire(next.send), [
+        startWire(0, 4, [10000.1, 0]),
+      ]);
+      expect(next.board.strokes.last.lengthBefore, 0);
+      expect(next.board.drawing, 1);
+    });
+  });
+
+  group('005: cutBounds (D12)', () {
+    Stroke s0({List<int> parts = const [], List<Span>? exact, int color = 0}) =>
+        (
+          number: 0,
+          local: null,
+          color: color,
+          width: 4,
+          points: const [0, 0, 100, 0, 100, 100],
+          done: true,
+          before: 0,
+          parts: parts,
+          exact: exact,
+          lengthBefore: 0,
+        );
+
+    test('the newly erased line\'s box, inflated by half the width + 1', () {
+      // Line length 200: mark i at i/5 px along the line.
+      expect(
+        cutBounds(s0(), s0(parts: [100, 150])),
+        const Rect.fromLTRB(17, -3, 33, 3),
+      );
+      // Across the turn: 90 to 110 px along the line.
+      expect(
+        cutBounds(s0(), s0(parts: [450, 550])),
+        const Rect.fromLTRB(87, -3, 103, 13),
+      );
+      // Only what is new.
+      expect(
+        cutBounds(s0(parts: [100, 150]), s0(parts: [100, 150, 900, 1000])),
+        const Rect.fromLTRB(97, 77, 103, 103),
+      );
+      expect(
+        cutBounds(s0(), s0(exact: [(from: 10, to: 20)])),
+        const Rect.fromLTRB(7, -3, 23, 3),
+      );
+      expect(
+        cutBounds(
+          s0(exact: [(from: 10, to: 20)]),
+          s0(exact: [(from: 10, to: 20), (from: 150, to: 160)]),
+        ),
+        const Rect.fromLTRB(97, 47, 103, 63),
+      );
+    });
+
+    test('null unless only erased parts grew', () {
+      expect(cutBounds(s0(), s0()), isNull);
+      expect(cutBounds(s0(parts: [100, 150]), s0(parts: [100, 150])), isNull);
+      expect(cutBounds(s0(parts: [100, 150]), s0()), isNull);
+      expect(cutBounds(s0(parts: [100, 150]), s0(parts: [200, 250])), isNull);
+      expect(cutBounds(s0(), s0(parts: [1, 2], color: 1)), isNull);
+      expect(cutBounds(s0(exact: [(from: 10, to: 20)]), s0()), isNull);
+      expect(
+        cutBounds(
+          s0(exact: [(from: 10, to: 20)]),
+          s0(exact: [(from: 150, to: 160)]),
+        ),
+        isNull,
+      );
+      expect(cutBounds(s0(), strokeOf(const [0, 0, 100, 0], 4)), isNull);
+    });
   });
 
   group(
@@ -2057,10 +2746,61 @@ void main() {
         sim.expectSameBoards();
       });
 
+      test('005: two tabs erase the two halves of a stroke at once, or cut it '
+          'while the other removes it whole: every board and the server end '
+          'the same, in either order (FR-3, FR-9, FR-19, FR-28)', () {
+        for (final order in [
+          [0, 1],
+          [1, 0],
+        ]) {
+          for (final second in [Tool.erase, Tool.strokeErase]) {
+            final sim = Sim()
+              ..join(0)
+              ..join(1)
+              ..join(2);
+            sim.draw(0, (b) => pressStroke(b, const Offset(100, 100), 0));
+            sim.draw(0, (b) => moveStroke(b, const Offset(300, 100), 16));
+            sim.draw(0, (b) => releaseStroke(b, null, 20));
+            sim.flush();
+            // Tab 0 erases the left half, tab 1 the right half (or all of it
+            // with the Stroke eraser), neither having the other's removal.
+            expect(
+              sim.eraseAt(0, Tool.erase, 24, [
+                const Offset(90, 100),
+                const Offset(200, 100),
+              ]),
+              isTrue,
+            );
+            expect(
+              sim.eraseAt(1, second, 24, [
+                const Offset(200, 100),
+                const Offset(310, 100),
+              ]),
+              isTrue,
+            );
+            expect(sim.strokes.values.single.runs, isEmpty);
+            for (final t in order) {
+              sim.serve(t);
+            }
+            expect(sim.strokes, isEmpty);
+            if (second == Tool.erase) expect(sim.fullByParts, 1);
+            sim.join(3);
+            sim.flush();
+            sim.expectSameBoards();
+            for (final b in sim.boards.values) {
+              expect(strokeCount(b), 0);
+            }
+          }
+        }
+      });
+
       test(
-        'random interleavings of drawing, erasing, serving and delivering',
+        'random interleavings of drawing, erasing (whole, and with both '
+        'erasers: cuts and Stroke eraser removals by two tabs, sometimes at '
+        'the same place), serving and delivering; strokes capped at '
+        '10,000 px (005 FR-9, FR-28, FR-30, FR-31)',
         () {
-          var erasedTotal = 0;
+          var erasedTotal = 0, cuts = 0, byParts = 0, long = 0, gestures = 0;
           for (var seed = 0; seed < 300; seed++) {
             final random = Random(seed);
             final sim = Sim()
@@ -2069,9 +2809,34 @@ void main() {
               ..join(2);
             final joinAt = random.nextInt(80);
             var now = 0;
+            // Some moves far enough that strokes often reach the 10,000 px
+            // cap.
             Offset? pos() => random.nextInt(8) == 0
                 ? null
-                : Offset(random.nextDouble() * 1000, random.nextDouble() * 600);
+                : Offset(
+                    (random.nextDouble() *
+                            (random.nextBool() ? 60000 : 10000))
+                        .round() /
+                        10,
+                    (random.nextDouble() * 6000).round() / 10,
+                  );
+
+            /// A random place on one of [tab]'s finished strokes.
+            Offset? onStroke(int tab) {
+              final done = [
+                for (final s in sim.boards[tab]!.strokes)
+                  if (s.done) s,
+              ];
+              if (done.isEmpty) return null;
+              final ps = done[random.nextInt(done.length)].points;
+              final i = random.nextInt(ps.length ~/ 2);
+              final j = min(i + 1, ps.length ~/ 2 - 1);
+              final t = random.nextDouble();
+              return Offset(
+                ps[2 * i] + (ps[2 * j] - ps[2 * i]) * t,
+                ps[2 * i + 1] + (ps[2 * j + 1] - ps[2 * i + 1]) * t,
+              );
+            }
             for (var step = 0; step < 80; step++) {
               if (step == joinAt) sim.join(3);
               now += random.nextInt(30);
@@ -2079,7 +2844,19 @@ void main() {
               switch (random.nextInt(5)) {
                 case 0:
                   final width = [2.0, 4.0, 8.0][random.nextInt(3)];
-                  if (sim.boards[tab]!.drawing == null) {
+                  if (sim.boards[tab]!.drawing == null &&
+                      random.nextInt(3) == 0) {
+                    // A short stroke, which two erases can share out.
+                    final at = pos() ?? Offset.zero;
+                    final to = at.translate(10 + random.nextDouble() * 40, 0);
+                    sim.draw(
+                      tab,
+                      (b) =>
+                          pressStroke(withSelection(b, width: width), at, now),
+                    );
+                    sim.draw(tab, (b) => moveStroke(b, to, now + 16));
+                    sim.draw(tab, (b) => releaseStroke(b, null, now + 16));
+                  } else if (sim.boards[tab]!.drawing == null) {
                     sim.draw(
                       tab,
                       (b) => pressStroke(
@@ -2096,21 +2873,32 @@ void main() {
                 case 1:
                   if (sim.up[tab]!.isNotEmpty) sim.serve(tab);
                 case 2:
-                  // Erase 1–3 of this tab's finished strokes (own or another's,
-                  // answered or not); sometimes the other drawer erases the same
-                  // numbered ones at once.
-                  final done = [
-                    for (final s in sim.boards[tab]!.strokes)
-                      if (s.done) s,
-                  ]..shuffle(random);
-                  final pick = done.take(1 + random.nextInt(3)).toList();
-                  sim.eraseOn(tab, (s) => pick.any((p) => identical(p, s)));
+                  // An erase near one of this tab's finished strokes (own or
+                  // another's, answered or not), mostly with the Eraser;
+                  // sometimes the other drawer erases at the same place at
+                  // once.
+                  final at = onStroke(tab);
+                  if (at == null) break;
+                  final tool = random.nextInt(3) == 0
+                      ? Tool.strokeErase
+                      : Tool.erase;
+                  final hit = eraserHits[random.nextInt(3)];
+                  Offset near(Offset o) => o.translate(
+                    random.nextDouble() * 40 - 20,
+                    random.nextDouble() * 40 - 20,
+                  );
+                  final path = [
+                    near(at),
+                    for (var k = random.nextInt(3); k > 0; k--) near(at),
+                  ];
+                  if (sim.eraseAt(tab, tool, hit, path)) gestures++;
                   if (random.nextBool()) {
-                    final ns = {for (final p in pick) p.number};
-                    sim.eraseOn(
-                      1 - tab,
-                      (s) => s.number != null && ns.contains(s.number),
-                    );
+                    // Near the same place, so the two often meet or
+                    // together erase a whole stroke.
+                    final dx = random.nextDouble() * 80 - 40;
+                    sim.eraseAt(1 - tab, Tool.erase, hit, [
+                      for (final p in path) p.translate(dx, 0),
+                    ]);
                   }
                 default:
                   final ready = [
@@ -2127,10 +2915,22 @@ void main() {
             }
             sim.flush();
             sim.expectSameBoards();
+            expect(sim.discarded, 0, reason: 'seed $seed');
             erasedTotal += sim.erased;
+            cuts += sim.cutsApplied;
+            byParts += sim.fullByParts;
+            long += sim.long;
           }
-          // The interleavings did erase (not a vacuous pass).
+          // ignore: avoid_print
+          print(
+            'P3 with cuts: gestures $gestures, whole $erasedTotal, cuts '
+            '$cuts, full by parts $byParts, strokes over 9,000 px $long',
+          );
+          // The interleavings did erase and cap (not a vacuous pass).
           expect(erasedTotal, greaterThan(300));
+          expect(cuts, greaterThan(300));
+          expect(byParts, greaterThan(0));
+          expect(long, greaterThan(30));
         },
       );
 

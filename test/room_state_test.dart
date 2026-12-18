@@ -19,14 +19,7 @@ void expectState(RoomState actual, Status status, Map<int, Offset> cursors) {
 }
 
 void main() {
-  final allMessages = [
-    welcome,
-    full,
-    ping,
-    pong,
-    cursor(1, 10, 20),
-    hide(1),
-  ];
+  final allMessages = [welcome, full, ping, pong, cursor(1, 10, 20), hide(1)];
 
   group('applyServerMessage', () {
     test('connecting + welcome -> connected, no cursors (FR-6)', () {
