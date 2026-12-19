@@ -1,21 +1,26 @@
 import { describe, expect, it } from "vitest";
 import {
   CUT_MS,
+  ERASER_CONTROL,
   JOIN_MAX_MS,
   RECONNECTED_MAX_MS,
   RECONNECT_TRIALS,
+  STROKE_ERASER_CONTROL,
   SYNCED_MAX_MS,
   formatBreakdown,
   gridCenter,
   gridStrokeMessages,
   joinBreakdown,
+  lineLengthOf,
   matchByStroke,
   matchLatencies,
   median,
   parseLine,
   percentile,
+  serpentineStrokeMessages,
   strokeMessages,
   trialVerdict,
+  worstCaseRemovals,
 } from "./measure.mjs";
 
 describe("parseLine", () => {
@@ -49,6 +54,16 @@ describe("parseLine", () => {
       frames: 120,
       frameMs: 4100.2,
     });
+  });
+  it("reads the spec 005 kinds: cut, cut-shown, and the status updated", () => {
+    expect(parseLine("tandem:cut 1000.5 7")).toEqual({ kind: "cut", t: 1000.5, identity: 7 });
+    expect(parseLine("tandem:cut-shown 1020.0 499")).toEqual({ kind: "cut-shown", t: 1020, identity: 499 });
+    expect(parseLine("tandem:status 1300.0 updated")).toEqual({ kind: "status", t: 1300, status: "updated" });
+  });
+  it("ignores malformed spec 005 lines", () => {
+    for (const s of ["tandem:cut 1", "tandem:cut 1 2 3", "tandem:cut 1 x", "tandem:cut 1 1.5", "tandem:cut 1 -1", "tandem:cut-shown 1", "tandem:cut-shown x 2", "tandem:cuts 1 2"]) {
+      expect(parseLine(s)).toBeNull();
+    }
   });
   it("ignores every other console line", () => {
     for (const s of [
@@ -392,5 +407,176 @@ describe("spec 004 run constants", () => {
     expect(CUT_MS).toBe(60_000);
     expect(RECONNECTED_MAX_MS).toBe(15_000);
     expect(SYNCED_MAX_MS).toBe(3000);
+  });
+});
+
+// Spec 005 (plan D14).
+const pairsOf = (flat) => Array.from({ length: flat.length / 2 }, (_, j) => [flat[2 * j], flat[2 * j + 1]]);
+const pointsOf = (messages) => messages.flatMap((m) => JSON.parse(m).points ?? []);
+// Distance from p to the segment a-b.
+const toSegment = ([px, py], [ax, ay], [bx, by]) => {
+  const dx = bx - ax, dy = by - ay;
+  const l2 = dx * dx + dy * dy;
+  const t = l2 === 0 ? 0 : Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / l2));
+  return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+};
+const toLine = (p, ps) => (ps.length === 1 ? Math.hypot(p[0] - ps[0][0], p[1] - ps[0][1]) : Math.min(...ps.slice(1).map((q, k) => toSegment(p, ps[k], q))));
+// Spec 003 FR-24, spec 005 Definitions: Medium hits within 12 px of the ink, so a line within 12 + width / 2.
+const mediumCut = (width) => 12 + width / 2;
+
+describe("ERASER_CONTROL and STROKE_ERASER_CONTROL (005 FR-25)", () => {
+  it("are the centres of the 14th and 15th 40 px toolbar controls at the 8 px inset", () => {
+    expect(ERASER_CONTROL).toEqual({ x: 8 + 13 * 40 + 20, y: 28 });
+    expect(STROKE_ERASER_CONTROL).toEqual({ x: 8 + 14 * 40 + 20, y: 28 });
+  });
+});
+
+describe("serpentineStrokeMessages (005 NFR-1, NFR-2)", () => {
+  const parsed = (i) => serpentineStrokeMessages(i).map((m) => JSON.parse(m));
+  const pairs = (i) => pairsOf(pointsOf(serpentineStrokeMessages(i)));
+
+  it("is one start with the first point, points messages of at most 10 points, one end, 500 points", () => {
+    for (const i of [0, 1, 2, 7, 499]) {
+      const ms = parsed(i);
+      expect(ms.length).toBe(52);
+      expect(Object.keys(ms[0]).sort()).toEqual(["color", "points", "type", "width"]);
+      expect(ms[0]).toMatchObject({ type: "start", color: i % 10, width: [2, 4, 8][i % 3] });
+      expect(ms[0].points.length).toBe(2);
+      expect(ms.at(-1)).toEqual({ type: "end" });
+      for (const m of ms.slice(1, -1)) {
+        expect(Object.keys(m).sort()).toEqual(["points", "type"]);
+        expect(m.points.length % 2).toBe(0);
+        expect(m.points.length).toBeGreaterThan(0);
+        expect(m.points.length).toBeLessThanOrEqual(20);
+      }
+      expect(pairs(i).length).toBe(500);
+    }
+  });
+
+  it("keeps every message within 1024 bytes and every point one-decimal, distinct from the previous, inside its 48 x 32 cell", () => {
+    const bad = [];
+    for (let i = 0; i < 500 && bad.length === 0; i++) {
+      for (const m of serpentineStrokeMessages(i)) if (new TextEncoder().encode(m).length > 1024) bad.push(`stroke ${i}: a message over 1024 bytes`);
+      const c = gridCenter(i);
+      const ps = pairs(i);
+      ps.forEach(([x, y], j) => {
+        if (Math.round(x * 10) / 10 !== x || Math.round(y * 10) / 10 !== y) bad.push(`stroke ${i} point ${j}: not one decimal`);
+        if (x < c.x - 24 || x > c.x + 24 || y < c.y - 16 || y > c.y + 16) bad.push(`stroke ${i} point ${j}: outside its cell`);
+        if (j > 0 && x === ps[j - 1][0] && y === ps[j - 1][1]) bad.push(`stroke ${i} point ${j}: repeated`);
+      });
+    }
+    expect(bad).toEqual([]);
+  });
+
+  it("is five horizontal passes 44 px long at y - 8, - 4, 0, 4, 8 joined by half-circles of radius 2: about 245 px of line", () => {
+    for (const i of [0, 1, 2, 260]) {
+      const c = gridCenter(i);
+      const ps = pairs(i);
+      for (const dy of [-8, -4, 0, 4, 8]) {
+        const pass = ps.filter(([, y]) => Math.abs(y - (c.y + dy)) < 0.06);
+        const xs = pass.map(([x]) => x);
+        expect(Math.min(...xs)).toBeLessThanOrEqual(c.x - 21.5);
+        expect(Math.max(...xs)).toBeGreaterThanOrEqual(c.x + 21.5);
+      }
+      expect(Math.min(...ps.map(([x]) => x))).toBeGreaterThanOrEqual(c.x - 24.05);
+      expect(Math.max(...ps.map(([x]) => x))).toBeLessThanOrEqual(c.x + 24.05);
+      const length = lineLengthOf(ps.flat());
+      expect(length).toBeGreaterThan(240);
+      expect(length).toBeLessThan(250);
+    }
+  });
+
+  it("for every width, a Medium press at the centre is within cutting distance of its line, leaves at least 6 runs farther than it (2 pieces or more) and is farther than cutting distance from every other stroke", () => {
+    const lines = Array.from({ length: 500 }, (_, i) => pairs(i));
+    const bad = [];
+    let nearest = Infinity;
+    for (let i = 0; i < 500 && bad.length === 0; i++) {
+      const c = gridCenter(i);
+      const p = [c.x, c.y];
+      const cut = mediumCut([2, 4, 8][i % 3]);
+      if (toLine(p, lines[i]) > cut) bad.push(`stroke ${i}: its line is beyond cutting distance`);
+      let runs = 0;
+      lines[i].forEach((q, j) => {
+        const far = Math.hypot(q[0] - c.x, q[1] - c.y) > cut;
+        const wasFar = j > 0 && Math.hypot(lines[i][j - 1][0] - c.x, lines[i][j - 1][1] - c.y) > cut;
+        if (far && !wasFar) runs++;
+      });
+      if (runs < 6) bad.push(`stroke ${i}: ${runs} runs of its line beyond cutting distance, expected at least 6`);
+      const col = i % 25, row = Math.floor(i / 25);
+      for (let r = row - 1; r <= row + 1; r++) {
+        for (let k = col - 1; k <= col + 1; k++) {
+          const j = r * 25 + k;
+          if (r < 0 || r >= 20 || k < 0 || k >= 25 || j === i) continue;
+          const d = toLine(p, lines[j]);
+          nearest = Math.min(nearest, d);
+          if (d <= mediumCut([2, 4, 8][j % 3])) bad.push(`stroke ${i}: stroke ${j}'s line is ${d.toFixed(1)} px from the centre`);
+        }
+      }
+    }
+    expect(bad).toEqual([]);
+    expect(nearest).toBeGreaterThan(16);
+  });
+
+  it("uses the colors 0..9 and the widths 2, 4, 8 in turn, the same for the same stroke and different between strokes", () => {
+    const starts = Array.from({ length: 500 }, (_, i) => parsed(i)[0]);
+    expect([...new Set(starts.map((m) => m.color))].sort((x, y) => x - y)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    expect(starts.slice(0, 6).map((m) => m.width)).toEqual([2, 4, 8, 2, 4, 8]);
+    expect(serpentineStrokeMessages(5)).toEqual(serpentineStrokeMessages(5));
+    expect(serpentineStrokeMessages(5)).not.toEqual(serpentineStrokeMessages(6));
+  });
+});
+
+describe("lineLengthOf (005 FR-31, plan D3, D14)", () => {
+  it("adds sqrt(dx * dx + dy * dy) segment by segment from 0", () => {
+    expect(lineLengthOf([])).toBe(0);
+    expect(lineLengthOf([5, 5])).toBe(0);
+    expect(lineLengthOf([0, 0, 3, 4])).toBe(5);
+    expect(lineLengthOf([0, 0, 3, 4, 3, 4, 3, 0])).toBe(9);
+    expect(lineLengthOf([0, 0, 0.1, 0.2])).toBe(Math.sqrt(0.1 * 0.1 + 0.2 * 0.2));
+  });
+  it("keeps every seeded stroke within 10,000 px: spec 002's shape, the spiral grid, the serpentine grid", () => {
+    let longest = 0;
+    for (let i = 0; i < 500; i++) {
+      for (const messages of [strokeMessages(i, 500), gridStrokeMessages(i), serpentineStrokeMessages(i)]) {
+        longest = Math.max(longest, lineLengthOf(pointsOf(messages)));
+      }
+    }
+    expect(longest).toBeLessThanOrEqual(10_000);
+    expect(longest).toBeGreaterThan(1000); // spec 002's shape is the long one
+  });
+});
+
+describe("worstCaseRemovals (005 FR-23, worst case)", () => {
+  const BASE64URL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  // The erased stretches of a "<s>:<d>" entry (plan Protocol).
+  const stretches = (entry) => {
+    const [s, d] = entry.split(":");
+    const out = [];
+    [...d].forEach((ch, k) => {
+      for (let b = 0; b < 6; b++) if (BASE64URL.indexOf(ch) & (32 >> b)) out.push(Number(s) + 6 * k + b);
+    });
+    return out;
+  };
+  const ids = Array.from({ length: 500 }, (_, i) => i);
+
+  it("removes every odd stretch of each stroke, leaving 500 pieces, as one canonical entry of 169 characters", () => {
+    const entry = `1:${"q".repeat(166)}o`;
+    expect(entry.length).toBe(169);
+    expect(stretches(entry)).toEqual(Array.from({ length: 500 }, (_, k) => 2 * k + 1));
+    for (const m of worstCaseRemovals(ids)) for (const p of JSON.parse(m).parts) expect(p).toBe(entry);
+  });
+  it("names every identity once, in order, 5 per erase message, each within 1024 bytes", () => {
+    const ms = worstCaseRemovals(ids);
+    expect(ms.length).toBe(100);
+    for (const m of ms) {
+      expect(new TextEncoder().encode(m).length).toBeLessThanOrEqual(1024);
+      const parsed = JSON.parse(m);
+      expect(Object.keys(parsed).sort()).toEqual(["parts", "strokes", "type"]);
+      expect(parsed.type).toBe("erase");
+      expect(parsed.strokes.length).toBe(5);
+      expect(parsed.parts.length).toBe(5);
+    }
+    expect(ms.flatMap((m) => JSON.parse(m).strokes)).toEqual(ids);
+    expect(worstCaseRemovals([7, 3, 9]).map((m) => JSON.parse(m).strokes)).toEqual([[7, 3, 9]]);
   });
 });

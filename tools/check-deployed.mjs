@@ -10,10 +10,23 @@
 // Spec 003 (003 plan D10): the server's erase FRs in fresh rooms, printed `003 FR-x`.
 // Spec 004 (004 plan D11): keyed joins `?tab=&conn=&seen=` in fresh rooms, printed `004 FR-x`.
 // Spec 005 (005 plan D11): every join states the server's version as v: `--version <v>` (the deploy
-// workflow), else learned from the server's answer to a join stating another (local runs). Every
-// erase carries parts, "" for a whole stroke (005 FR-22).
-//   node tools/check-deployed.mjs http://localhost:8787 [--version <v>]
+// workflow; the first line then waits up to 60 s for the server to state it, the rollout), else
+// learned from the server's answer to a join stating another (local runs). Every erase carries
+// parts, "" for a whole stroke (005 FR-22). Then `005 FR-x` lines: partial removals, the line
+// length cap, versions, and the page (005 plan D8, D9, Algorithm: Deploy run):
+//   node tools/check-deployed.mjs <base URL> [--version <v>] [--previous <answer>] [--profile <dir>]
+//     --previous: what --previous-of printed before the upload: a version (FR-35 checked), none
+//       (FR-35 skipped: spec 004's build had no version check) or unknown (<reason>) (FR-35 FAILs,
+//       plan Q1 (a)). --profile: the Chrome profile --browser-before loaded the page in (FR-34).
+//   node tools/check-deployed.mjs --previous-of <base URL>
+//     The previous deploy, before the upload (D8): prints its version, none (HTTP 400: no version
+//     check) or unknown (<reason>), and always exits 0 (Q1 (a): it never stops a deploy).
+//   node tools/check-deployed.mjs --browser-before <profile dir> <base URL>
+//     Loads a board link in Chrome with that profile before the upload (D9); a failed load is
+//     recorded in the profile folder and reported by the checks after the upload. Always exits 0.
 import { randomBytes } from "node:crypto";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { join as joinPath } from "node:path";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isDeepStrictEqual } from "node:util";
@@ -76,10 +89,13 @@ async function join(url) {
   if (welcome.type !== "welcome") throw new Error(`expected welcome, got ${JSON.stringify(welcome)}`);
   c.color = welcome.color;
   c.life = welcome.life; // spec 004: keyed joins only
+  c.version = welcome.version; // spec 005 FR-36
   return c;
 }
 
 let failed = false;
+// A check that can't run, with its reason; never a failure (005 FR-35 for none, D8).
+const skip = (fr, why) => console.log(`SKIP ${fr}: ${why}`);
 async function check(fr, fn) {
   try {
     const detail = await fn();
@@ -105,12 +121,45 @@ async function learnVersion(roomUrl) {
   return m.version;
 }
 
-async function main(base, version) {
+const wsRoomUrl = (base) => {
   const ws = new URL(base);
   ws.protocol = ws.protocol === "https:" ? "wss:" : "ws:";
-  const roomUrl = (id) => new URL(`/ws/${id}`, ws).href;
+  return (id) => new URL(`/ws/${id}`, ws).href;
+};
+
+const ROLLOUT_MS = 60_000; // 005 plan Algorithm: Deploy run
+const ROLLOUT_IN_A_ROW = 3;
+
+async function main(base, { version, previous, profile }) {
+  const roomUrl = wsRoomUrl(base);
   VERSION = version ?? (await learnVersion(roomUrl));
   console.log(`version ${VERSION}${version ? "" : " (learned from the server)"}`);
+
+  // Spec 005: the server admits a join stating VERSION and states it in the welcome (FR-36). With
+  // --version, a deploy may still be rolling out: waits up to 60 s for 3 such welcomes in a row.
+  await check("005 rollout", async () => {
+    const t0 = performance.now();
+    let row = 0, last = "nothing";
+    for (;;) {
+      let m = null;
+      try {
+        const c = await connect(roomUrl(newRoomId()));
+        await c.until(() => c.got.length > 0 || c.closed, "welcome or outdated");
+        c.ws.close(1000);
+        m = c.got[0];
+        last = m ? show(m) : "a closed socket";
+      } catch (e) {
+        last = e.message; // e.g. a server without the version check refusing the join (HTTP 400)
+      }
+      row = m?.type === "welcome" && m.version === VERSION ? row + 1 : 0;
+      if (row === ROLLOUT_IN_A_ROW) break;
+      assert(version !== undefined || row > 0, `a join stating the learned version ${VERSION} got ${last}`);
+      assert(performance.now() - t0 < ROLLOUT_MS, `no ${ROLLOUT_IN_A_ROW} welcomes stating ${VERSION} in a row within ${ROLLOUT_MS / 1000} s; the last join got ${last}`);
+      if (row === 0) await sleep(2000);
+    }
+    return `${ROLLOUT_IN_A_ROW} joins in a row stating ${VERSION} were admitted, each welcome stating it, ${((performance.now() - t0) / 1000).toFixed(1)} s after the first`;
+  });
+
   const id = newRoomId();
   const url = roomUrl(id);
   console.log(`check-deployed ${url}`);
@@ -248,6 +297,9 @@ async function main(base, version) {
   await strokes(roomUrl(newRoomId()));
   await erases(roomUrl);
   await reconnects(roomUrl);
+  await partial(roomUrl);
+  await versions(roomUrl, previous);
+  await page(base, profile);
 }
 
 const start = (color, width, x, y) => ({ type: "start", color, width, points: [x, y] });
@@ -836,6 +888,441 @@ async function reconnects(roomUrl) {
   });
 }
 
+// Spec 005 plan Protocol: the canonical "<s>:<d>" entry of non-empty runs [i0, j0, i1, j1, ...] of
+// cut marks (as server/src/logic.ts encodeRuns).
+const BASE64URL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+function entry(runs) {
+  const s = runs[0];
+  const chars = new Array(Math.floor((runs.at(-1) - 1 - s) / 6) + 1).fill(0);
+  for (let k = 0; k + 1 < runs.length; k += 2) for (let i = runs[k]; i < runs[k + 1]; i++) chars[Math.floor((i - s) / 6)] |= 32 >> (i - s) % 6;
+  return `${s}:${chars.map((c) => BASE64URL[c]).join("")}`;
+}
+const cut = (strokes, parts) => ({ type: "erase", strokes, parts });
+
+// Spec 005 (plan D1, D7, Testing): partial removals and the line length cap in fresh rooms;
+// each check waits for every intended receiver and starts with empty inboxes.
+async function partial(roomUrl) {
+  const room = () => roomUrl(newRoomId());
+  const drain = (ps) => ps.forEach((p) => (p.got.length = 0));
+  const expectGot = async (pairs) => {
+    for (const [p, want] of pairs) await p.until(() => p.got.length >= want.length, `${want.length} messages at color ${p.color}`);
+    await sleep(QUIET_MS);
+    for (const [p, want] of pairs) assert(isDeepStrictEqual(p.got, want), `color ${p.color} got ${show(p.got)}`);
+  };
+  const closeAll = async (ps) => {
+    for (const p of ps) p.ws.close(1000);
+    await Promise.all(ps.map((p) => p.until(() => p.closed, "close")));
+  };
+  const open = (p) => !p.closed && p.ws.readyState === WebSocket.OPEN;
+  // A finished straight stroke from (x, y) to (x + 200, y), drawn by [p], numbered [n]; [others] get it.
+  const line = async (p, n, x, y, others) => {
+    p.send(start(1, 4, x, y));
+    p.send(points(x + 200, y));
+    p.send({ type: "end" });
+    await p.until(() => p.got.some((m) => m.type === "accepted" && m.stroke === n), `accepted ${n}`);
+    for (const o of others) await o.until(() => o.got.some((m) => m.type === "end" && m.stroke === n), `end ${n}`);
+  };
+  const board = (n, x, y) => [{ type: "start", stroke: n, color: 1, width: 4, points: [x, y, x + 200, y] }, { type: "end", stroke: n }];
+  console.log(`check-deployed 005 ${roomUrl("")} (fresh rooms)`);
+
+  await check("005 FR-8", async () => {
+    const url = room();
+    const a = await join(url);
+    const b = await join(url);
+    await line(a, 0, 100, 100, [b]);
+    drain([a, b]);
+    const middle = cut([0], [entry([400, 600])]);
+    b.send(middle);
+    await expectGot([[a, [middle]], [b, []]]);
+    const c = await join(url);
+    await expectGot([[c, [...board(0, 100, 100), middle]]]);
+    drain([a, b, c]);
+    const near = cut([0], [entry([100, 200])]);
+    b.send(near);
+    await expectGot([[a, [near]], [c, [near]], [b, []]]);
+    const d = await join(url);
+    const both = entry([100, 200, 400, 600]);
+    await expectGot([[d, [...board(0, 100, 100), cut([0], [both])]]]);
+    await closeAll([a, b, c, d]);
+    return `two removals of parts of a finished stroke reached the other tabs as sent, nothing back to the eraser; later joiners got the stroke with what was erased so far (${middle.parts[0]}, then ${both})`;
+  });
+
+  await check("005 FR-12", async () => {
+    const url = room();
+    const a = await join(url);
+    const b = await join(url);
+    a.send(start(2, 2, 10, 10)); // stroke 0: one point, line length 0
+    a.send({ type: "end" });
+    await a.until(() => a.got.some((m) => m.type === "accepted" && m.stroke === 0), "accepted 0");
+    await b.until(() => b.got.some((m) => m.type === "end" && m.stroke === 0), "end 0");
+    await line(a, 1, 0, 200, [b]);
+    b.send(start(3, 2, 50, 300)); // stroke 2, in progress
+    await b.until(() => b.got.some((m) => m.type === "accepted" && m.stroke === 2), "accepted 2");
+    await a.until(() => a.got.some((m) => m.type === "start" && m.stroke === 2), "start 2");
+    drain([a, b]);
+    // A part of the one-point stroke, a part of zero length (no bit), a stroke never given, one in
+    // progress, a part beyond the last cut mark, and one good removal.
+    b.send(cut([0, 1, 99, 2, 1, 1], ["0:g", "0:A", "0:g", "0:g", "999:_", "500:g"]));
+    const good = cut([1], ["500:g"]);
+    await expectGot([[a, [good]], [b, []]]);
+    assert(open(b), "the eraser's connection was closed");
+    const c = await join(url);
+    await expectGot([
+      [
+        c,
+        [
+          { type: "start", stroke: 0, color: 2, width: 2, points: [10, 10] },
+          { type: "end", stroke: 0 },
+          ...board(1, 0, 200),
+          good,
+          { type: "start", stroke: 2, color: 3, width: 2, points: [50, 300] },
+        ],
+      ],
+    ]);
+    await closeAll([a, b, c]);
+    return "of 6 removals in one message (a part of a one-point stroke, a part of zero length, a stroke never given, one in progress, a part beyond the last cut mark, one good) only the good one was applied and forwarded; nothing back, the eraser open, a joiner got the same board";
+  });
+
+  await check("005 FR-19", async () => {
+    const url = room();
+    const a = await join(url);
+    const b = await join(url);
+    await line(a, 0, 10, 10, [b]);
+    const fillers = [];
+    for (let k = 0; k < 8; k++) fillers.push(await join(url));
+    const ps = [a, b, ...fillers];
+    await Promise.all(
+      fillers.map(async (f, k) => {
+        f.mine = 0;
+        for (let i = 1 + k; i < 500; i += 8, f.mine++) {
+          f.send(start(k, 2, 10, 20 + k));
+          await sleep(50);
+          f.send({ type: "end" });
+          await sleep(50);
+        }
+      }),
+    );
+    for (const f of fillers) {
+      await f.until(() => f.got.filter((m) => m.type === "accepted").length === f.mine || f.closed, "the fillers' accepted");
+      assert(!f.closed && !f.got.some((m) => m.type === "refused"), `filler color ${f.color} closed or refused`);
+    }
+    await sleep(QUIET_MS); // the fillers' last forwarded messages arrive everywhere
+    // [eraser] cuts a part of [n], a start is refused; [finisher] erases the rest, a start is accepted as [next].
+    const round = async (n, eraser, finisher, next) => {
+      drain(ps);
+      const part = cut([n], [entry([0, 1])]);
+      eraser.send(part);
+      await expectGot(ps.map((p) => [p, p === eraser ? [] : [part]]));
+      drain(ps);
+      a.send(start(1, 4, 5, 5));
+      await expectGot(ps.map((p) => [p, p === a ? [{ type: "refused" }] : []]));
+      drain(ps);
+      const rest = cut([n], [entry([1, 1000])]);
+      finisher.send(rest);
+      await expectGot(ps.map((p) => [p, p === finisher ? [] : [rest]]));
+      drain(ps);
+      a.send(start(1, 4, 30, 30));
+      a.send(points(230, 30));
+      a.send({ type: "end" });
+      const drawn = [{ type: "start", stroke: next, color: 1, width: 4, points: [30, 30] }, { type: "points", stroke: next, points: [230, 30] }, { type: "end", stroke: next }];
+      await expectGot(ps.map((p) => [p, p === a ? [{ type: "accepted", stroke: next }] : drawn]));
+    };
+    await round(0, a, a, 500); // the same tab erases the rest
+    await round(500, a, b, 501); // another tab erases the rest
+    assert(ps.every(open), "a connection was closed");
+    await closeAll(ps);
+    return "in a room of 500 strokes, a cut stroke still counted (a start refused); erasing the rest of it, by the same tab and then by another, freed its place (the next start accepted as 500, then 501)";
+  });
+
+  await check("005 FR-22", async () => {
+    const url = room();
+    const a = await join(url);
+    const b = await join(url);
+    await line(a, 0, 100, 400, [b]);
+    drain([a, b]);
+    const bad = [
+      '{"type":"erase","strokes":[0],"parts":["0:g",""]}', // parts not parallel
+      '{"type":"erase","strokes":[0,0],"parts":["0:g"]}',
+      '{"type":"erase","strokes":[0],"parts":[0]}',
+      '{"type":"erase","strokes":[0],"parts":"0:g"}',
+      '{"type":"erase","strokes":[0],"parts":["01:g"]}', // leading zero
+      '{"type":"erase","strokes":[0],"parts":["1000:g"]}',
+      '{"type":"erase","strokes":[0],"parts":["g"]}', // no colon
+      '{"type":"erase","strokes":[0],"parts":["0:"]}',
+      '{"type":"erase","strokes":[0],"parts":["0:g!"]}',
+      `{"type":"erase","strokes":[0],"parts":["0:${"g".repeat(168)}"]}`, // 170 characters
+      '{"type":"erase","strokes":[0,0],"parts":["0:g","01:g"]}', // one bad entry
+    ];
+    for (const m of bad) b.send(m);
+    await sleep(QUIET_MS);
+    assert(isDeepStrictEqual(a.got, []), `the other got ${show(a.got)}`);
+    assert(isDeepStrictEqual(b.got, []), `the sender got ${show(b.got)}`);
+    assert(open(b), "the sender's connection was closed");
+    const repeated = cut([0, 0], ["0:g", "1:g"]);
+    b.send(repeated);
+    await expectGot([[a, [repeated]], [b, []]]);
+    const c = await join(url);
+    await expectGot([[c, [...board(0, 100, 400), cut([0], ["0:w"])]]]);
+    await closeAll([a, b, c]);
+    return `${bad.length} malformed erase messages (parts not parallel or not strings, entries with a leading zero, 1000, no colon, nothing, a bad character, 170 characters, one bad entry among good) were discarded, nothing back, sender open; one naming a stroke twice applied both removals (a joiner got 0:w)`;
+  });
+
+  await check("005 FR-28", async () => {
+    const url = room();
+    const a = await join(url);
+    const b = await join(url);
+    for (const n of [0, 1, 2]) await line(a, n, 100, 500 + 20 * n, [b]);
+    drain([a, b]);
+    const sends = [cut([0], ["0:g"]), cut([0], [""]), cut([1], [""]), cut([1], ["0:g"]), cut([2, 2], ["0:g", ""])];
+    for (const m of sends) b.send(m);
+    await expectGot([[a, [sends[0], sends[1], sends[2], sends[4]]], [b, []]]);
+    const c = await join(url);
+    await expectGot([[c, []]]);
+    await closeAll([a, b, c]);
+    return "a whole removal after a part (stroke 0), a part after a whole removal (stroke 1, ignored, not forwarded) and a part with a whole in one message (stroke 2) left no stroke: a joiner got an empty board";
+  });
+
+  await check("005 FR-31", async () => {
+    const url = room();
+    const a = await join(url);
+    const b = await join(url);
+    a.send(start(4, 2, 0, 0));
+    a.send(points(5000, 0, 10000, 0)); // the line exactly 10,000 px long: accepted
+    a.send(points(10000, 0.1)); // 10,000.1 px: discarded
+    a.send({ type: "end" });
+    const want = [{ type: "start", stroke: 0, color: 4, width: 2, points: [0, 0] }, { type: "points", stroke: 0, points: [5000, 0, 10000, 0] }, { type: "end", stroke: 0 }];
+    await expectGot([[a, [{ type: "accepted", stroke: 0 }]], [b, want]]);
+    assert(open(a), "the sender's connection was closed");
+    const c = await join(url);
+    await expectGot([[c, [{ type: "start", stroke: 0, color: 4, width: 2, points: [0, 0, 5000, 0, 10000, 0] }, { type: "end", stroke: 0 }]]]);
+    await closeAll([a, b, c]);
+    return "a stroke reaching exactly 10,000 px was accepted; the points message taking it to 10,000.1 px was discarded, reached no other tab, nothing back, the sender open, its end forwarded";
+  });
+}
+
+// Spec 005 FR-32 and FR-35 (plan D7, D8, Q1 (a)).
+async function versions(roomUrl, previous) {
+  const earlier = "check-deployed-earlier"; // a version no deploy has (run ids are digits)
+  // A join that must be refused for its version: exactly outdated stating VERSION, then closed.
+  const outdated = async (url, v) => {
+    const c = await connect(url, v);
+    await c.until(() => c.closed, "the socket to be closed");
+    assert(isDeepStrictEqual(c.got, [{ type: "outdated", version: VERSION }]), `a join stating ${v} got ${show(c.got)}`);
+  };
+  const spec004 = (url) => `${url}?tab=${newRoomId()}&conn=0&seen=0`; // spec 004's keyed join: no v
+
+  await check("005 FR-32", async () => {
+    const url = roomUrl(newRoomId());
+    const ps = [await join(url)];
+    ps[0].send(start(5, 4, 60, 60));
+    ps[0].send({ type: "end" });
+    await ps[0].until(() => ps[0].got.some((m) => m.type === "accepted"), "accepted");
+    ps[0].got.length = 0;
+    await outdated(url, earlier);
+    const status004 = await upgradeStatus(spec004(url));
+    assert(status004 === 400, `a join made as a spec 004 tab got HTTP ${status004}`);
+    for (let i = 1; i < 10; i++) ps.push(await join(url));
+    const colors = ps.map((p) => p.color);
+    assert(isDeepStrictEqual(colors, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]), `the tabs admitted after the refusals got colors ${show(colors)}`);
+    await sleep(QUIET_MS);
+    ps.forEach((p) => (p.got.length = 0));
+    await outdated(url, earlier); // the room full: still refused for its version, not full
+    const full004 = await upgradeStatus(spec004(url));
+    assert(full004 === 400, `with the room full, a join made as a spec 004 tab got HTTP ${full004}`);
+    const eleventh = await connect(url);
+    await eleventh.until(() => eleventh.closed, "the 11th socket to be closed");
+    assert(isDeepStrictEqual(eleventh.got, [{ type: "full" }]), `an 11th join stating ${VERSION} got ${show(eleventh.got)}`);
+    await sleep(QUIET_MS);
+    for (const p of ps) assert(p.got.length === 0, `color ${p.color} got ${show(p.got)}`);
+    for (const p of ps) p.ws.close(1000);
+    return `joins stating ${earlier} got exactly outdated stating ${VERSION} and were closed, joins made as a spec 004 tab got HTTP 400, with the room empty but for one tab with a stroke and with it full; nothing of the room reached them and they took no place (the next 9 joins stating ${VERSION} got colors 1 to 9, an 11th got full); nobody in the room got anything`;
+  });
+
+  if (previous === undefined) return skip("005 FR-35", "no --previous given (a local run)");
+  if (previous === "none") return skip("005 FR-35", "the previous deploy had no version check (it answered the probe with HTTP 400: spec 004's build); FR-32's line covers a join made as a spec 004 tab");
+  await check("005 FR-35", async () => {
+    assert(isVersion(previous), `previous deploy ${previous.startsWith("unknown") ? previous : `unknown (the probe printed ${show(previous)})`}`);
+    assert(previous !== VERSION, `the deployed version ${VERSION} is the previous deploy's`);
+    const url = roomUrl(newRoomId());
+    await outdated(url, previous);
+    const c = await join(url);
+    assert(c.version === VERSION, `the welcome stated ${show(c.version)}`);
+    c.ws.close(1000);
+    return `the deployed version ${VERSION} differs from the previous deploy's ${previous}; a join stating ${previous} got outdated stating ${VERSION} and was closed; a join stating ${VERSION} was admitted`;
+  });
+}
+
+// Spec 005 FR-34 (plan D9): the page at the base address runs the deployed version.
+async function page(base, profile) {
+  const at = (path) => new URL(path, base).href;
+  await check("005 FR-34 headers", async () => {
+    const paths = ["/", `/${newRoomId()}`, "/flutter_bootstrap.js", "/main.dart.js"];
+    const seen = [];
+    for (const p of paths) {
+      const res = await fetch(at(p), { signal: AbortSignal.timeout(TIMEOUT_MS) });
+      await res.body?.cancel();
+      const cc = res.headers.get("cache-control") ?? "";
+      seen.push(`${p === paths[1] ? "/<board>" : p} ${res.status} "${cc}"`);
+      assert(res.status === 200 && revalidates(cc), `${seen.at(-1)} does not force revalidation`);
+    }
+    return `every response forces revalidation: ${seen.join(", ")}`;
+  });
+  await check("005 FR-34 fresh profile", async () => {
+    const r = await loadAdmitted(null, roomLink(base));
+    return `a board link opened in a fresh Chrome profile was admitted (Connected ${r.ms} ms after the navigation)`;
+  });
+  if (profile === undefined) return skip("005 FR-34 warm profile", "no --profile given (a local run)");
+  await check("005 FR-34 warm profile", async () => {
+    let before;
+    try {
+      before = JSON.parse(await readFile(joinPath(profile, BEFORE_RECORD), "utf8"));
+    } catch (e) {
+      throw new Error(`no record of a load before the upload in ${profile} (${e.code ?? e.message})`);
+    }
+    assert(before.ok, `the live page could not be loaded before the upload (${before.reason}), so a reload across the deploy was not checked`);
+    const r = await loadAdmitted(profile, before.url);
+    return `the Chrome profile that loaded ${before.url} before the upload loaded it again and was admitted (Connected ${r.ms} ms after the navigation)`;
+  });
+}
+
+// Cache-Control that makes a browser revalidate before reusing a cached copy.
+const revalidates = (cc) => /\bno-(cache|store)\b/i.test(cc) || (/\bmax-age=0\b/i.test(cc) && /\bmust-revalidate\b/i.test(cc));
+
+const roomLink = (base) => `${base.replace(/\/$/, "")}/${newRoomId()}?measure`;
+const BEFORE_RECORD = "check-deployed-before.json";
+const PAGE_MS = 30_000;
+
+// Loads [url] in the installed Chrome (playwright-core; a persistent profile in [dir], or a fresh
+// one) and waits for the app's `?measure` line `tandem:status <t> connected`.
+async function loadAdmitted(dir, url) {
+  const { chromium } = await import("playwright-core");
+  const options = { channel: "chrome", headless: false };
+  const browser = dir === null ? await chromium.launch(options) : null;
+  const context = dir === null ? await browser.newContext() : await chromium.launchPersistentContext(dir, options);
+  try {
+    const page = context.pages()[0] ?? (await context.newPage());
+    const statuses = [];
+    page.on("console", (m) => {
+      const [kind, , name] = m.text().split(" ");
+      if (kind === "tandem:status") statuses.push(name);
+    });
+    const t0 = Date.now();
+    const res = await page.goto(url, { timeout: PAGE_MS });
+    assert(res?.ok(), `${url} answered HTTP ${res?.status() ?? "nothing"}`);
+    for (const end = t0 + PAGE_MS; !statuses.includes("connected"); await sleep(100)) {
+      assert(Date.now() < end, `${url} did not show Connected within ${PAGE_MS / 1000} s (statuses ${show(statuses)})`);
+    }
+    return { ms: Date.now() - t0 };
+  } finally {
+    await context.close();
+    await browser?.close();
+  }
+}
+
+// --browser-before (D9, Q1 (a)): one load of a board link in the profile, before the upload. The
+// outcome goes to the profile folder; a failure is reported after the upload, never here.
+async function browserBefore(dir, base) {
+  const url = roomLink(base);
+  let record;
+  try {
+    await mkdir(dir, { recursive: true });
+    await rm(joinPath(dir, BEFORE_RECORD), { force: true });
+    const r = await loadAdmitted(dir, url);
+    record = { ok: true, url };
+    console.log(`loaded ${url} in the profile ${dir} before the upload (Connected ${r.ms} ms after the navigation)`);
+  } catch (e) {
+    record = { ok: false, url, reason: oneLine(e.message) };
+    console.log(`could not load ${url} before the upload (${record.reason}); recorded in ${dir}, reported by the checks after the upload`);
+  }
+  try {
+    await writeFile(joinPath(dir, BEFORE_RECORD), JSON.stringify(record));
+  } catch (e) {
+    console.log(`could not record the outcome in ${dir} (${oneLine(e.message)}); the checks after the upload will find no record`);
+  }
+}
+
+const isVersion = (v) => typeof v === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(v) && v !== "none";
+// A reason fit for one line of output and the workflow's environment file: the first line (a
+// Playwright error's call log dropped), without terminal colour codes, printable ASCII only.
+const oneLine = (s) =>
+  String(s)
+    .replace(/\x1b\[[0-9;]*m/g, "")
+    .split("\n")[0]
+    .replace(/[^\x20-\x7e]+/g, " ")
+    .trim()
+    .slice(0, 200);
+
+const PROBE_VERSION = "check-deployed-probe"; // a version no deploy has (run ids are digits)
+
+/** D8: what the previous deploy's answer to the probe says about it: its version (it sent
+ *  `outdated` stating one), `none` (HTTP 400: it has no version check, spec 004's build) or
+ *  `unknown (<reason>)` for anything else. [answer] is `{ status, message }` (the HTTP status of
+ *  the upgrade and, once upgraded, the first message, null if the socket closed first) or
+ *  `{ error }`. */
+export function classifyPrevious(answer) {
+  const unknown = (why) => `unknown (${oneLine(why)})`;
+  if (answer.error !== undefined) return unknown(answer.error);
+  if (answer.status === 400) return "none";
+  if (answer.status !== 101) return unknown(`HTTP ${answer.status}`);
+  if (answer.message === null) return unknown("the socket closed before any message");
+  let m;
+  try {
+    m = JSON.parse(answer.message);
+  } catch {
+    return unknown(`got ${answer.message.slice(0, 80)}`);
+  }
+  if (m?.type === "outdated" && isVersion(m.version) && m.version !== PROBE_VERSION) return m.version;
+  return unknown(`got ${answer.message.slice(0, 80)}`);
+}
+
+// One upgrade request stating PROBE_VERSION in a fresh room; reads the first WebSocket frame
+// (unmasked, from the server) when upgraded.
+function probe(base) {
+  const u = new URL(withV(wsRoomUrl(base)(newRoomId()), PROBE_VERSION));
+  const request = u.protocol === "wss:" ? httpsRequest : httpRequest;
+  u.protocol = u.protocol === "wss:" ? "https:" : "http:";
+  return new Promise((resolve) => {
+    const req = request(u, {
+      headers: { Connection: "Upgrade", Upgrade: "websocket", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": randomBytes(16).toString("base64") },
+      timeout: TIMEOUT_MS,
+    });
+    req.on("upgrade", (res, socket, head) => {
+      let buf = head;
+      const timer = setTimeout(() => done({ error: `no message within ${TIMEOUT_MS / 1000} s of the upgrade` }), TIMEOUT_MS);
+      const done = (answer) => {
+        clearTimeout(timer);
+        socket.destroy();
+        resolve(answer);
+      };
+      const frame = () => {
+        if (buf.length < 2) return;
+        const opcode = buf[0] & 0x0f;
+        let len = buf[1] & 0x7f, at = 2;
+        if (len === 126) [len, at] = buf.length < 4 ? [Infinity, 4] : [buf.readUInt16BE(2), 4];
+        else if (len === 127) return done({ error: "a first frame over 64 KB" });
+        if (buf.length < at + len) return;
+        if (opcode === 8) return done({ status: 101, message: null });
+        if (opcode !== 1) return done({ error: `a first frame of opcode ${opcode}` });
+        done({ status: 101, message: buf.subarray(at, at + len).toString("utf8") });
+      };
+      socket.on("data", (d) => {
+        buf = Buffer.concat([buf, d]);
+        frame();
+      });
+      socket.on("close", () => done({ status: 101, message: null }));
+      socket.on("error", (e) => done({ error: e.code ?? e.message }));
+      frame();
+    });
+    req.on("response", (res) => {
+      res.resume();
+      resolve({ status: res.statusCode });
+    });
+    req.on("timeout", () => req.destroy(new Error(`no answer within ${TIMEOUT_MS / 1000} s`)));
+    req.on("error", (e) => resolve({ error: e.code ?? e.message }));
+    req.end();
+  });
+}
+
 // The HTTP status of a WebSocket upgrade request to [wsUrl] (101 when upgraded; the socket is then dropped).
 function upgradeStatus(wsUrl) {
   const u = new URL(wsUrl);
@@ -861,11 +1348,43 @@ function upgradeStatus(wsUrl) {
 }
 
 const args = process.argv.slice(2);
-const versionAt = args.indexOf("--version");
-const version = versionAt >= 0 ? args.splice(versionAt, 2)[1] : undefined;
-if (args.length !== 1 || (versionAt >= 0 && !version)) {
-  console.error("usage: node tools/check-deployed.mjs <base URL> [--version <v>]");
+const usage = () => {
+  console.error(
+    "usage: node tools/check-deployed.mjs <base URL> [--version <v>] [--previous <answer>] [--profile <dir>]\n" +
+      "       node tools/check-deployed.mjs --previous-of <base URL>\n" +
+      "       node tools/check-deployed.mjs --browser-before <profile dir> <base URL>",
+  );
   process.exit(2);
+};
+if (args[0] === "--previous-of") {
+  // D8, Q1 (a): prints one line and always exits 0, whatever happens.
+  if (args.length !== 2) usage();
+  let line;
+  try {
+    line = classifyPrevious(await probe(args[1]));
+  } catch (e) {
+    line = `unknown (${oneLine(e.message)})`;
+  }
+  console.log(line);
+  process.exit(0);
 }
-await main(args[0], version);
+if (args[0] === "--browser-before") {
+  // D9, Q1 (a): always exits 0; the outcome is in the profile folder.
+  if (args.length !== 3) usage();
+  try {
+    await browserBefore(args[1], args[2]);
+  } catch (e) {
+    console.log(`--browser-before: ${oneLine(e.message)}`);
+  }
+  process.exit(0);
+}
+const options = {};
+for (const name of ["version", "previous", "profile"]) {
+  const at = args.indexOf(`--${name}`);
+  if (at < 0) continue;
+  if (at + 1 >= args.length) usage();
+  options[name] = args.splice(at, 2)[1];
+}
+if (args.length !== 1 || args[0].startsWith("--") || (options.version !== undefined && !isVersion(options.version))) usage();
+await main(args[0], options);
 process.exit(failed ? 1 : 0);

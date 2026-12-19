@@ -1,5 +1,9 @@
 # Manual deploy to Cloudflare from a GitHub-hosted runner (spec 001 plan, D21).
 # Run it from the Actions tab: "deploy" → Run workflow on main.
+# Spec 005 (plan D7 to D9, Algorithm: Deploy run): every run is a new version, <run_id>-<run_attempt>,
+# compiled into the web build and set on the Worker. Before the upload the run probes the previous
+# deploy and loads the live page in a kept Chrome profile; neither step can stop the upload (plan Q1
+# (a)): what they could not learn makes the checks after the upload FAIL, so the run ends red.
 name: deploy
 
 on: workflow_dispatch
@@ -36,11 +40,46 @@ jobs:
       - run: npm ci
       - run: flutter pub get --enforce-lockfile
 
-      - name: Build web app (engine files bundled, D18)
+      # Spec 005 D7: unique per run in the repository, raised by every rerun (FR-35).
+      - name: Version
         run: |
-          flutter build web --release --no-web-resources-cdn
+          echo "VERSION=${{ github.run_id }}-${{ github.run_attempt }}" >> "$GITHUB_ENV"
+          printf '### Version\n```\n%s\n```\n' "${{ github.run_id }}-${{ github.run_attempt }}" >> "$GITHUB_STEP_SUMMARY"
+
+      # Spec 005 D8: the live (previous) deploy's version, none (no version check: spec 004's build)
+      # or unknown (<reason>). Never stops the upload (Q1 (a)): the tool always exits 0, and any other
+      # outcome of this step is turned into an unknown here; continue-on-error covers the rest.
+      - name: Probe the previous deploy
+        continue-on-error: true
+        run: |
+          set +e
+          answer=$(node tools/check-deployed.mjs --previous-of "$ADDR" | head -n 1)
+          status=$?
+          set -e
+          if [ "$status" -ne 0 ] || [ -z "$answer" ]; then
+            answer="unknown (the probe exited $status and printed '$answer')"
+          fi
+          # One printable line only, so the environment file can't be given more than this variable.
+          answer=$(printf '%s' "$answer" | tr -cd '[:print:]' | cut -c1-300)
+          echo "PREVIOUS=$answer" >> "$GITHUB_ENV"
+          printf '### Previous deploy\n```\n%s\n```\n' "$answer" >> "$GITHUB_STEP_SUMMARY"
+
+      # Spec 005 D9: the live page loaded once in a kept Chrome profile, reloaded after the upload.
+      # Never stops the upload (Q1 (a)): a failed load is recorded in the profile folder and FAILs the
+      # warm-profile line after the upload; the tool always exits 0, and continue-on-error covers the rest.
+      - name: Load the live page before the upload
+        continue-on-error: true
+        run: xvfb-run node tools/check-deployed.mjs --browser-before "$RUNNER_TEMP/profile" "$ADDR" || true
+
+      - name: Build web app (engine files bundled, D18; the version compiled in, spec 005 D7)
+        run: |
+          flutter build web --release --no-web-resources-cdn --dart-define=TANDEM_VERSION="$VERSION"
           if ! grep -qF '"useLocalCanvasKit":true' build/web/flutter_bootstrap.js; then
             echo '::error::build/web/flutter_bootstrap.js lacks "useLocalCanvasKit":true'
+            exit 1
+          fi
+          if ! grep -qF "\"$VERSION\"" build/web/main.dart.js; then
+            echo "::error::build/web/main.dart.js lacks the version \"$VERSION\""
             exit 1
           fi
 
@@ -49,7 +88,7 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
-          npx wrangler deploy | tee deploy.log
+          npx wrangler deploy --var "VERSION:$VERSION" | tee deploy.log
           if ! grep -q 'Current Version ID' deploy.log; then
             echo '::error::wrangler printed no version ID'
             exit 1
@@ -77,10 +116,14 @@ jobs:
       - name: Wait for the public address
         run: curl --fail --silent --show-error --output /dev/null --retry 10 --retry-delay 3 --retry-all-errors "$ADDR/"
 
+      # Spec 005: the joins state $VERSION (waiting up to 60 s for the rollout); FR-35 from the probe
+      # (a version: checked; none: skipped, saying why; unknown: FAIL); FR-34 with the warm profile
+      # and a fresh one (headed Chrome, as measure.yml). Every line runs; any FAIL ends the run red.
       - name: Deployed checks
         run: |
           set +e
-          node tools/check-deployed.mjs "$ADDR" 2>&1 | tee check.log
+          xvfb-run node tools/check-deployed.mjs "$ADDR" --version "$VERSION" \
+            --previous "${PREVIOUS:-unknown (the probe step recorded nothing)}" --profile "$RUNNER_TEMP/profile" 2>&1 | tee check.log
           status=$?
           set -e
           printf '### check-deployed\n```\n%s\n```\n' "$(cat check.log)" >> "$GITHUB_STEP_SUMMARY"
