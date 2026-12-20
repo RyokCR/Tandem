@@ -1,5 +1,6 @@
 # Manual NFR-1/NFR-2 measurement on the public address from a GitHub-hosted runner (spec 001 plan, D20).
-# Run it from the Actions tab after a green "deploy" run: "measure" → Run workflow on main.
+# Started only by hand from the Actions tab after a green "deploy" run: "measure" → Run workflow,
+# "Use workflow from" the same branch as that deploy (the spec's branch, spec/NNN-..., before it is merged).
 name: measure
 
 on:

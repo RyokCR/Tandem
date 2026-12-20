@@ -1,5 +1,6 @@
 # Manual deploy to Cloudflare from a GitHub-hosted runner (spec 001 plan, D21).
-# Run it from the Actions tab: "deploy" → Run workflow on main.
+# Started only by hand from the Actions tab: "deploy" → Run workflow, "Use workflow from" the spec's
+# branch (spec/NNN-...), before it is merged; the merge to main follows validation, with no redeploy.
 # Spec 005 (plan D7 to D9, Algorithm: Deploy run): every run is a new version, <run_id>-<run_attempt>,
 # compiled into the web build and set on the Worker. Before the upload the run probes the previous
 # deploy and loads the live page in a kept Chrome profile; neither step can stop the upload (plan Q1

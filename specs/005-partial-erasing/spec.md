@@ -1,5 +1,5 @@
 # Spec 005 — Partial erasing
-Status: approved (2026-12-16, by the user: "I approve the spec, do not start the planner yet")
+Status: implemented (2026-12-20; validated FR by FR, verdict APPROVED; approved 2026-12-16)
 
 ## Context and objective
 Spec 003 (implemented 2026-12-09) gives an eraser that removes whole strokes: whatever stroke the eraser path touches disappears from every board, however little of it was touched. To fix one wrong end of a long stroke, a participant has to erase the whole stroke and draw it again. This spec makes the eraser remove only the part of a stroke it touches: it cuts through the stroke's line across its full width, and the rest of the stroke stays on every board, in its place, as one or more remaining pieces, each drawn like a stroke of its own with round ends (Q1). Whole-stroke erasing as spec 003 specifies it stays available through a control of its own, the Stroke eraser (Q2). Erasing still works for anyone's finished strokes, while Connected and while Reconnecting (spec 004), and every board in the room ends up showing the same remaining pieces.
