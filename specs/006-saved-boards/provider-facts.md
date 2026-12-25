@@ -38,6 +38,8 @@ Free plan quotas from DO pricing, for reference: 100,000 requests a day, 13,000 
 
 It does not say which of `getAlarm`, `setAlarm`, reads, writes or deletes fail.
 
+**Update, checked 2026-12-24:** the page changed on Dec 23, 2026, after this file was checked. It now adds that, over the daily limit for rows read or rows written, SQLite-backed objects in the account "cannot start until the limits reset", and that requests that need to start one fail even if they don't access storage. Which operations fail in an object already running is still not documented. See `provider-probe-results.md`, X-1.
+
 Related, but not the same limit:
 
 - **One object's storage is full** (the per-object limit, not the 5 GB account total): writes fail and reads and deletes still work. "Read operations (such as SELECT queries, get(), and list() calls) will continue to work, and DELETE operations will also succeed". DO limits (Dec 22, 2026), FAQ "What happens when a Durable Object exceeds its storage limit?". Alarms are not mentioned.
@@ -47,7 +49,7 @@ Related, but not the same limit:
 
 ## 3. Does a write over a limit throw a catchable error, or is the object reset?
 
-- **Daily Free-plan limits: not documented.** The docs say only "may fail with an error" (see question 2). They do not say whether the error is thrown to the code or whether the object is reset.
+- **Daily Free-plan limits: not documented.** The docs say only "may fail with an error" (see question 2). They do not say whether the error is thrown to the code or whether the object is reset. Since Dec 23, 2026 they also say that an object not in memory can't start (question 2, update); for one already running, this answer stands.
 - **Per-object storage limit: a catchable exception.** Writes "will fail with the following error: database or disk is full: SQLITE_FULL". The page also says "To handle this error in your Durable Object, catch the exception thrown by the storage API". DO limits (Dec 22, 2026), FAQ.
 - Related: a write that fails to flush resets the object. "If the write fails, the system will reset the Object, discard all outgoing messages, and respond to any clients with errors instead." SQLite storage API (Dec 22, 2026), `put()`/`delete()` option `allowUnconfirmed`. The docs do not link this to quota limits.
 
