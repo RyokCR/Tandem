@@ -1062,7 +1062,7 @@ describe("Keyed joins (spec 004 FR-17, FR-22; plan D1, D3, D5)", () => {
     const k = newId();
     const a = await join(id, as(k, 0));
     await runInDurableObject(stub, (room) => {
-      room.tabs.set(k, { first: 0, answers: Array(1000).fill(null), cut: null });
+      room.tabs.set(k, { first: 0, answers: Array(1000).fill(null), cut: null, left: null, restart: false });
     });
     a.send(start(1, 1));
     await a.count(3);
@@ -1070,12 +1070,14 @@ describe("Keyed joins (spec 004 FR-17, FR-22; plan D1, D3, D5)", () => {
       first: 1,
       answers: [...Array(999).fill(null), 0],
       cut: null,
+      left: null,
+      restart: false,
     });
 
     // 101 departed tabs' logs, newer than a's: a new tab's join drops only the oldest one with no live connection.
     const departed = Array.from({ length: 101 }, () => newId());
     await runInDurableObject(stub, (room) => {
-      for (const t of departed) room.tabs.set(t, { first: 0, answers: [], cut: null });
+      for (const t of departed) room.tabs.set(t, { first: 0, answers: [], cut: null, left: null, restart: false });
     });
     const kb = newId();
     await join(id, as(kb, 0));

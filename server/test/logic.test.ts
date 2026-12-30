@@ -533,7 +533,7 @@ describe("parseJoin (spec 004 FR-22, P10; plan D1; spec 005 FR-32, plan D7)", ()
 });
 
 describe("answer log (spec 004 FR-13, FR-23; plan D4)", () => {
-  const log = (first: number, answers: (number | null)[]): TabLog => ({ first, answers, cut: null });
+  const log = (first: number, answers: (number | null)[]): TabLog => ({ first, answers, cut: null, left: null, restart: false });
 
   it("caps match the plan", () => {
     expect(MAX_ANSWERS).toBe(1000);
@@ -549,7 +549,7 @@ describe("answer log (spec 004 FR-13, FR-23; plan D4)", () => {
 
   it("logAnswer keeps the cut", () => {
     const cut = { stroke: 4, count: 12 };
-    expect(logAnswer({ first: 0, answers: [], cut }, 1).cut).toEqual(cut);
+    expect(logAnswer({ first: 0, answers: [], cut, left: null, restart: false }, 1).cut).toEqual(cut);
   });
 
   it("logAnswer keeps the last 1000 answers and advances first past the dropped ones", () => {

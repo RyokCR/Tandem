@@ -95,7 +95,7 @@ export class Room extends DurableObject<Env> {
     if (tab !== null) {
       log = this.tabs.get(tab);
       if (!log) {
-        log = { first: j.seen, answers: [], cut: null };
+        log = { first: j.seen, answers: [], cut: null, left: null, restart: false };
         this.tabs.set(tab, log);
         const live = new Set([...this.participants.values()].map((p) => p.tab));
         const departed = [...this.tabs.keys()].filter((t) => !live.has(t));

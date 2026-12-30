@@ -35,7 +35,7 @@ const isPosition = (v: unknown): v is number =>
   typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= MAX_POSITION;
 
 // Flat [x0, y0, x1, y1, ...]: at least one point, every coordinate a position.
-const isPoints = (v: unknown): v is number[] =>
+export const isPoints = (v: unknown): v is number[] =>
   Array.isArray(v) && v.length > 0 && v.length % 2 === 0 && v.every(isPosition);
 
 // FR-16: null for anything that is not exactly a valid client message.
@@ -127,10 +127,10 @@ export const isStale = (lastSeenMs: number, nowMs: number): boolean => nowMs - l
 export type Join = { tab: string; conn: number; seen: number; wake: number; v: string } | { tab: null; v: string };
 
 // Spec 005 FR-32: 1 to 64 characters of A-Z a-z 0-9 - _.
-const isVersion = (s: string | undefined): s is string => s !== undefined && /^[A-Za-z0-9_-]{1,64}$/.test(s);
+export const isVersion = (s: string | undefined): s is string => s !== undefined && /^[A-Za-z0-9_-]{1,64}$/.test(s);
 
 // Decimal 0..MAX_SAFE_INTEGER, no sign, no leading zero except "0" itself.
-const isCount = (s: string | undefined): s is string =>
+export const isCount = (s: string | undefined): s is string =>
   s !== undefined && /^(0|[1-9][0-9]*)$/.test(s) && Number(s) <= Number.MAX_SAFE_INTEGER;
 
 // FR-22, P10: exactly v, or exactly tab, conn, seen and v, with or without wake (0 when absent: a
@@ -157,7 +157,14 @@ export function parseJoin(search: string): Join | null {
 export const MAX_ANSWERS = 1000;
 export const MAX_DEPARTED_TABS = 100;
 // answers[i]: the answer to the tab's start number first + i (an identity, or null for refused).
-export type TabLog = { first: number; answers: (number | null)[]; cut: { stroke: number; count: number } | null };
+// Spec 006 FR-22: left, when the tab left (ms), null while it is in the room; restart, true if it left by a restart.
+export type TabLog = {
+  first: number;
+  answers: (number | null)[];
+  cut: { stroke: number; count: number } | null;
+  left: number | null;
+  restart: boolean;
+};
 
 // FR-13. Does not change `log`.
 export function logAnswer(log: TabLog, answer: number | null): TabLog {
