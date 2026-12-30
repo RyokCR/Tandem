@@ -1,3 +1,5 @@
+Approved by the user on 2026-12-29 ("Approve the change"); applied in spec.md, whose status is approved again. The question put was "Do you approve spec change 3, including the six consequences above?", so the six consequences below (one client closing Tandem to others for the day; whoever leaves last not coming back that day; trying to open a board not being a visit; the message showing with no limit reached; the limit not lifting at 00:00 UTC exactly; when the not-saved notice goes) are accepted with it. The user was also offered a deploy rule (no deploy while the day's writes are used up, except to fix something worse) and decided against it: "no deploy rule added".
+
 # Spec 006 — Change 3 (Q33 and Q34)
 Date: 2026-12-29. Status: pending the user's approval.
 Comes from: the user's answers of 2026-12-29 to the plan's questions Q9 and Q10, (a) for both, recorded in the spec as Q33 and Q34. Q10 rests on what the probe saw (`provider-probe-results.md`) and on what the hosting provider documents since 2026-12-23 (same file, X-1).

@@ -1,13 +1,13 @@
 # Plan 006 — Saved boards
-Implements: `specs/006-saved-boards/spec.md` (approved 2026-12-22; amended by change 1, Q28 to Q31, `spec-change-1.md`, approved by the user 2026-12-22, and by change 2, Q32, `spec-change-2.md`, approved by the user 2026-12-24).
-Status: draft (fourth draft, 2026-12-29). **Route A**: the probe ran from 2026-12-26 to 2026-12-29 and conditions A1 to A7 hold (`provider-probe-results.md`). The user accepted the limit test's results on 2026-12-29, and this draft is updated from them ("What the probe showed"). The user answered Q9 and Q10 on 2026-12-29, (a) for both. Before approval: spec change 3, which records them, written and approved by the user. tasks.md is not written yet.
+Implements: `specs/006-saved-boards/spec.md` (approved 2026-12-22; amended by change 1, Q28 to Q31, `spec-change-1.md`, approved by the user 2026-12-22, by change 2, Q32, `spec-change-2.md`, approved by the user 2026-12-24, by change 3, Q33 and Q34, `spec-change-3.md`, approved by the user 2026-12-29, and by change 4, Q35, `spec-change-4.md`, approved by the user 2026-12-29).
+Status: draft (sixth draft, 2026-12-29), awaiting the user's approval. **Route A**: the probe ran from 2026-12-26 to 2026-12-29 and conditions A1 to A7 hold (`provider-probe-results.md`). The user accepted the limit test's results on 2026-12-29 ("What the probe showed"). This draft is updated to spec change 3, which records the user's answers to Q9 and Q10, and to the answers to Q11 (D18) and Q12 (two narrow cases accepted; spec change 4). No question for the user is open. The user approved spec change 4 on 2026-12-29, it is applied in spec.md, and left this plan's approval for the next session. tasks.md is not written yet.
 
 Builds on the code and plans of specs 001 to 005 (decisions cited as 001-Dx … 005-Dx). Toolchain unchanged (Flutter 3.44.2, Node 24). No new dependency.
 
 **Provider facts.** `specs/006-saved-boards/provider-facts.md` (checked against Cloudflare's documentation on 2026-12-22) answers F1 to F14. This plan cites it as **PF n** (its section n), with the page and that page's date wherever a figure or a decision relies on it. Where it says "not documented", this plan treats the point as unknown and fills nothing in from memory, unless the probe observed it (spec Q28; `provider-probe-results.md`, cited as **the probe**). What happens at the four free plan limits it leaves out stays unknown, an accepted risk (spec Q32; "The four limits the probe leaves out"). Figures are arithmetic estimates, not measurements, unless a measurement is cited.
 
-## The user's decisions (2026-12-22)
-Answers to this plan's questions of the second draft, all option (a). Those that change the spec are spec change 1 (spec Q28 to Q31).
+## The user's decisions
+Answers to this plan's questions, all option (a): Q1 to Q8 (second draft) on 2026-12-22, Q9 to Q12 on 2026-12-29. Those that change the spec are spec change 1 (spec Q28 to Q31), spec change 3 (spec Q33 and Q34) and spec change 4 (spec Q35, approved 2026-12-29 with the three consequences it lists).
 
 | Plan Q | Spec Q | Decision | Where |
 |---|---|---|---|
@@ -19,10 +19,16 @@ Answers to this plan's questions of the second draft, all option (a). Those that
 | Q4 | — | The ordinary day's assumptions are accepted: 4 participants per room, strokes of 100 points, 5 more minutes of pointer movement per participant. | Estimates |
 | Q3 | — | `MEASURE_SECRET` is set by the deploy workflow from GitHub's secrets with `wrangler deploy --secrets-file`. | D12; Tools |
 | Q5 | — | NFR-1 (b) is measured through an optional input of the deploy workflow. | D13; Tools |
+| Q9 | Q33 | No stroke end or removal can be applied while the save that catches up is running, so the criterion and the edge case on it are replaced: a stroke end and a removal handled right after a catch-up are each saved by their own save. FR-25's rule does not change. | "Server: save"; Testing |
+| Q10 | Q34 | When a room can't answer a join attempt, the Worker's entry answers `unreadable` in its place, so the tab shows the can't-load message and gets in by itself later. That is what happens to a room nobody is in, or that restarted, while the day's writes are used up. Spec change to FR-20 and FR-21. | D17; "Server: entry" |
+| Q11 | — | "Close the gap": when a room's own code fails partway through a join, the join takes the tab out again, and recording the visit is the join's last step. No spec change: it meets FR-20, whose two exceptions cover the two cases of Q12. | D18; "Server: join" |
+| Q12 | Q35 | "Accept both": two narrow exceptions to FR-20's "change nothing that is kept" and "not a visit". (1) A join that fails after removing the tab's earlier connection: that connection's stroke stays ended and saved, and its leaving is recorded. (2) The room admits the tab and its answer is lost: the visit counts. Spec change to FR-12 and FR-20. No code or task changes. | "Server: join"; "Server: entry"; D18 |
 
 On 2026-12-24 the user also decided how the probe runs (no spec change): over three days, in GitHub Actions from a separate private repository, `tandem-probe`, instead of on the user's computer. See "The probe and the routes", "How the probe runs".
 
 The same day the user accepted, as **spec change 2 (Q32)**, that the probe tests the daily writes only: what happens at the daily limits on requests, on time in memory and on reads, and at the total storage, stays unknown until the live site reaches one. No FR changes. See "The four limits the probe leaves out".
+
+On 2026-12-29 the user approved **spec change 3** with the six consequences it lists (`spec-change-3.md`), and **no deploy rule was added**. A deploy restarts every room, so one made while the day's writes are used up keeps everyone out, tabs that reload included, until the limit lifts. A rule against that was offered, and the user chose not to have one.
 
 ## What the facts changed
 - **Alarms cost** (PF1; DO pricing, 2026-12-11): each `setAlarm` is one row written and each alarm run is one request. Today's 10-second alarm therefore costs 360 rows and 360 requests an hour per room in use: 7,200 of each on an ordinary day (7.2% of each daily limit). Moving the heartbeat to memory (D4; Q1) removes both, and the storage alarm is now set only at a few moments a day (D14).
@@ -46,7 +52,7 @@ Approving this plan approves the following.
 6. **A secret, `MEASURE_SECRET`** (P11; D12; decided, Q3), in GitHub's repository secrets and Cloudflare's secret store, never in the repository. The user creates it.
 7. **Workflow changes** (decided, Q3, Q5): `deploy.yml` passes the secret with `--secrets-file`, draws a room before the upload, and gains an optional input for NFR-1 (b) (D13). `measure.yml` passes the secret.
 8. **Deployed acceptance from the branch**, with two deploys and one or two measurement runs, each only with the user's explicit yes for it. Each deploy refuses every open tab.
-9. **The Worker's entry answers `unreadable`** when a room's object can't start (D17; decided, Q10).
+9. **The Worker's entry answers `unreadable`** when a room's object can't start, or its answer fails for any other reason (D17; decided, Q10, spec Q34).
 
 Already decided before approval, not approved by it: **the probe** (Q6; how it runs, 2026-12-24), outside this repository, in a separate private GitHub repository `tandem-probe` run by GitHub Actions, on the separate account, each deploy there and its deletion only by a workflow run the user starts by hand (`probe.md`). Its results are in `provider-probe-results.md`. They point to route A, so this plan needs no second class, no migration and no eleventh task.
 
@@ -86,7 +92,7 @@ Each room's object already has its own SQLite-backed storage. The synchronous ke
 | `accepted`/`refused` replayed | server → joiner | as today | Only when the tab's `wake` is the current one, or it has none | FR-8 |
 | `ready` | server → keyed joiner | + `first`, `saved` when the tab's `wake` is an earlier one | `saved[i]`: the identity under which the tab's start number `first + i` was saved, −1 if it was not. Both absent: no record. `stroke`, `count`: the cut, as today | FR-23, FR-31, FR-32 |
 | `saving` | server → everyone in the room | `unsaved` | Saving started to fail (true) or the board is saved again (false) | FR-19 |
-| `unreadable` | server → refused joiner | — | What is kept can't be read; then closed. Not a participant | FR-20, FR-21 |
+| `unreadable` | server → refused joiner | — | What is kept can't be read (sent by the room), or the room can't answer (sent by the Worker's entry in its place, D17); then closed. Not a participant, not a visit | FR-20, FR-21 |
 
 `ready` is at most about 17 KB (1000 identities of 16 digits). No message is added while people draw (FR-31).
 
@@ -98,7 +104,7 @@ New files in bold. Route A; route B's differences are under "Route B".
 | `protocol/messages.schema.json`, `lib/protocol.g.dart`, `server/src/protocol.ts` | The fields and types above | P7 |
 | **`server/src/saved.ts`** | Pure: encode, decode and check what is kept; order and limits of the records; daily slots and what the alarm does; first identity | FR-3 to FR-6, FR-10, FR-12, FR-13, FR-22, FR-24, FR-29, FR-30 |
 | `server/src/logic.ts` | `parseJoin` with optional `wake`; `savedAnswers`; `TabLog` gains `left`, `restart` | FR-22, FR-31 |
-| `server/src/index.ts` | Reading, saving, retries, presence, slot alarm, in-memory heartbeat, measurement rooms, new messages | FR-1 to FR-3, FR-7 to FR-9, FR-11 to FR-13, FR-15, FR-18 to FR-20, FR-22, FR-24, FR-25, FR-29 to FR-31 |
+| `server/src/index.ts` | Reading, saving, retries, presence, slot alarm, in-memory heartbeat, measurement rooms, new messages; the undo of a join that fails partway (D18); in the entry, the answer when a room can't give one (D17) | FR-1 to FR-3, FR-7 to FR-9, FR-11 to FR-13, FR-15, FR-18 to FR-20, FR-22, FR-24, FR-25, FR-29 to FR-31 |
 | `worker-configuration.d.ts` | `Env.MEASURE_SECRET` (optional) | FR-18 |
 | `lib/stroke_outbox.dart` | `sent`, `starts`; `readmit` for a brought-back room and for an ended room life; `hasUnsent` | FR-7, FR-23, FR-32 to FR-34 |
 | `lib/room_client.dart` | `wake`, the notice at the loss, the last full connection, both messages' state | FR-19, FR-21, FR-23, FR-26, FR-27, FR-31, FR-34 |
@@ -139,34 +145,61 @@ Unchanged: `wrangler.jsonc` (the class is already SQLite-backed; route A only), 
 
 ### Server: join
 ```
-join(request):
-  if nothing is loaded:
-    entries = read everything kept                      # synchronous: no other join can run meanwhile (FR-20)
-    if the read threw, or decodeKept is "unreadable":
-      send unreadable, close; not a participant; write nothing; return
-    if "nothing": a new room life, identities from 0; measure = the join carries the secret (FR-18)
-    else: fill strokes, records (atRestart), life; nextStroke = firstIdentity(kept, now)
-          presence pending: visit here; alarm pending: nextSlot(now)   # D14: restart detection within 24 h; re-arms a lost alarm (FR-30, last point)
-    wake = a new random number; failing = false (FR-15)
-  full check and earlier connections of the tab, as today
-  register; start the in-memory timer if it is not running
-  if something is kept: the tab's return pending; try to write what is pending (presence, then alarm)
-  welcome { …, wake, unsaved: failing, measure? }
-  tab's wake is 0 or the current one: replay as today
-  else: pad the tab's log with null up to its `seen`, no replay
-  the board; ready { cut?, first?, saved? }
+join(request):                                          # one synchronous step, from the reading to the answer: no await
+  try:
+    if nothing is loaded:
+      entries = read everything kept                    # no other join can run meanwhile (FR-20)
+      if the read threw, or decodeKept is "unreadable":
+        send unreadable, close; not a participant; write nothing; return
+      if "nothing": a new room life, identities from 0; measure = the join carries the secret (FR-18)
+      else: fill strokes, records (atRestart), life; nextStroke = firstIdentity(kept, now)
+      wake = a new random number; failing = false (FR-15)
+    full check, as today
+    remove the tab's earlier connections, as today      # each one's stroke in progress is ended, saved and forwarded
+    before = the tab's record as it is now, or none
+    register; start the in-memory timer if it is not running
+    welcome { …, wake, unsaved: failing, measure? }
+    tab's wake is 0 or the current one: replay as today
+    else: pad a copy of the tab's log with null up to its `seen`, no replay
+    the board; ready { cut?, first?, saved? }
+    answer = the upgrade response
+  catch error: undo the join (below); throw error       # the entry answers unreadable and logs it (D17)
+  if something is kept:                                 # the last step (D18; Q11): nothing after it can fail
+    pending: the tab's return, if it has a record; if this join did the reading: visit here, and the alarm at nextSlot(now)
+                                                        # D14: restart detection within 24 h; re-arms a lost alarm (FR-30, last point)
+    try to write what is pending (presence, then alarm) # a failure stays pending for the timer; never a failed join
+  return answer
+
+undo the join:                                          # same synchronous step, so nothing has come in between
+  if the tab was registered: take it out of the participants, close its socket, send nothing to the others
+                             its record = before (none if this join made it)
+  if this join removed earlier connections of the tab: the tab has left, handled as any leaving; if nobody is in the room, "last participant removed"
+  else if nobody is in the room: clear the memory and stop the timer; write nothing
 ```
 A record created by a join with an earlier `wake` stays marked "no record" until that tab's first new start, so a readmission cut short before `ready` gives the same answer the next time (Definitions: last full connection).
 
 The join no longer waits for `setAlarm` (today it does), so a join to a room in use needs no storage to succeed, even when the daily writes are used up (Q1; FR-11, FR-18). A join to a room nobody is in does need it, and then fails: if the object is still in memory its read throws (the probe: reads fail too), and if it is not, it can't start (next section). A read that throws is not remembered as damage, so the next attempt reads again. Whether joins succeed at the daily limits on requests and on time in memory is unknown (spec Q32).
 
-### Server: entry, when the room's object can't start (D17; Q10)
+**A join that fails partway (D18; user decision, Q11; FR-20, FR-12).** No cause is known; it would take an unexpected error in the room's own code. The join doesn't wait for anything between registering the tab and its answer, so no message, timer run or other join can see the tab in between. What the undo covers:
+- **The tab's place and socket.** The tab never counted for anyone: today's protocol tells the others nothing of a join, so no `hide` is sent. Whatever was sent to the tab's socket never reaches it, since the answer that would have carried the socket is not given. Its close event finds no participant and does nothing, as today.
+- **A room that this join loaded.** Nobody else can be in it, so its memory is cleared, as at the last leave (D7), but without that leave's save, presence write or alarm. The next join reads storage again, with a new `wake`. A new room life or a measurement room that this join started is gone too; nobody was told of it. Records marked `restart` at the reading are marked again at the next one, so their 10 minutes start later, never sooner (FR-22).
+- **A room with others in it.** It goes on as before, with its timer running. The tab's record is as it was, and no record is dropped in a join before its last step.
+- **What is pending.** The visit, the return and the alarm become pending only in the last step, so a failed join leaves none of them for the timer or for another tab's save to write. What was pending for others before stays pending.
+- **An earlier connection of the same tab** is removed before the tab is registered, because the board the tab receives must have that connection's stroke ended (spec 004 FR-22), and saved before it is sent (D3, D9). That can't be undone. If the join then fails, the tab has left: its stroke stays ended and saved, its leaving is recorded, and if it was alone the ordinary last leave runs. This records the end of the earlier stay, which was a real one, not a visit by the failed attempt. The server would have done the same within 30 seconds of the drop (spec 001 FR-25) if the tab had not come back by then. If the tab was alone while saving fails, the last leave's `save()` fails too and what was not saved is lost (FR-15). It is still a change to what is kept, during an attempt that otherwise changes nothing: accepted by the user (Q12), and one of FR-20's two exceptions (spec Q35).
+
+**Recording the visit last** changes nothing else. If that write fails, the tab is admitted all the same, no notice shows, and the timer tries again within 60 seconds (FR-22, FR-30). A lost alarm is set again whenever a tab is admitted by a join that read the room, as FR-30's last point asks (D14); a join that fails leaves that to the next one. The write is a presence write, not a save, so it neither sends nor delays `saving`; a stroke ended by removing an earlier connection is saved before `welcome` is built, so `unsaved` is already right (D9). `setAlarm` is not awaited: if it fails after the answer, the alarm is pending again.
+
+**A new connection to a room in use at the daily write limit was not observed.** That it gets in (spec, Edge cases) is expected from the design, since such a join needs no storage, and the documentation speaks only of objects that need to start (`provider-probe-results.md`, X-1). In the probe, the sockets tried at the limit had all been opened before it was reached, and the results report no new one to a running object. The nearest evidence is that running objects went on answering on the sockets they had. The brief also has some of the puts at the limit sent over HTTP, as new requests to a running object, but the results don't report those apart. If such a join failed after all, the entry would answer `unreadable` (next section): the tab would show the can't-load message and keep trying.
+
+### Server: entry, when the room can't answer (D17; Q10, spec Q34)
 ```
 entry(request):                                         # after today's checks: path, room ID, upgrade, join, version
   try: return the room's answer
   catch: accept a WebSocket here, send unreadable, close; log the error
 ```
 Once the day's writes are used up, a room that is not in memory can't start (the probe, start checks), so its own code never runs and it can't send `unreadable`. The call to it fails in the entry with an error the entry can catch, also observed. The entry already answers `outdated` in this way. The tab then does what it does for any `unreadable`: it shows the can't-load message and keeps trying (FR-20, FR-21).
+
+The same answer covers any other failure of the call, with or without participants in the room (spec Q34): the message then shows until the tab's next attempt. The entry writes nothing. So when the room can't start, nothing kept for it changes and the attempt is not a visit (FR-12). When the room's own code fails partway through the join, the room first takes the tab out again and records no visit (D18, "Server: join"). One case is left: the call fails after the room has answered, so the room has admitted the tab and recorded its visit, and can't know that the answer never arrived. Whether that can happen is not in the provider facts. The tab is told `unreadable`, and the room keeps a connection nobody uses until its close arrives, the timer drops it (within 30 seconds) or the tab's next attempt removes it. Until then it holds one of the room's 10 places. Accepted by the user (Q12), and the other of FR-20's two exceptions (spec Q35). A tab running another version is still refused for its version, since that check comes first.
 
 ### Server: save
 ```
@@ -178,7 +211,7 @@ save():                                                 # after a stroke's end, 
        if this was the first save: alarm pending: nextSlot(now)      # outside the transaction (D16)
   catch: if not failing: failing = true; send saving { unsaved: true } to everyone
 ```
-Order for each change: apply in memory, `save()`, then forward `end` or `erase`. Starts and points never call it (FR-25). The provider pauses outgoing network messages until earlier writes are confirmed flushed (PF7; SQLite storage API, 2026-12-22). WebSocket sends are not named there, only "outgoing network messages" in general (PF7; Rules of DOs, 2026-11-28, names responses and fetch requests). The probe observed it (F7): a message after a write arrives about 8 ms later than one without a write, or than one after a write it does not wait for.
+Order for each change: apply in memory, `save()`, then forward `end` or `erase`. Starts and points never call it (FR-25). `save()` is one uninterrupted step, so no change can be applied while it runs: a stroke end or a removal comes before it, and is included, or after it, and has its own save (spec Q33). The provider pauses outgoing network messages until earlier writes are confirmed flushed (PF7; SQLite storage API, 2026-12-22). WebSocket sends are not named there, only "outgoing network messages" in general (PF7; Rules of DOs, 2026-11-28, names responses and fetch requests). The probe observed it (F7): a message after a write arrives about 8 ms later than one without a write, or than one after a write it does not wait for.
 
 **What this order guarantees (D9; Q2, spec Q30).** The server sends `saving` before any later message on every connection. A tab learns that a change was applied only from a later message. So **a tab without the notice that knows a change was applied knows it was saved.** The client logic relies on this, and the tests check it instead of staging the states it rules out (Testing). It needs the output gate to hold WebSocket sends, which the probe observed (F7). What happens to a held message when its write then fails was not observed; the documentation says that it is discarded (PF7).
 
@@ -206,7 +239,7 @@ The handler acts first, catching every error of the action; then it sets the one
 
 - **FR-12's 24 hours.** A recorded leave at `L`: deletion at the first slot after `L + 30 days`, less than 24 h after it. A restart at `r` nobody returned from: the pending alarm is at the first slot after `r` (set at the reading, or by the previous slot run while in use), so it is found at `S ≤ r + 24 h`; the deletion is at `S + 30 days`, between 0 and 24 h after `r + 30 days`. Never sooner.
 - Deleting is one synchronous step against joins, and `deleteAll()` is atomic (PF11), so a join comes wholly before it (the visit counts) or wholly after it (an empty board) (FR-30).
-- **Re-arming.** A failed `setAlarm` while the room is in memory is retried by the timer. Every reading at an admission sets the alarm again (FR-30, last point). So an alarm is lost only if `setAlarm` fails at the slot and through all 6 of the provider's retries; the board is then kept until a tab is next admitted, never deleted sooner. **Accepted by the user (Q7; spec Q29, FR-30's last point).**
+- **Re-arming.** A failed `setAlarm` while the room is in memory is retried by the timer. Every join that reads the room and is admitted sets the alarm again, as its last step (FR-30, last point; D18). So an alarm is lost only if `setAlarm` fails at the slot and through all 6 of the provider's retries; the board is then kept until a tab is next admitted, never deleted sooner. **Accepted by the user (Q7; spec Q29, FR-30's last point).**
 - **Alarms can run late** (the probe). At the daily write limit, alarms of objects not in memory did not run while the limit was in force. They ran once it lifted, 53 to 109 minutes after they were due, and none was lost. The limit itself lifted between 00:01 and 00:45 UTC, not at 00:00, so a slot can fall while it is still in force. Nothing here depends on an alarm being on time: each run works from the time it runs at, so it never deletes sooner. After such a day a deletion can be late by as much as the alarm was, which FR-30 allows when writes fail.
 - **`setAlarm` at the limit** answered without an error; whether the alarm was stored is being checked (Open questions). If it was not, a room in use at its slot could lose its next alarm without knowing. The next recorded leave sets it again, so only a restart that nobody returns from is left: FR-30's accepted case.
 - Whether alarms run, and `setAlarm` and `deleteAll()` work, at the other four limits is unknown (spec Q32); the daily ones are reset at about the slot's time, the total storage is not.
@@ -256,7 +289,7 @@ at ready:                         returned = same life and same wake → stayed 
 |---|---|
 | At the daily write limit, a write in `transactionSync` throws an error the code catches; storage is unchanged; the object and its WebSockets keep running (A1) | Behaviour (i): FR-15 holds. **Route A** |
 | `get`, `list` and `deleteAll` throw in the same way; `getAlarm` and `setAlarm` answer; nothing resets the object (A2) | A failed read is answered with `unreadable` (FR-20); a failed deletion is tried at the next slot (FR-30) |
-| An object that is not in memory can't start, new or not | A room nobody is in can't be opened, and a room that restarts can't come back, until the limit lifts: D17, Q10 |
+| An object that is not in memory can't start, new or not | A room nobody is in can't be opened, and a room that restarts can't come back, until the limit lifts: D17, Q10 (spec Q34) |
 | The limit took hold after about 22.7 million rows, not 100,000, and lifted between 00:01 and 00:45 UTC | Nothing here relies on either moment. The notice can stay past 00:00 UTC; the retries go on until one works (FR-25) |
 | Alarms due at the limit ran 53 to 109 minutes late, none lost | D14 stands |
 | Messages wait for the write before them (A3); the timer fires for 35 minutes (A5); 5,000 puts fit in one transaction (A7) | D9, D4 and D5 stand |
@@ -265,11 +298,11 @@ at ready:                         returned = same life and same wake → stayed 
 | Idle objects are not counted as time in memory | A waiting tab costs no time in memory |
 | An object seems to have stayed in memory for about 1 h 40 min with a connection that broke without a close | The timer has to drop silent participants, as it does today (D4) |
 
-Not settled: F9, whether rolled-back rows count. It decides nothing at the daily write limit (D15).
+Not settled: F9, whether rolled-back rows count. It decides nothing at the daily write limit (D15). Not observed: a new connection to a room in use at the limit ("Server: join").
 
 **What is documented.**
 - At any of the Free plan's limits: "If you exceed any one of the free tier limits, further operations on your Durable Objects may fail with an error." Which operations, and how they fail, is not documented (PF2, PF3; DO pricing, 2026-12-11).
-- At the daily limits on rows written and rows read, since 2026-12-23: an object that is not in memory "cannot start until the limits reset", and requests that need to start one fail (DO pricing, 2026-12-23; `provider-probe-results.md`, X-1). So a room nobody is in can't be opened until 00:00 UTC, on route A or B. What happens to an object already running is not documented; the probe observed it for the daily writes.
+- At the daily limits on rows written and rows read, since 2026-12-23: an object that is not in memory "cannot start until the limits reset", and requests that need to start one fail (DO pricing, 2026-12-23; `provider-probe-results.md`, X-1). So a room nobody is in can't be opened until the limit lifts, on route A or B. The documented reset is at 00:00 UTC; the probe saw the limit on writes lift some time after it, between 00:01 and 00:45. What happens to an object already running is not documented; the probe observed it for the daily writes.
 - When one object's storage is full, writes throw a catchable `SQLITE_FULL`, and reads and deletes still work (PF2, PF3; DO limits, 2026-12-22). At 1 GB or 10 GB per object (PF14), a room here never gets there. This is not the 5 GB total, and nothing says that the total behaves the same way.
 - A write that fails to flush resets the object: "the system will reset the Object, discard all outgoing messages, and respond to any clients with errors instead" (PF3, PF7; SQLite storage API, 2026-12-22, option `allowUnconfirmed`). The documentation does not tie this to quota limits.
 
@@ -279,7 +312,7 @@ Not settled: F9, whether rolled-back rows count. It decides nothing at the daily
 |---|---|---|
 | Daily requests, 100,000 | HTTP requests, RPC sessions, WebSocket messages and alarm runs count (PF1; DO pricing, 2026-12-11). Resets at 00:00 UTC (PF, Sources) | Whether rooms in use keep running and their messages still arrive; whether joins succeed; whether alarms run |
 | Daily time in memory, 13,000 GB-s | An object with an accepted standard WebSocket is charged for as long as it is connected (PF10; DO pricing, 2026-12-11). Resets at 00:00 UTC | Whether rooms in use are stopped or their WebSockets closed; whether joins succeed; whether alarms run |
-| Daily reads, 5 million rows | Key-value reads are billed as rows read (PF4; DO pricing, 2026-12-11). Resets at 00:00 UTC. An object not in memory can't start until then (DO pricing, 2026-12-23) | For an object already running: whether a read throws an error the room can catch and answer with `unreadable` (FR-20, FR-21), or the object is reset; whether anything other than reads fails |
+| Daily reads, 5 million rows | Key-value reads are billed as rows read (PF4; DO pricing, 2026-12-11). Resets at 00:00 UTC. An object not in memory can't start until the reset (DO pricing, 2026-12-23) | For an object that can't start: whether the failure reaches the entry as an error it can catch, so that it can answer `unreadable` (D17; spec Q34). For an object already running: whether a new join succeeds; whether a read throws an error the room can catch and answer with `unreadable` (FR-20, FR-21), or the object is reset; whether anything other than reads fails |
 | Total storage, 5 GB | An account total (PF14; DO limits, 2026-12-22). `deleteAll()` removes an object's storage (PF11; Access storage, 2026-11-18); once data is removed, the object "will be cleaned up automatically by the system", with no timing given (PF11; DO pricing, 2026-12-11) | Whether a write throws a catchable error or resets the object; whether reads, `setAlarm` and `deleteAll()` still work; when freed space counts |
 
 - **What the plan does about it.** Nothing here assumes that these limits behave as the probe shows for the daily writes. If a save or a read fails there with an error the code can catch, FR-15, FR-19 to FR-21 and FR-25 are met as designed, and the tests pin that with failures made on demand.
@@ -291,10 +324,10 @@ Not settled: F9, whether rolled-back rows count. It decides nothing at the daily
 | Behaviour (none documented; the probe observed (i)) | Route A |
 |---|---|
 | **(i), observed.** The write throws inside `transactionSync`, the code catches it, and the object keeps running with its WebSockets open | **FR-15 holds**: rolled back (PF5), the notice shows, the room goes on, retries follow |
-| (ii) The write seems to succeed and its flush fails: the object is reset | **FR-15 does not hold.** Every save, and every presence write at a join, resets the room: everyone shows Reconnecting, and the `saving` message is discarded with the rest, so nobody gets the notice. Each readmission reads the board again; tabs without the notice send their change again (S5); it is applied, its save resets the room again. Saved rooms are unusable until 00:00 UTC. A room that was never saved also resets at its first save |
+| (ii) The write seems to succeed and its flush fails: the object is reset | **FR-15 does not hold.** Every save, and every presence write at a join, resets the room: everyone shows Reconnecting, and the `saving` message is discarded with the rest, so nobody gets the notice. Each readmission reads the board again; tabs without the notice send their change again (S5); it is applied, its save resets the room again. Saved rooms are unusable until the limit lifts. A room that was never saved also resets at its first save |
 | (iii) Both: a catchable error, and a reset anyway | As (ii) |
 
-Reads that fail with an error the code can catch are FR-20 in every case. If a failed read also reset the object (not documented either), the tab would keep retrying without the can't-load message (FR-21 not met; FR-20 still met). While the daily writes are used up, the probe saw reads throw a catchable error with no reset; at the daily limit on reads this stays unknown (spec Q32). If the room's object can't start at all, the entry answers for it (D17; Q10).
+Reads that fail with an error the code can catch are FR-20 in every case. If a failed read also reset the object (not documented either), the tab would keep retrying without the can't-load message (FR-21 not met; FR-20 still met). While the daily writes are used up, the probe saw reads throw a catchable error with no reset; at the daily limit on reads this stays unknown (spec Q32). If the room's object can't start at all, the entry answers for it (D17; Q10, spec Q34).
 
 **Route B: a storage object per room** (not chosen: the probe saw no reset), the one design that holds under (ii) and (iii). A second Durable Object class, `RoomStore`, one per room, holds everything kept, the presence and the 30-day alarm. The room object never writes its own storage, not even an alarm, so the documented reset, which concerns writes, can never touch it or its connections. The room calls its store for each save and for the reading, and holds its own outgoing messages in order behind each pending call. When the store fails, whether it throws or is reset, its caller gets an error ("respond to any clients with errors", PF3), so **the room still learns that the save failed**: it sends `saving { unsaved: true }` first, then releases what it held. D9 then holds by construction, without F7. Durability before forwarding rests on the store's *response* being held until its write is flushed, and responses are named (PF7; Rules of DOs, 2026-11-28).
 - **Requests**: one call per stroke end, per erase message, per presence write and per reading: about 10,200 more on an ordinary day. **About 50.8%, over NFR-2's 50%**, under the accepted assumptions (Q4).
@@ -346,10 +379,11 @@ Rejected without the probe: `allowUnconfirmed` (the reset sentence is in that op
 | D11 | Every value checked at a reading; damage remembered in memory | P10, FR-29; a waiting tab would otherwise read about 700 rows at each attempt | Trusting the format number alone |
 | D12 | The measurement secret travels as a cookie on the join, compared in constant time; set by the deploy workflow from GitHub's secrets with `--secrets-file` (user decision, Q3) | Browsers and the raw test client can both send it, and neither the app nor any address changes (FR-18). The workflow sets it in the same deploy, and later deploys keep it (PF13) | A query field: ends up in addresses and logs. A room-ID marker: rejected in the spec (Q11). Setting it by hand with wrangler or the dashboard (Q3 (b), rejected by the user): a change outside the workflow |
 | D13 | NFR-1 (b) is measured inside the deploy run, through an optional input (user decision, Q5) | Its joins must be the first after the upload, from the same runner | A separate run after the deploy: anything that opened the rooms first would spoil it |
-| D14 | Storage alarms only at the room's daily slot, 00:MM UTC with MM from 5 to 59 by the object's ID; act first, then set the one next alarm; a failed `setAlarm` throws so the provider retries; every reading and the timer set it again. The residual lost alarm is accepted (user decision, Q7; spec Q29, FR-30's last point) | An alarm that keeps failing is not run again until `setAlarm` is called (PF8; Alarms, 2026-12-22). Alarms are due just after the documented reset (PF2: 00:00 UTC). The probe saw the limit still in force at 00:01 and gone by 00:45, and alarms due meanwhile run late, not lost, for rooms not in memory. A full total storage does not reset; whether `setAlarm` fails then is unknown (spec Q32), and if it does, the accepted residual case applies. Spreading over 55 minutes spreads the deletions' writes. FR-12's 24 h hold for leaves and restarts (Algorithm). About 1 alarm run a day per room, against 720 an hour today | Alarms at the exact due time: one coming due on a day whose writes are used up fails with its retries and is lost. A registry of saved rooms woken by a daily scheduled job (Q7 (b), rejected by the user): a second class, writes for every board, a request per saved board a day, and Free-plan terms for scheduled triggers not in the provider facts |
+| D14 | Storage alarms only at the room's daily slot, 00:MM UTC with MM from 5 to 59 by the object's ID; act first, then set the one next alarm; a failed `setAlarm` throws so the provider retries; every join that reads the room and is admitted, and the timer, set it again. The residual lost alarm is accepted (user decision, Q7; spec Q29, FR-30's last point) | An alarm that keeps failing is not run again until `setAlarm` is called (PF8; Alarms, 2026-12-22). Alarms are due just after the documented reset (PF2: 00:00 UTC). The probe saw the limit still in force at 00:01 and gone by 00:45, and alarms due meanwhile run late, not lost, for rooms not in memory. A full total storage does not reset; whether `setAlarm` fails then is unknown (spec Q32), and if it does, the accepted residual case applies. Spreading over 55 minutes spreads the deletions' writes. FR-12's 24 h hold for leaves and restarts (Algorithm). About 1 alarm run a day per room, against 720 an hour today | Alarms at the exact due time: one coming due on a day whose writes are used up fails with its retries and is lost. A registry of saved rooms woken by a daily scheduled job (Q7 (b), rejected by the user): a second class, writes for every board, a request per saved board a day, and Free-plan terms for scheduled triggers not in the provider facts |
 | D15 | Retries write everything missed in one transaction, in the saved format above (one format; user decision, Q8) | Whether rolled-back rows count is not documented, and the probe did not settle it (PF9; F9). It matters only while the total storage is full: at the daily write limit the day's count is already used up (the probe: refused writes added no rows), and a passing error ends | A catch-up journal of a few large values, folded into rows later (Q8 (b), rejected by the user): a second place where a stroke can be, a fold step, more tests and more CPU at reading, and its benefit rests on a large value being one row (PF4). Writing one small row first and the rest only if it works: does not help when storage is full |
 | D16 | `setAlarm` never inside `transactionSync`; a stroke's value built once at its end; the CPU of a worst-case reading and catch-up measured in a test before the room uses them | `setAlarm` is not documented as part of the transaction (PF5). The CPU limit allows a worst-case reading (F12, the probe), and a room answers nobody while it works | Building values at each save: a full catch-up would encode about 3.5 MB again |
-| D17 | When the call to a room's object fails, the Worker's entry answers `unreadable` itself, whatever the error (user decision, Q10) | At the daily write limit a room not in memory can't start (the probe), so nothing else can tell the tab why, as FR-20 asks. A few lines, in the way `outdated` is answered today | Doing nothing: the tab shows only Connecting… or Reconnecting…, against FR-20. Only for the limit's own error text: undocumented, so it could change unnoticed |
+| D17 | When the call to a room's object fails, the Worker's entry answers `unreadable` itself, whatever the error (user decision, Q10; spec Q34) | At the daily write limit a room not in memory can't start (the probe), so nothing else can tell the tab why, as FR-20 asks. A few lines, in the way `outdated` is answered today | Doing nothing (Q10 (b), rejected by the user): the tab shows only Connecting… or Reconnecting…, which would need an exception to FR-20. Only for the limit's own error text: undocumented, so it could change unnoticed |
+| D18 | A join that fails partway takes the tab out again, and recording the visit is the join's last step (user decision, Q11: "Close the gap") | FR-20: such an attempt changes nothing that is kept and is not a visit. The join is one synchronous step, so the undo is a few lines and nobody sees the tab in between. Clearing a room that only this join loaded keeps D7's one path. The two cases it does not reach are accepted (user decision, Q12: "Accept both"; spec Q35, FR-20's two exceptions) | Leaving it (Q11 (b), rejected by the user): a board could be kept up to 30 days longer, and FR-20 would need an exception. Recording the visit only once the tab is heard from (Q12 (b), rejected by the user): more code, and very short real visits would stop counting, against FR-12. Undoing it with the ordinary leave: at a room nobody else is in, that writes a visit. Keeping the loaded board in memory for the next attempt: a second path to a brought-back board (D7) |
 
 ## Estimates against the free plan (NFR-2)
 Daily limits (PF2 intro; DO pricing, 2026-12-11): 100,000 rows written, 5,000,000 rows read, 100,000 requests (incoming WebSocket messages at 20 to 1; RPC sessions and alarm runs count, PF1), 13,000 GB-s of duration (about 28.2 h of rooms in memory at 128 MB each, plan 002); the daily ones reset at 00:00 UTC; and 5 GB stored in total. What happens at each: "The probe and the routes".
@@ -367,7 +401,8 @@ Daily limits (PF2 intro; DO pricing, 2026-12-11): 100,000 rows written, 5,000,00
 | A tab leaves; returns | 1; 1 (+1 when an older record is dropped) | 0 | — | — |
 | The record: one tab; 210 tabs | In the rows above | 1; 210 (only at a reading) | — | At most 17 KB; 3.6 MB |
 | Identities (FR-24); telling a tab (FR-31) | 0; 0 | 0; 0 | 0; 0 | 0 |
-| A join refused (FR-20) | 0 | At a read limit: 0 to 712 (how a failing read is counted: not documented). Damaged room: about 712 once, then 0 while attempts keep the object in memory | 1 each; one waiting tab about 1,440 a day (1.4%) | — . **In memory**: attempts at most 60 s apart keep the object from being evicted (70 to 140 s idle, PF10). Idle time is not counted (F16, the probe), so this costs no time in memory |
+| A join attempt the entry answers because the room can't (FR-20, D17; basis below the table) | 0 | 0 when the room can't start | At most 1, as for any join, and 1 Workers request. One waiting tab: at most about 300 in its first 5 minutes, then about 1,440 a day | 0 |
+| A join refused by the room (FR-20) | 0 | At a read limit: 0 to 712 (how a failing read is counted: not documented). Damaged room: about 712 once, then 0 while attempts keep the object in memory | 1 each; one waiting tab about 1,440 a day (1.4%) | — . **In memory**: attempts at most 60 s apart keep the object from being evicted (70 to 140 s idle, PF10). Idle time is not counted (F16, the probe), so this costs no time in memory |
 | Full room brought back after everyone left | 2 (+1) | At most 712 (500 + 210 + 2) | 1 | — |
 | Full room brought back after a deploy | The same, +1 for `room`, + at most 210 old records deleted | At most 712 | 1 | — |
 | Full room saved again after a failure | At most 712; typically about 512 | 0 | 0 | — |
@@ -375,6 +410,12 @@ Daily limits (PF2 intro; DO pricing, 2026-12-11): 100,000 rows written, 5,000,00
 | Failed retries for a whole day: 1 room; 10 rooms | At most 1,440 retries plus one try per stroke end or erase message, per room. Rows: 0, or up to 712 each if rolled-back rows count. That matters only while the total storage is full: one such room could then use up the day's writes in about 2.3 h. At the daily write limit it changes nothing | 0 | 0 | — |
 | Deleting a full room (`deleteAll()`) | 0 (F4, the probe) | At most about 712: one per key (F4), and `visit` | 1 alarm run | Frees it (PF11; when the freed space counts is not documented) |
 | An emptied room until then | 0 | 0 | 0 | 2 small rows + at most 17 KB per tab that drew + SQLite's own metadata (an empty database is about 12 KB, PF11) |
+
+**Basis for the attempt the entry answers** (NFR-2: "a join attempt FR-20 refuses" includes it since spec change 3). An estimate, not a measurement:
+- **Rows.** When the room can't start, none of its code runs, so it writes and reads nothing. The probe agrees as far as its hourly figures go: in the hour with both failed start checks, every row written is accounted for by successful puts, and 1 row was read in all.
+- **Requests.** Spec 004 FR-2 sets the pace and the cost: at most about 300 attempts in the first 5 minutes, then one a minute, each at most one Workers request and one Durable Objects request, of 100,000 a day each. Whether a call to an object that can't start counts as a Durable Objects request is not documented, so it is counted. One tab waiting a whole day is then at most about 1,740 (1.7%), and about 57 such tabs would use up the day's requests.
+- **Time in memory.** None is expected for an object that does not start. The probe did not measure it apart.
+- **When the room's own code fails partway through a join** (D18), the attempt writes nothing, except what the leaving of the tab's earlier connection writes. In a room nobody is in it has read everything kept, at most 712 rows, and the next attempt reads it again. Such failures are expected to be passing. If one came back at every attempt, one tab waiting a whole day would read at most about 1.24 million rows (1,740 × 712), about 25% of the day's reads.
 
 **Ordinary day** (Definitions: 10 rooms, 2 hours each, 500 strokes and 500 removals per room). Assumptions accepted by the user (Q4): 4 participants per room, each joins, returns once and leaves; every tab key stored; one row per removal; 5 readings per room; 500 strokes of 100 points (850 s of drawing), 500 s of erasing, 5 more minutes of pointer movement per participant; every room is new, so 10 rooms from 30 days earlier are deleted each day.
 
@@ -433,29 +474,29 @@ Daily limits (PF2 intro; DO pricing, 2026-12-11): 100,000 rows written, 5,000,00
 **First deploy.** The previous build saves nothing: its boards are lost and the cross-deploy check is skipped. Before it, browser A is prepared as the spec's open check from spec 005 asks. Left-over alarms of that build find nothing kept and remove their trace. **Secret** (Q3): the deploy step writes `MEASURE_SECRET` from GitHub's secrets to a file in the runner's temporary folder, passes it with `wrangler deploy --secrets-file`, and removes it. The secret is set in that same deploy, and later deploys keep it (PF13; Workers secrets, 2026-12-22; Wrangler Workers commands, 2026-11-30: "Secrets are never deleted by a deployment"). The free plan allows 64 variables and secrets per Worker; this adds one.
 
 ## Testing strategy
-`npm test` (vitest, with the project's workers pool for the room, and the node project) and `flutter test`. Failures on demand: tests replace the room's two storage methods (`readAll`, `commit`) on the running object, both by throwing (behaviour (i)) and by resetting the object (behaviour (ii), with `evictDurableObject`), so the reaction to each is pinned. These tests show what the room does when a save or a read fails in those ways, not how the provider fails: that is observed for the daily writes only (spec Q28, Q32). Restarts: `evictDurableObject` with its sockets closed. Time: passed to `tick(now)`, `alarmStep`, `nextSlot` and the functions of `saved.ts`.
+`npm test` (vitest, with the project's workers pool for the room, and the node project) and `flutter test`. Failures on demand: tests replace the room's two storage methods (`readAll`, `commit`) on the running object, both by throwing (behaviour (i)) and by resetting the object (behaviour (ii), with `evictDurableObject`), so the reaction to each is pinned. A room that can't answer (D17) is staged by calling the entry with a room binding whose call throws, then with the real one. A join that fails partway (D18) is staged by replacing the room method that sends the joiner its board (`sendBoard`) with one that throws, before sending anything or after `ready`. These tests show what the room does when a save or a read fails in those ways, not how the provider fails: that is observed for the daily writes only (spec Q28, Q32). Restarts: `evictDurableObject` with its sockets closed. Time: passed to `tick(now)`, `alarmStep`, `nextSlot` and the functions of `saved.ts`.
 
 | Where | What |
 |---|---|
 | `saved.test.ts` | Format round trip; each part damaged; newer format; identities; every line of FR-22's order and limits (99, 100, 101; 10 minutes; 210; a return not recorded); every row of the alarm table before and after 30 days; `nextSlot` across midnight, at the slot itself and at month ends; the 24-hour bounds for a leave and for a restart at every hour of the day |
 | `saved-cpu.test.ts` | Times a worst-case reading and catch-up (F12); prints the medians |
 | `logic.test.ts` | `parseJoin` with and without `wake`; `savedAnswers` |
-| `room.test.ts` | Same board after everyone leaves, a restart and a new version, right after an end and right after a removal; full board; nothing written for a visit, not even an alarm; saving failing and working in every case of FR-15, FR-19, FR-25; reading failing with one and several joins, one reading only; damage changes nothing; deletion against joins, with `deleteAll()`; the alarm handler throwing only when `setAlarm` fails, and a reading re-arming a lost alarm (FR-30's last point; Q7); measurement rooms with and without the secret and on a kept room; **the order of `saving` before any later message (D9; spec Q30)**; a spec 005 join gets `outdated`; a join whose room can't start gets `unreadable` from the entry, and a later one is admitted (D17) |
+| `room.test.ts` | Same board after everyone leaves, a restart and a new version, right after an end and right after a removal; full board; nothing written for a visit, not even an alarm; saving failing and working in every case of FR-15, FR-19, FR-25; **a stroke end and a removal handled right after the catch-up save, each saved by its own save, with the notice up until everything applied so far is saved (spec Q33)**; a room brought back while saves still fail but reading works: `unsaved` false until a save fails in it again (FR-15); reading failing with one and several joins, one reading only; damage changes nothing; deletion against joins, with `deleteAll()`; the alarm handler throwing only when `setAlarm` fails, and a reading re-arming a lost alarm (FR-30's last point; Q7); measurement rooms with and without the secret and on a kept room; **the order of `saving` before any later message (D9; spec Q30)**; a spec 005 join gets `outdated`; **a room that can't answer, then can (D17; spec Q34)**: with nobody in it and with participants, for a saved board and a new one, for a first join and a rejoin: the entry sends `unreadable` at once, everything kept is the same before and after and no visit is recorded, participants already there notice nothing, and the next attempt is admitted; another version still gets `outdated`; **a join that fails partway (D18; Q11)**, in a room nobody is in (saved, new, and a measurement room) and in one with participants, for a first join and a rejoin: the entry sends `unreadable`; the participants, the tab's record and everything kept are as before, also after the next timer run and another tab's save; the others receive nothing; a board whose 30 days end is still deleted; the next attempt is admitted, after a new reading if nobody was in the room; with an earlier connection of the tab, alone and with others: its stroke is ended and saved and the tab counts as having left; **the join's last write failing**: the tab is admitted with no notice, and the timer records the visit and the return within 60 seconds (FR-22, FR-30) |
 | `stroke_outbox_test.dart` | Every row of FR-23 and FR-32, with and without the notice, for a room brought back with a record, without one, and ended, except the states D3 rules out (below); second losses; FR-33's roundings; FR-34 |
 | `strokes_test.dart` | The random order test (P3, P9) extended with failing saves, restarts, everyone leaving and deletion, 300 seeds: all boards end the same, no change twice, only what the tables allow is lost, and **at every step a tab without the notice knows as applied only what is saved** (spec Q30) |
-| `room_client_test.dart` | The notice in every state; the can't-load message through every outcome of FR-21, a late answer ignored; `wake` sent; notice at the loss with a second loss; leave confirmation; an updated tab |
+| `room_client_test.dart` | The notice in every state; the can't-load message through every outcome of FR-21, a late answer ignored, for a tab Connecting and one Reconnecting with unsent changes: shown with the status within its time, and the tab admitted without a reload (FR-27; spec Q34; the tab can't tell whether the room or the entry sent `unreadable`); `wake` sent; notice at the loss with a second loss; leave confirmation; an updated tab |
 | `board_screen_test.dart` | Texts, one to three boxes readable together, presses and moves with each tool, announcements, contrast |
 
 Existing tests that change because the spec changes: "Room lifetime", "Heartbeat" (now `tick`), "identities start at 0 again", "a lone tab's readmission", the ones driving pings through the alarm, "keeps a tab's last 1000 answers … 100 tabs" (new order).
 
 **Checked, not staged (Q2; spec Q30, completion criteria):** a tab without the notice that knows a change was applied although its save failed: S5 and R4 without the notice for a change known applied, FR-22's last point in that case, and Q27's contrast (no record, no notice, a stroke known applied). The `room.test.ts` order test and the `strokes_test.dart` check at every step replace them. This rests on F7, which the probe observed.
 
-**Still not testable as the spec words it, in route A:** "a stroke end and a removal applied while the catch-up save is running" (FR-25; completion criteria; its edge case), since a save is one uninterrupted step. The test shows instead that an end handled right after a catch-up is saved by its own save, with the notice up until then. This was not part of Q2: see Q9. (In route B it can arise and is tested.)
+**Not staged, because it can't arise (Q9; spec Q33):** a stroke end or a removal applied while the catch-up save is running, since a save is one uninterrupted step. As the amended criterion asks, the test handles a stroke end and a removal right after a catch-up, and each is saved by its own save. The notice stays until everything applied so far is saved (FR-19; Definitions: saved again). That is normally the catch-up save itself, so the notice may already be gone when the later change is applied and saved. If that later save fails, saving has failed again and the notice shows again.
 
 ## Principles check
 | P | Result |
 |---|---|
-| P1, P13 | Unchanged; a new board waits only while reads fail (spec) |
+| P1, P13 | A link still opens a board with no install or account. While the day's writes or reads are used up, a board nobody is in, a new one included, can't be opened and waits (spec Context, FR-20; Q34) |
 | P2 | One's own drawing never waits |
 | P3 | Server order unchanged; the order test covers bringing back |
 | P4 | Exactly the spec's exceptions, as amended (spec Q29), and FR-15 holds at the daily write limit (the probe; unknown at the other four limits, accepted: spec Q32). The limit under Damage (a row missing altogether) is stated |
@@ -472,11 +513,63 @@ Conflicts: none with the constitution as such; what the spec may not get is in t
 
 ## What the spec may not get
 Reported, not changed; each goes to the user if it happens.
-1. **FR-20 and FR-21 at the daily write limit**, for a room nobody is in: met by the entry's answer (D17; Q10), once spec change 3 is approved.
-2. **FR-25's catch-up criterion** in route A (Q9).
-3. **At the four limits the probe leaves out**, if the provider stops rooms there instead of returning an error: FR-15, FR-19 and FR-25 (total storage), FR-20 and FR-21 (daily reads), and rooms in use, joins and FR-12's and FR-30's steps at any of them. If deleting does not work, or does not free space, once the total storage is full, saving could keep failing in every room with no recovery by itself. The user has already accepted this risk (spec Q32, change 2, 2026-12-24), so it holds back nothing before approval; it shows only if the live site reaches one of them.
+1. **Joining a room in use at the daily write limit** (spec, Edge cases: "a tab that joins one gets in"): expected from the design, not observed by the probe ("Server: join"). If it fails, the tab shows the can't-load message until the limit lifts.
+2. **At the four limits the probe leaves out**, if the provider stops rooms there instead of returning an error: FR-15, FR-19 and FR-25 (total storage), FR-20 and FR-21 (daily reads, also if the failure of a room that can't start does not reach the entry, spec Q34), and rooms in use, joins and FR-12's and FR-30's steps at any of them. If deleting does not work, or does not free space, once the total storage is full, saving could keep failing in every room with no recovery by itself. The user has already accepted this risk (spec Q32, change 2, 2026-12-24), so it holds back nothing before approval; it shows only if the live site reaches one of them.
 
-FR-30's lost alarm is no longer here: the user accepted it (Q7; spec Q29). Nor are FR-15 at the daily write limit, FR-1 and NFR-1 for the worst case, and D9 with FR-3: the probe settled them.
+FR-30's lost alarm is no longer here: the user accepted it (Q7; spec Q29). Nor are FR-15 at the daily write limit, FR-1 and NFR-1 for the worst case, and D9 with FR-3: the probe settled them. Spec change 3 settled the other two: FR-20 and FR-21 for a room nobody is in at the daily write limit, met by the entry's answer (D17; Q10, spec Q34), and FR-25's catch-up criterion (Q9, spec Q33). Q11's answer settled FR-20 when the room's own code fails partway through a join (D18), but for two narrow cases: a join that fails partway after removing an earlier connection of the same tab, and a call that fails after the room has answered. The user accepted both (Q12), and spec change 4 (spec Q35, approved 2026-12-29) writes them into FR-20 as exceptions, so FR-20 as amended is met in these two cases as well.
+
+## FR coverage
+Built from this plan's own sections. "Runs" are the deployed checks and measurement runs (Tools). G1 to G7 are the gaps listed below the table. Task numbers are those under "Order of work and task list".
+
+| FR | Implemented in | Tested in | Task |
+|---|---|---|---|
+| FR-1 | `saved.ts` (`decodeKept`), `index.ts` (join: the reading) | `saved.test.ts`, `room.test.ts`, `strokes_test`; runs | 2, 3 |
+| FR-2 | `index.ts` (save; last participant removed) | `room.test.ts`; runs; G3 | 3 |
+| FR-3 | `index.ts` (each change saved before it is forwarded, D3) | `room.test.ts` (right after an end and a removal); runs (a board drawn before the upload) | 3, 8, 10 |
+| FR-4 | `saved.ts` (erased parts), `index.ts` | `saved.test.ts`, `room.test.ts`, `strokes_test`; runs | 2, 3 |
+| FR-5 | `saved.ts` (identity order, `firstIdentity`) | `saved.test.ts`, `strokes_test` | 2, 3 |
+| FR-6 | `saved.ts`, `index.ts` (today's count, over the brought-back board) | `room.test.ts` (full board); runs (`002 FR-21`) | 2, 3, 8 |
+| FR-7 | `index.ts` (starts and points never saved), `stroke_outbox.dart` (S1, S5) | `stroke_outbox_test`, `strokes_test`; G3 | 3, 6 |
+| FR-8 | `index.ts` (`life` kept), `stroke_outbox.dart` | `stroke_outbox_test`; runs (`004 FR-17`); G4 | 3, 6, 8 |
+| FR-9 | `index.ts` (`room.version`) | `room.test.ts` (a new version); runs; second deploy | 3, 5, 10 |
+| FR-10 | `saved.ts` (format 1) | `saved.test.ts` | 2 |
+| FR-11 | `index.ts` (nothing written before the first save) | `room.test.ts` (a visit writes nothing); G5 | 3 |
+| FR-12 | `saved.ts` (`alarmStep`, `nextSlot`), `index.ts` (alarm; D14) | `saved.test.ts`, `room.test.ts` | 2, 5 |
+| FR-13 | `index.ts` (today's checks, before any save) | G1 | 3 |
+| FR-14 | Existing code of spec 005 (refusal for the version), unchanged; `index.ts` as FR-7 | `room_client_test` (an updated tab); second deploy; G2 | 3, 7, 10 |
+| FR-15 | `index.ts` (save, D5) | `room.test.ts`, `strokes_test` | 4, 6 |
+| FR-16 | `board_screen.dart` | `board_screen_test`; G6 | 7 |
+| FR-17 | `check-deployed.mjs`, `measure.mjs` | Runs (each joins its rooms again and checks that they are empty) | 8, 9, 10 |
+| FR-18 | `index.ts`, `worker-configuration.d.ts`, `measure.mjs`, `deploy.yml`, `measure.yml` | `room.test.ts` (measurement rooms); G7 | 8, 9 |
+| FR-19 | `index.ts` (`saving`, `welcome.unsaved`), `room_client.dart`, `board_screen.dart` | `room.test.ts` (with the order, D9), `room_client_test` | 1, 4, 7 |
+| FR-20 | `index.ts` (join: one reading, refusal, undo D18; entry D17) | `room.test.ts` | 3, 4, 5 |
+| FR-21 | `room_client.dart`, `board_screen.dart` | `room_client_test`, `board_screen_test` | 1, 7 |
+| FR-22 | `saved.ts` (`toDrop`, `atRestart`, `encodeRecord`), `logic.ts` (`TabLog`), `index.ts` (presence) | `saved.test.ts`, `room.test.ts` (a return recorded late), `strokes_test`; G4 | 2, 5 |
+| FR-23 | `stroke_outbox.dart` (`readmit`), `room_client.dart` | `stroke_outbox_test`, `strokes_test`, `room_client_test` (a second loss) | 6, 7 |
+| FR-24 | `saved.ts` (`firstIdentity`, D6), `index.ts` | `saved.test.ts`; G3 | 2, 3, 4 |
+| FR-25 | `index.ts` (save, timer) | `room.test.ts` | 4 |
+| FR-26 | `room_client.dart` | `room_client_test` | 7 |
+| FR-27 | `room_client.dart`, `board_screen.dart` | `room_client_test` | 7 |
+| FR-28 | `board_screen.dart` | `board_screen_test` | 7 |
+| FR-29 | `saved.ts` (`decodeKept`, `readVisit`, `alarmStep`), `index.ts` | `saved.test.ts`, `room.test.ts` | 2, 4, 5 |
+| FR-30 | `saved.ts` (`alarmStep`), `index.ts` (timer, alarm, `deleteAll()`) | `saved.test.ts`, `room.test.ts` | 2, 5 |
+| FR-31 | Protocol; `logic.ts` (`savedAnswers`), `index.ts` (`ready`), `room_client.dart` (`wake`), D9 | `logic.test.ts`, `stroke_outbox_test`, `room_client_test`; G4 | 1, 3, 6, 7 |
+| FR-32 | `stroke_outbox.dart` (`readmit`, R1 to R4) | `stroke_outbox_test`, `strokes_test` | 6 |
+| FR-33 | `stroke_outbox.dart` (`readmit`) | `stroke_outbox_test`, `strokes_test` | 6 |
+| FR-34 | `stroke_outbox.dart` (`hasUnsent`), `room_client.dart` | `stroke_outbox_test`, `room_client_test` (leave confirmation) | 6, 7 |
+| NFR-1 | `measure.mjs`, `deploy.yml` (D13) | Runs, with `welcome.wake` as evidence | 8, 9, 10 |
+| NFR-2 | D4, D14, D15; no code of its own | Estimates; the provider's dashboard after one check run and one measurement run | 10 |
+| NFR-3 | D3; `measure.mjs`, `check-deployed.mjs` | Runs | 8, 9, 10 |
+| NFR-4 | `board_screen.dart` | `board_screen_test` | 7 |
+
+**Gaps found.** Every FR and NFR has an implementation and a task. FR-13 has no test at all in "Testing strategy", and six other places lack a test that the spec's completion criteria ask for by name. They are missing from this plan, not from the spec; tasks.md is to name each one in the task given:
+- **G1, FR-13** (task 3, `room.test.ts`): discarded, refused and ignored messages leave nothing on what is kept.
+- **G2, FR-14** (tasks 3 and 7): a tab with unsent changes and a stroke in progress, refused after a deploy, sends none of them; the board after the reload has everything saved before and nothing of that stroke. "An updated tab" names only part of it, and the files table names no file for FR-14, since its code already exists.
+- **G3, FR-2, FR-7, FR-24 on the server** (tasks 3 and 4, `room.test.ts`): the last participant leaving while drawing (the ended stroke is saved); a restart while drawing (the stroke is not on the board); lost identities never given again, over several restarts and while saving fails, and an old removal of one erasing nothing.
+- **G4, FR-8, FR-22, FR-31 on the server** (tasks 3 and 5, `room.test.ts`): what a returning tab gets with the current `wake`, with an earlier one and with no record (replay, `first`, `saved`, the cut), after everyone left and after a restart; and no message added while people draw.
+- **G5, FR-11** (task 3, `room.test.ts`): a room whose every stroke was erased keeps its record and no strokes.
+- **G6, FR-16** (task 7, `board_screen_test`): neither new box shows while saving and reading work.
+- **G7, FR-18** (task 9, `tools/measure.test.mjs`): the tool's reaction to a room that ended or is not a measurement room. The file is in the files table but not in "Testing strategy".
 
 ## Route B (not chosen)
 The probe saw no reset, so this is kept only as a record.
@@ -485,26 +578,28 @@ What changes from route A: a class `RoomStore` (in `server/src/index.ts`) with i
 
 ## Order of work and task list (proposal; tasks.md follows once the plan is approved)
 Before approval:
-1. Done: the user approved spec change 1 (`spec-change-1.md`) on 2026-12-22 and spec change 2 (`spec-change-2.md`) on 2026-12-24.
+1. Done: the user approved spec change 1 (`spec-change-1.md`) on 2026-12-22, spec change 2 (`spec-change-2.md`) on 2026-12-24 and spec change 3 (`spec-change-3.md`) on 2026-12-29.
 2. Done: the probe ran, 2026-12-26 to 2026-12-29, and its results are in `provider-probe-results.md`. The user accepted them on 2026-12-29.
 3. Done: this plan updated to route A, figures included (2026-12-29).
-4. Done: the user answered Q9 and Q10, (a) for both (2026-12-29). Next: spec change 3 is written from them, and the user approves it.
-5. The user approves the plan; then tasks.md.
+4. Done: the user answered Q9 and Q10, (a) for both, and this plan is updated to the spec as change 3 amends it (2026-12-29).
+5. Done: the user answered Q11, (a), and this plan is updated to it (D18), with its FR coverage added (2026-12-29).
+6. Done: the user answered Q12, (a), and approved spec change 4 (`spec-change-4.md`), written from it, which is applied in spec.md (2026-12-29). No design, code or task change.
+7. Next, in the next session: the user's approval of this plan; then tasks.md.
 
 | # | Task | Leaves working |
 |---|---|---|
 | 1 | Protocol fields; join with `wake`; `saving`, `unreadable` | Everything as today |
 | 2 | `saved.ts` with its tests, slots and alarm steps; the CPU timing test (F12) | As today; not used yet |
 | 3 | Room: timer in memory, save each change, read at a join, identities, `wake` and `saved` in the answers | Boards survive; old readmission logic in tabs |
-| 4 | Room: failing saves and retries, refused joins, damage | Failures handled on the server |
-| 5 | Room: records' order and limits, presence, slot alarm, 30-day deletion with `deleteAll()` | Server complete except measurement rooms |
+| 4 | Room: failing saves and retries, refused joins (the entry's answer, D17, and the undo of a join that fails partway, D18, included), damage | Failures handled on the server |
+| 5 | Room: records' order and limits, presence (at a join, its last step: D18), slot alarm, 30-day deletion with `deleteAll()` | Server complete except measurement rooms |
 | 6 | Outbox: the tables, and the extended order test | Pure client logic complete |
 | 7 | RoomClient and BoardScreen: both messages, notice at the loss, `wake` | Feature complete locally |
 | 8 | Measurement rooms, deployed checks (with the heartbeat check), `deploy.yml` with the secret file and the NFR-1 (b) input | Ready to deploy |
 | 9 | `measure.mjs`, `measure.yml` | Ready to measure |
 | 10 | Two deploys, measurements, acceptance, documents | Spec accepted |
 
-**Route A: ten tasks, the limit.** Tasks 3, 5 and 6 are the ones most likely to be too big for one session; if one has to be split, the spec would need splitting instead.
+**Route A: ten tasks, the limit.** Tasks 3, 5 and 6 are the ones most likely to be too big for one session, and task 3 also gets most of the tests under "Gaps found" (G1 to G5, in whole or in part); if one has to be split, the spec would need splitting instead.
 
 **Route B: eleven tasks** (task 3 splits into "the store object and its calls" and "the room saving through it, with its outgoing queue"). That is over the limit, so the spec would have to be split before tasks.md is written. The natural cut is measurement rooms and the tools (8, 9) after the feature, but spec 006's acceptance (NFR-1, NFR-3) needs them, so the split also moves those completion criteria: a spec change for the user.
 
@@ -517,8 +612,13 @@ Before approval:
 
 **Not probed.**
 - What happens at the daily limits on requests, on time in memory and on reads, and at the total storage: recorded as unknown, and the risk accepted by the user (spec Q32, change 2, 2026-12-24), so not an open question. The documentation says only that further operations "may fail with an error" (PF2, PF3) and, for the daily reads, that an object not in memory can't start (DO pricing, 2026-12-23; Q10). Nothing in this plan takes these limits to behave as the probe shows for the daily writes. In full: "The four limits the probe leaves out".
+- A new connection to a room in use at the daily write limit: expected to get in, not observed ("Server: join"). It holds back nothing.
 - F18 (route B only): the largest answer a call between Durable Objects can return; not in the provider facts.
 
-**For the user.**
-- Q9 (**answered by the user 2026-12-29: (a)**; spec change 3 still to be written and approved). **FR-25's "applied while the catch-up save is running".** In route A a save is one uninterrupted step, so no stroke end or removal can be applied while it runs: the completion criterion "a stroke end and a removal applied while the catch-up save is running" and its edge case can't be staged. (a) Test instead that a stroke end and a removal handled right after a catch-up are saved by their own save, with the notice up until then: a spec change to that criterion, in the same way as Q2. (b) Keep the criterion and stage it on the pure functions only. Recommended: (a). It changes no outcome. Settled together with the route, as spec change 3 if (a).
-- Q10 (**answered by the user 2026-12-29: (a)**; spec change 3 still to be written and approved). **Opening a room nobody is in once the day's writes are used up.** The probe confirmed what the documentation says since 2026-12-23: the room's object can't start until the limit lifts. This includes new boards, and rooms that restart meanwhile. FR-20 already asks that the tab be told why, "for any other reason" included, but the spec's edge cases expect only saves to fail at this limit. (a) The Worker's entry answers `unreadable` in the room's place (D17), so the tab shows the can't-load message and gets in by itself later; the spec gains the edge case. When a room fails to answer for another reason, the tab shows the same message until its next attempt. (b) No message: the tab shows only Connecting… or Reconnecting…, and FR-20 gets an exception. Recommended: (a). It should also cover the daily limit on reads, if the error arrives in the same way, which is not known (spec Q32).
+**For the user.** No question is open. This plan awaits the user's approval, which the user left for the next session.
+
+Closed, as they were put:
+- Q12 (**closed: answered by the user 2026-12-29, (a), "Accept both"**; spec Q35, change 4, approved 2026-12-29; raised 2026-12-29 while working Q11's answer through). **What is left of FR-20's "change nothing that is kept" and "not a visit".** Two narrow cases stay after D18. (1) A tab reconnects, its new join removes its earlier connection, and then the join fails partway: the earlier connection's stroke stays ended and saved, and its leaving is recorded. The server would have recorded the same within 30 seconds of the drop. (2) The room admits the tab, but its answer never reaches the entry, which then tells the tab that the board can't be loaded: the visit is recorded, so the board can be kept up to 30 days longer, and an unused connection stays in the room for up to 30 seconds. Whether (2) can happen is not in the provider facts. (a) Accept both; one sentence in FR-20 says so, a small spec change. (b) Close (2) as well, by recording the visit only once the tab is heard from: more code, and a real visit that ends before that would not count, against FR-12's "however briefly". (1) can't be closed without sending the tab a stroke's end before it is saved, which D3 and D9 rule out. Recommended: (a). It changes no code and no task, so it can be answered together with the plan's approval.
+- Q11 (**closed: answered by the user 2026-12-29, (a), "Close the gap"**; D18; no spec change; raised 2026-12-29 by spec change 3). **A room whose join fails halfway.** FR-20 now says that an attempt the room can't answer changes nothing that is kept and is not a visit. If the room can't start, that holds. But the join above registers the tab and records the visit before it sends the board. If its code failed after that, the entry would answer `unreadable` although the visit was recorded, and the tab would count as a participant until the timer drops it. No cause for such a failure is known; it would take an unexpected error in the room's code. (a) If anything fails after the tab is registered, the join takes it out again, and it writes what is pending as its last step; one more test. (b) Leave it, as a narrow gap in FR-20: the effect is a board kept up to 30 days longer. Recommended: (a). It is a few lines, and meets FR-20 as approved. Working it through left the two cases in Q12.
+- Q9 (**closed: answered by the user 2026-12-29, (a)**; spec Q33, change 3, approved 2026-12-29). **FR-25's "applied while the catch-up save is running".** In route A a save is one uninterrupted step, so no stroke end or removal can be applied while it runs: the completion criterion "a stroke end and a removal applied while the catch-up save is running" and its edge case can't be staged. (a) Test instead that a stroke end and a removal handled right after a catch-up are saved by their own save, with the notice up until then: a spec change to that criterion, in the same way as Q2. (b) Keep the criterion and stage it on the pure functions only. Recommended: (a). It changes no outcome. "Until then" is made precise in the spec: until everything applied so far is saved (Testing).
+- Q10 (**closed: answered by the user 2026-12-29, (a)**; spec Q34, change 3, approved 2026-12-29). **Opening a room nobody is in once the day's writes are used up.** The probe confirmed what the documentation says since 2026-12-23: the room's object can't start until the limit lifts. This includes new boards, and rooms that restart meanwhile. FR-20 already asks that the tab be told why, "for any other reason" included, but the spec's edge cases expect only saves to fail at this limit. (a) The Worker's entry answers `unreadable` in the room's place (D17), so the tab shows the can't-load message and gets in by itself later; the spec gains the edge case. When a room fails to answer for another reason, the tab shows the same message until its next attempt. (b) No message: the tab shows only Connecting… or Reconnecting…, and FR-20 gets an exception. Recommended: (a). It should also cover the daily limit on reads, if the error arrives in the same way, which is not known (spec Q32).
