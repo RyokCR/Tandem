@@ -46,7 +46,7 @@ const randomLife = () => {
   return (hi & 0x1fffff) * 2 ** 32 + lo;
 };
 
-// One instance per room ID (idFromName). Nothing is stored except the alarm, so a room
+// One instance per room ID (idFromName). Nothing is stored, not even an alarm (spec 006 FR-11), so a room
 // ends with its last participant (FR-22). Participants use the standard WebSocket API, so
 // the object stays in memory while any is connected (002 D2, reversing 001-D6).
 export class Room extends DurableObject<Env> {
@@ -61,6 +61,8 @@ export class Room extends DurableObject<Env> {
   // Both cleared when the room life ends.
   life: number | null = null;
   readonly tabs = new Map<string, TabLog>();
+  // Spec 006 D4: runs tick while anyone is in the room, null otherwise.
+  private timer: ReturnType<typeof setInterval> | null = null;
 
   private broadcast(from: WebSocket, m: Message) {
     for (const ws of this.participants.keys()) if (ws !== from) send(ws, m); // FR-11
@@ -83,6 +85,7 @@ export class Room extends DurableObject<Env> {
     this.life ??= randomLife(); // a room life starts
     const tab = j.tab;
     this.participants.set(server, { color, lastSeenMs: Date.now(), cursorWindow: [], strokeWindow: [], drawing: null, tab, conn: tab === null ? 0 : j.conn }); // FR-24
+    this.timer ??= setInterval(() => this.tick(Date.now()), PING_INTERVAL_MS);
     server.addEventListener("message", (e) => this.onMessage(server, e.data));
     server.addEventListener("close", () => this.remove(server)); // FR-14, FR-25
     server.addEventListener("error", () => this.remove(server));
@@ -114,7 +117,6 @@ export class Room extends DurableObject<Env> {
       }
     }
     if (log) send(server, log.cut ? { type: "ready", stroke: log.cut.stroke, count: log.cut.count } : { type: "ready" }); // D5
-    if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now() + PING_INTERVAL_MS);
     return new Response(null, { status: 101, webSocket: client });
   }
 
@@ -185,14 +187,15 @@ export class Room extends DurableObject<Env> {
     this.broadcast(ws, m.type === "cursor" ? { type: "cursor", color: p.color, x: m.x, y: m.y } : { type: "hide", color: p.color });
   }
 
-  // FR-15, FR-25 (D5)
-  async alarm() {
-    const now = Date.now();
+  // Nothing sets an alarm yet, but one an earlier build left may still run (spec 006 T10 gives it its work).
+  async alarm() {}
+
+  // FR-15, FR-25; spec 006 D4: every PING_INTERVAL_MS while anyone is in the room.
+  tick(now: number) {
     for (const [ws, p] of this.participants) {
       if (isStale(p.lastSeenMs, now)) this.remove(ws);
       else send(ws, { type: "ping" });
     }
-    if (this.participants.size > 0) await this.ctx.storage.setAlarm(now + PING_INTERVAL_MS);
   }
 
   // Spec 004 FR-13 (D4): answers to a keyed participant's starts, in order.
@@ -220,6 +223,8 @@ export class Room extends DurableObject<Env> {
     }
     this.broadcast(ws, { type: "hide", color: p.color });
     if (this.participants.size === 0 && !keepLife) {
+      if (this.timer !== null) clearInterval(this.timer);
+      this.timer = null;
       this.strokes.clear(); // 002 FR-21, FR-22
       this.nextStroke = 0; // safe: no connection outlives the room (003 D2)
       this.tabs.clear(); // spec 004: the room life ends

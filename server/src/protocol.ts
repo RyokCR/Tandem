@@ -1,14 +1,16 @@
 /**
  * Every message between client and server (specs/001-shared-room-live-cursors/plan.md,
  * specs/002-freehand-strokes/plan.md, specs/003-eraser/plan.md,
- * specs/004-reconnecting/plan.md and specs/005-partial-erasing/plan.md, Protocol). Join
- * address: /ws/<roomId>?v=<version> (keyless) or
- * /ws/<roomId>?tab=<key>&conn=<n>&seen=<n>&v=<version>, each key exactly once: v is the
- * tab's version, 1 to 64 characters of A-Z a-z 0-9 - _, required in every join; tab is 22
- * characters of A-Z a-z 0-9 - _ (the room ID rule, protocol/room-ids.json); conn and seen
- * are decimal integers 0-9007199254740991 with no sign, no leading zero (except 0 itself)
- * and no other characters. Any other query is refused with HTTP 400; a join stating another
- * version than the server's gets outdated, then the socket is closed.
+ * specs/004-reconnecting/plan.md, specs/005-partial-erasing/plan.md and
+ * specs/006-saved-boards/plan.md, Protocol). Join address: /ws/<roomId>?v=<version>
+ * (keyless) or /ws/<roomId>?tab=<key>&conn=<n>&seen=<n>[&wake=<n>]&v=<version>, each key
+ * exactly once, wake optional: v is the tab's version, 1 to 64 characters of A-Z a-z 0-9 -
+ * _, required in every join; tab is 22 characters of A-Z a-z 0-9 - _ (the room ID rule,
+ * protocol/room-ids.json); conn, seen and wake are decimal integers 0-9007199254740991 with
+ * no sign, no leading zero (except 0 itself) and no other characters; wake is the one of
+ * the tab's last full connection, 0 or left out if it had none. Any other query is refused
+ * with HTTP 400; a join stating another version than the server's gets outdated, then the
+ * socket is closed.
  */
 export interface Message {
     color?: number;
@@ -17,9 +19,17 @@ export interface Message {
      */
     count?: number;
     /**
+     * The number of the tab's start that saved[0] answers (ready).
+     */
+    first?: number;
+    /**
      * The room life's random name (keyed welcome).
      */
     life?: number;
+    /**
+     * True in a measurement room, left out in any other (welcome).
+     */
+    measure?: boolean;
     /**
      * Erased parts (erase), one entry per identity in strokes, at the same index. "" removes
      * the whole stroke. "<s>:<d>" removes parts: s is a decimal 0-999 with no leading zero, d
@@ -35,6 +45,12 @@ export interface Message {
     parts?:  string[];
     points?: number[];
     /**
+     * saved[i] is the identity under which the tab's start number first + i was saved, -1 if it
+     * was not (ready). first and saved are both left out when the room has no record of the
+     * tab, or stayed alive since its last full connection.
+     */
+    saved?: number[];
+    /**
      * The stroke's identity: given by the server in acceptance order, never reused while the
      * room exists.
      */
@@ -45,12 +61,20 @@ export interface Message {
     strokes?: number[];
     type:     MessageType;
     /**
+     * Whether saving the board fails now (welcome, saving).
+     */
+    unsaved?: boolean;
+    /**
      * The server's version (welcome, outdated).
      */
     version?: string;
-    width?:   number;
-    x?:       number;
-    y?:       number;
+    /**
+     * A random number, new each time the room starts or its board is read back (keyed welcome).
+     */
+    wake?:  number;
+    width?: number;
+    x?:     number;
+    y?:     number;
 }
 
-export type MessageType = "welcome" | "full" | "cursor" | "hide" | "ping" | "pong" | "start" | "points" | "end" | "accepted" | "refused" | "erase" | "ready" | "outdated";
+export type MessageType = "welcome" | "full" | "cursor" | "hide" | "ping" | "pong" | "start" | "points" | "end" | "accepted" | "refused" | "erase" | "ready" | "outdated" | "saving" | "unreadable";

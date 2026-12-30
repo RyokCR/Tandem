@@ -16,6 +16,7 @@ import {
   MAX_DEPARTED_TABS,
   parseJoin,
   replayFrom,
+  savedAnswers,
   type TabLog,
   MAX_ERASE_STROKES,
   MAX_STROKE_ID,
@@ -436,11 +437,11 @@ describe("parseJoin (spec 004 FR-22, P10; plan D1; spec 005 FR-32, plan D7)", ()
   });
 
   it.each([
-    [q(key, "0", "0"), { tab: key, conn: 0, seen: 0, v: "dev" }],
-    [q(key, "9007199254740991", "9007199254740991"), { tab: key, conn: 9007199254740991, seen: 9007199254740991, v: "dev" }],
-    [q(key, "12", "3"), { tab: key, conn: 12, seen: 3, v: "dev" }],
-    [`?seen=3&v=x&conn=12&tab=${key}`, { tab: key, conn: 12, seen: 3, v: "x" }],
-    [`?v=x&seen=3&conn=12&tab=${key}`, { tab: key, conn: 12, seen: 3, v: "x" }],
+    [q(key, "0", "0"), { tab: key, conn: 0, seen: 0, wake: 0, v: "dev" }],
+    [q(key, "9007199254740991", "9007199254740991"), { tab: key, conn: 9007199254740991, seen: 9007199254740991, wake: 0, v: "dev" }],
+    [q(key, "12", "3"), { tab: key, conn: 12, seen: 3, wake: 0, v: "dev" }],
+    [`?seen=3&v=x&conn=12&tab=${key}`, { tab: key, conn: 12, seen: 3, wake: 0, v: "x" }],
+    [`?v=x&seen=3&conn=12&tab=${key}`, { tab: key, conn: 12, seen: 3, wake: 0, v: "x" }],
   ])("accepts %s", (search, expected) => expect(parseJoin(search)).toEqual(expected));
 
   const v64 = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
@@ -448,12 +449,12 @@ describe("parseJoin (spec 004 FR-22, P10; plan D1; spec 005 FR-32, plan D7)", ()
     expect(v64).toHaveLength(64);
     for (const v of ["a", "-", "_", "0", v64]) {
       expect(parseJoin(`?v=${v}`), v).toEqual({ tab: null, v });
-      expect(parseJoin(q(key, "1", "2", v)), v).toEqual({ tab: key, conn: 1, seen: 2, v });
+      expect(parseJoin(q(key, "1", "2", v)), v).toEqual({ tab: key, conn: 1, seen: 2, wake: 0, v });
     }
   });
 
   it.each(fixture.valid)("accepts the valid room ID %j as a key", (id) =>
-    expect(parseJoin(q(id, "0", "0"))).toEqual({ tab: id, conn: 0, seen: 0, v: "dev" }),
+    expect(parseJoin(q(id, "0", "0"))).toEqual({ tab: id, conn: 0, seen: 0, wake: 0, v: "dev" }),
   );
 
   // Spec 005 FR-32: a join without v (spec 001-003's empty query and spec 004's keyed query,
@@ -510,6 +511,25 @@ describe("parseJoin (spec 004 FR-22, P10; plan D1; spec 005 FR-32, plan D7)", ()
     ["no ?", "&" + q(key, "0", "0").slice(1)],
     ["only ?", "?"],
   ])("rejects %s", (_, search) => expect(parseJoin(search)).toBeNull());
+
+  // Spec 006 FR-31, plan D8, D10: the number of the tab's last full connection, optional.
+  it.each([
+    ["0", `?tab=${key}&conn=1&seen=2&wake=0&v=dev`, 0],
+    ["2^53 - 1", `?tab=${key}&conn=1&seen=2&wake=9007199254740991&v=dev`, 9007199254740991],
+    ["in any place", `?wake=7&v=dev&seen=2&conn=1&tab=${key}`, 7],
+    ["left out (a spec 005 tab): 0", q(key, "1", "2"), 0],
+  ])("wake %s", (_, search, wake) => expect(parseJoin(search)).toEqual({ tab: key, conn: 1, seen: 2, wake, v: "dev" }));
+
+  it.each([
+    ...["", "-1", "+1", "01", "1.0", "1e3", "a", "%31", "9007199254740992", "1=1"].map((w) => [`wake "${w}"`, `${q(key, "0", "0")}&wake=${w}`]),
+    ["wake without =", `${q(key, "0", "0")}&wake`],
+    ["wake repeated", `${q(key, "0", "0")}&wake=1&wake=1`],
+    ["wake and an extra key", `${q(key, "0", "0")}&wake=1&x=1`],
+    ["wake in place of seen", `?tab=${key}&conn=0&wake=1&v=dev`],
+    ["wake without tab (keyless)", "?wake=1&v=dev"],
+    ["wake without tab (conn and seen there)", "?conn=0&seen=0&wake=1&v=dev"],
+    ["wake without v", `?tab=${key}&conn=0&seen=0&wake=1`],
+  ])("rejects %s", (_, search) => expect(parseJoin(search)).toBeNull());
 });
 
 describe("answer log (spec 004 FR-13, FR-23; plan D4)", () => {
@@ -563,6 +583,22 @@ describe("answer log (spec 004 FR-13, FR-23; plan D4)", () => {
     expect(replayFrom(log(2, [10, null, 12, 13]), 6)).toEqual([]);
     expect(replayFrom(log(2, [10, null, 12, 13]), 1000)).toEqual([]);
     expect(replayFrom(log(0, []), 0)).toEqual([]);
+  });
+
+  // Spec 006 FR-31, plan Protocol (ready).
+  it("savedAnswers of an empty log is empty, from the log's first", () => {
+    expect(savedAnswers(log(0, []))).toEqual({ first: 0, saved: [] });
+    expect(savedAnswers(log(4, []))).toEqual({ first: 4, saved: [] });
+  });
+
+  it("savedAnswers gives -1 for a null answer and keeps identity 0, without changing its input", () => {
+    const l = log(0, [0, null, 12, null]);
+    expect(savedAnswers(l)).toEqual({ first: 0, saved: [0, -1, 12, -1] });
+    expect(l).toEqual(log(0, [0, null, 12, null]));
+  });
+
+  it("savedAnswers counts from a first above 0", () => {
+    expect(savedAnswers(log(3, [null, 9]))).toEqual({ first: 3, saved: [-1, 9] });
   });
 });
 

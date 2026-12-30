@@ -1,7 +1,7 @@
 import { env, exports } from "cloudflare:workers";
-import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { runInDurableObject } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
-import { encodeRuns } from "../src/logic";
+import { encodeRuns, PING_INTERVAL_MS } from "../src/logic";
 import type { Message } from "../src/protocol";
 
 const newId = () => crypto.randomUUID().replaceAll("-", "").slice(0, 22);
@@ -216,12 +216,12 @@ describe("Room lifetime (FR-22)", () => {
 });
 
 describe("Heartbeat (FR-15, FR-25)", () => {
-  it("the alarm pings participants, removes stale ones with a hide, and stops when the room is empty", async () => {
+  // Spec 006 FR-11, plan D4: tick runs on a timer in memory, never the storage alarm.
+  it("tick pings participants and removes stale ones with a hide", async () => {
     const id = newId();
     const stub = stubFor(id);
     const a = await join(id);
     const b = await join(id);
-    expect(await runInDurableObject(stub, (_, s) => s.storage.getAlarm())).not.toBeNull();
 
     // a has not answered for 16 s; b's lastSeenMs is set to 0 and then refreshed by a pong.
     await runInDurableObject(stub, (room) => {
@@ -235,22 +235,70 @@ describe("Heartbeat (FR-15, FR-25)", () => {
       }),
     );
 
-    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    await runInDurableObject(stub, (room) => room.tick(Date.now()));
     const got = (await b.count(3)).slice(1);
     expect(got).toHaveLength(2);
     expect(got).toContainEqual({ type: "ping" });
     expect(got).toContainEqual({ type: "hide", color: a.color });
     await a.closed();
     expect(a.received).toHaveLength(1);
-    expect(await runInDurableObject(stub, (_, s) => s.storage.getAlarm())).not.toBeNull();
 
-    // The last participant goes stale: removed, and no further alarm.
+    // The last participant goes stale: removed.
     await runInDurableObject(stub, (room) => {
       for (const p of room.participants.values()) p.lastSeenMs = Date.now() - 16_000;
     });
-    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    await runInDurableObject(stub, (room) => room.tick(Date.now()));
     await b.closed();
-    expect(await runInDurableObject(stub, (_, s) => s.storage.getAlarm())).toBeNull();
+    expect(await runInDurableObject(stub, (room) => room.participants.size)).toBe(0);
+  });
+
+  it("the timer runs tick every PING_INTERVAL_MS while anyone is in the room, once however many join, and stops when it is empty", async () => {
+    const id = newId();
+    const stub = stubFor(id);
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      const pass = (ms: number) => runInDurableObject(stub, () => void vi.advanceTimersByTime(ms));
+      const empty = () => vi.waitFor(() => runInDurableObject(stub, (room) => expect(room.participants.size).toBe(0)));
+      const a = await join(id);
+      await pass(PING_INTERVAL_MS / 2);
+      const b = await join(id); // starts no second timer, and does not put the first one off
+      await pass(PING_INTERVAL_MS / 2 - 1);
+      await sleep(50);
+      expect([a.received.length, b.received.length]).toEqual([1, 1]);
+      await pass(1);
+      await a.count(2);
+      await b.count(2);
+      await pass(PING_INTERVAL_MS);
+      expect((await a.count(3)).slice(1)).toEqual([{ type: "ping" }, { type: "ping" }]);
+      expect((await b.count(3)).slice(1)).toEqual([{ type: "ping" }, { type: "ping" }]);
+      a.ws.close(1000);
+      b.ws.close(1000);
+      await empty();
+      expect(vi.getTimerCount()).toBe(0);
+      const c = await join(id); // and starts again with the next participant
+      await pass(PING_INTERVAL_MS);
+      expect((await c.count(2))[1]).toEqual({ type: "ping" });
+      c.ws.close(1000);
+      await empty();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a room somebody joined has no storage alarm and an empty storage, also after a tick and after everyone left (spec 006 FR-11)", async () => {
+    const id = newId();
+    const stub = stubFor(id);
+    const kept = () => runInDurableObject(stub, async (_, s) => [await s.storage.getAlarm(), (await s.storage.list()).size]);
+    const a = await join(id);
+    const b = await join(id, `?tab=${newId()}&conn=0&seen=0`);
+    expect(await kept()).toEqual([null, 0]);
+    await runInDurableObject(stub, (room) => room.tick(Date.now()));
+    expect(await kept()).toEqual([null, 0]);
+    a.ws.close(1000);
+    b.ws.close(1000);
+    await vi.waitFor(() => runInDurableObject(stub, (room) => expect(room.participants.size).toBe(0)));
+    expect(await kept()).toEqual([null, 0]);
   });
 });
 
@@ -380,7 +428,7 @@ describe("Strokes when a drawer is removed and when the room ends (spec 002 FR-2
     ]);
   });
 
-  it("an alarm removal mid-stroke sends end(n) then hide", async () => {
+  it("a stale removal mid-stroke sends end(n) then hide", async () => {
     const id = newId();
     const stub = stubFor(id);
     const a = await join(id);
@@ -391,7 +439,7 @@ describe("Strokes when a drawer is removed and when the room ends (spec 002 FR-2
     await runInDurableObject(stub, (room) => {
       for (const p of room.participants.values()) if (p.color === a.color) p.lastSeenMs = Date.now() - 16_000;
     });
-    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    await runInDurableObject(stub, (room) => room.tick(Date.now()));
     await a.closed();
     const got = (await b.count(6)).slice(3);
     expect(got).toContainEqual({ type: "ping" });
@@ -985,7 +1033,7 @@ describe("Keyed joins (spec 004 FR-17, FR-22; plan D1, D3, D5)", () => {
     expect([a1, a2].map((x) => x.received.length)).toEqual([5, 4]);
   });
 
-  it("records the cut when a stale connection is removed by the alarm, and ready names it (FR-14)", async () => {
+  it("records the cut when a stale connection is removed by the heartbeat, and ready names it (FR-14)", async () => {
     const id = newId();
     const stub = stubFor(id);
     const k = newId();
@@ -997,7 +1045,7 @@ describe("Keyed joins (spec 004 FR-17, FR-22; plan D1, D3, D5)", () => {
     await runInDurableObject(stub, (room) => {
       for (const p of room.participants.values()) if (p.color === a0.color) p.lastSeenMs = Date.now() - 16_000;
     });
-    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    await runInDurableObject(stub, (room) => room.tick(Date.now()));
     await a0.closed();
     const a1 = await join(id, as(k, 1, 1));
     expect(await a1.count(4)).toEqual([
@@ -1108,6 +1156,18 @@ describe("Versions (spec 005 FR-32, FR-36; plan D7)", () => {
     expect(b.received).toEqual([{ type: "welcome", color: 1 }, { type: "start", stroke: 0, color: 0, width: 4, points: [1, 1] }]);
     expect(a0.isClosed).toBe(false);
     expect(await runInDurableObject(stubFor(id), (room) => [room.participants.size, room.strokes.size, [...room.tabs.keys()]])).toEqual([2, 1, [k]]);
+  });
+
+  it("a spec 005 join (no wake, its own version) gets outdated, not HTTP 400, and so does one with wake; a join with wake and this version is admitted (spec 006 plan D10)", async () => {
+    const id = newId();
+    const k = newId();
+    for (const q of [as(k, 0), `${as(k, 0)}&wake=5`]) {
+      const x = await connect(id, q, "50577049748-1"); // connect expects the 101
+      expect(await x.count(1), q).toEqual([OUTDATED]);
+      await x.closed();
+    }
+    const a = await join(id, `${as(k, 0)}&wake=5`);
+    expect(await a.count(2)).toEqual([welcomeOf(a), READY]);
   });
 
   it("is never counted: with 9 in, outdated joins leave room for a 10th; with 10 in, an outdated join still gets outdated, not full", async () => {

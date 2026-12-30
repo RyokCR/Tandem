@@ -7,7 +7,7 @@ export const MAX_POSITION = 100_000; // FR-16, range 0..MAX_POSITION inclusive
 export const COLOR_COUNT = 10; // FR-4, FR-10: also the room's participant limit
 export const RATE_WINDOW_MS = 1000; // FR-17
 export const RATE_MAX_UPDATES = 30; // FR-17
-export const PING_INTERVAL_MS = 10_000; // FR-15, FR-25: alarm period
+export const PING_INTERVAL_MS = 10_000; // FR-15, FR-25: heartbeat period
 export const STALE_MS = 15_000; // FR-15, FR-25
 // Spec 002. Also written in Dart (quicktype emits no constants, plan P7).
 export const MAX_STROKE_POINTS = 500; // FR-22, FR-25
@@ -122,8 +122,9 @@ export function allowUpdate(window: number[], nowMs: number): number[] | null {
 export const isStale = (lastSeenMs: number, nowMs: number): boolean => nowMs - lastSeenMs > STALE_MS;
 
 // Spec 004 plan D1, spec 005 plan D7: the join query. Keyless (only v) is a 001–003 join; v is
-// the tab's version, in every join.
-export type Join = { tab: string; conn: number; seen: number; v: string } | { tab: null; v: string };
+// the tab's version, in every join. Spec 006 FR-31: wake, the one of the tab's last full connection,
+// 0 when it had none.
+export type Join = { tab: string; conn: number; seen: number; wake: number; v: string } | { tab: null; v: string };
 
 // Spec 005 FR-32: 1 to 64 characters of A-Z a-z 0-9 - _.
 const isVersion = (s: string | undefined): s is string => s !== undefined && /^[A-Za-z0-9_-]{1,64}$/.test(s);
@@ -132,7 +133,8 @@ const isVersion = (s: string | undefined): s is string => s !== undefined && /^[
 const isCount = (s: string | undefined): s is string =>
   s !== undefined && /^(0|[1-9][0-9]*)$/.test(s) && Number(s) <= Number.MAX_SAFE_INTEGER;
 
-// FR-22, P10: exactly v, or exactly tab, conn, seen and v, once each, undecoded; null for
+// FR-22, P10: exactly v, or exactly tab, conn, seen and v, with or without wake (0 when absent: a
+// spec 005 tab must get outdated, not an error; spec 006 D10), once each, undecoded; null for
 // anything else, an empty query included (spec 005 FR-32).
 export function parseJoin(search: string): Join | null {
   if (!search.startsWith("?")) return null;
@@ -145,9 +147,10 @@ export function parseJoin(search: string): Join | null {
   const v = q.get("v");
   if (!isVersion(v)) return null;
   if (q.size === 1) return { tab: null, v };
-  const tab = q.get("tab"), conn = q.get("conn"), seen = q.get("seen");
-  if (q.size !== 4 || tab === undefined || !isValidRoomId(tab) || !isCount(conn) || !isCount(seen)) return null;
-  return { tab, conn: Number(conn), seen: Number(seen), v };
+  const tab = q.get("tab"), conn = q.get("conn"), seen = q.get("seen"), wake = q.get("wake") ?? "0";
+  if (q.size !== (q.has("wake") ? 5 : 4) || tab === undefined || !isValidRoomId(tab)) return null;
+  if (!isCount(conn) || !isCount(seen) || !isCount(wake)) return null;
+  return { tab, conn: Number(conn), seen: Number(seen), wake: Number(wake), v };
 }
 
 // Plan D4: per tab key and room life, the answers to its starts and the stroke a removal last cut.
@@ -168,6 +171,12 @@ export function logAnswer(log: TabLog, answer: number | null): TabLog {
 // FR-13, FR-23: the answers numbered `seen` and up that the log still holds, in order.
 export const replayFrom = (log: TabLog, seen: number): (number | null)[] =>
   log.answers.slice(Math.max(seen, log.first) - log.first);
+
+// Spec 006 FR-31, for ready: under which identity each start the log holds was saved, -1 if it was not.
+export const savedAnswers = (log: TabLog): { first: number; saved: number[] } => ({
+  first: log.first,
+  saved: log.answers.map((a) => a ?? -1),
+});
 
 // Spec 005 plan D3, FR-31: `total` plus the length of the line from (lastX, lastY) through
 // `points` (flat [x0, y0, ...]), segment by segment in order, each sqrt(dx*dx + dy*dy). Never
