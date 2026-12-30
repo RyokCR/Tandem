@@ -248,7 +248,8 @@ class RoomClient {
       _board.value,
       _incoming!,
       _outbox,
-      sameLife: _newLife == _life,
+      returned: _newLife == _life ? const StayedAlive() : const LifeEnded(),
+      noticeAtLoss: false, // no notice at the loss until 006 T5
       cutStroke: ready.stroke,
       cutCount: ready.count,
     );

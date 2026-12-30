@@ -573,7 +573,8 @@ class LifeRoom {
 /// `seen`; the first admission takes the board directly; a readmission
 /// builds the room's board aside and merges it with [readmit] at `ready`;
 /// answers through [takeAnswer] and [answerStroke]; sends only while
-/// Connected and not downloading; a loss puts in-flight sends back.
+/// Connected and not downloading; a loss keeps in-flight sends apart until
+/// the next `ready` (006 FR-23).
 class LossTab {
   LossTab(this.tab, this.room);
   final int tab;
@@ -652,7 +653,8 @@ class LossTab {
           board,
           into,
           o,
-          sameLife: same,
+          returned: same ? const StayedAlive() : const LifeEnded(),
+          noticeAtLoss: false,
           cutStroke: m.stroke,
           cutCount: m.count,
         );
