@@ -384,6 +384,26 @@ class TabLogModel {
   final int first;
   final answers = <int?>[];
   int? cutStroke, cutCount;
+
+  /// Spec 006 FR-22: the tab has a record: a start answered, a removal
+  /// applied, or it was read from storage.
+  var record = false;
+}
+
+/// What the model's room has in storage (006 plan: Storage), always copied,
+/// never shared with its memory: its room life, the finished strokes, a
+/// record per tab, and the test's own bookkeeping of the same moment
+/// ([LifeRoom.applied], [LifeRoom.cutPoints], [LifeRoom.counts],
+/// [LifeRoom.cutIds]).
+class KeptModel {
+  KeptModel(this.life);
+  final int life;
+  final strokes = <int, ServerStroke>{};
+  final logs = <int, TabLogModel>{};
+  final applied = <(double, double)>{};
+  final cutPoints = <(double, double)>{};
+  final counts = <int, int>{};
+  final cutIds = <int>{};
 }
 
 /// Model of the keyed Room (server/src/index.ts; 004 plan Algorithm: Join,
@@ -400,7 +420,43 @@ class TabLogModel {
 /// within a room life: every point coordinate the test draws is unique, so a
 /// coordinate applied twice is an own change applied twice, except a second
 /// part's start at a cut stroke's last applied point (FR-13, FR-14).
+///
+/// Spec 006, only if [saves]: every stroke's end and every erase message is
+/// applied, saved, then forwarded ([save]); a save writes everything missed
+/// or, while [savesWork] is false, nothing, and everyone gets `saving`
+/// before anything later. A room whose memory is gone, after its last
+/// participant or a restart, starts from [stored] at the next join, in the
+/// same room life, with a new `wake` and identities above every one given;
+/// a tab with an earlier `wake` gets no replay but its record, padded to its
+/// `seen`, in `ready`. Without [saves] nothing is ever kept, as before spec
+/// 006.
 class LifeRoom {
+  LifeRoom({this.saves = false});
+  final bool saves;
+
+  /// Storage, apart from everything below, which is memory.
+  KeptModel? stored;
+  var savesWork = true, failing = false;
+  int? wake;
+  var wakes = 0;
+
+  /// Tabs whose record is not written as it is now.
+  final dirty = <int>{};
+
+  /// What the test knows, whatever the room remembers: the highest identity
+  /// given in the room life; the points applied of each finished stroke of
+  /// it (erased ones too) and which of them the server cut; the identity
+  /// each served `start` got; every (life, identity) ever saved; strokes
+  /// finished and erased with no save since.
+  var given = -1;
+  final counts = <int, int>{};
+  final cutIds = <int>{};
+  final idOf = Map<Message, (int, int)>.identity();
+  final savedIds = <(int, int)>{};
+  final goneUnsaved = <int>{};
+  var failed = 0, caughtUp = 0, goneThenSaved = 0, broughtBack = 0;
+  var deleted = 0, lostSaves = 0;
+
   final participants = <Conn>[];
   final conns = <Conn>[];
   final strokes = <int, ServerStroke>{};
@@ -418,7 +474,7 @@ class LifeRoom {
   var emptied = 0;
   var wholeApplied = 0, cutsApplied = 0, fullByParts = 0, discarded = 0;
 
-  Conn join(int tab, int conn, int seen) {
+  Conn join(int tab, int conn, int seen, [int lastWake = 0]) {
     final c = Conn(tab, conn);
     conns.add(c);
     for (final e in [
@@ -428,11 +484,30 @@ class LifeRoom {
       earlierRemoved++;
       remove(e, keepLife: true);
     }
-    life ??= ++lives;
+    if (life == null) _start();
     participants.add(c);
-    c.down.add(Message(type: MessageType.WELCOME, color: tab, life: life));
+    c.down.add(
+      Message(
+        type: MessageType.WELCOME,
+        color: tab,
+        life: life,
+        wake: saves ? wake : null,
+        unsaved: saves ? failing : null,
+      ),
+    );
     final log = logs.putIfAbsent(tab, () => TabLogModel(seen));
-    for (var i = max(seen, log.first) - log.first; i < log.answers.length; i++) {
+    // 006 FR-31: the answers live, or what was saved, in `ready`.
+    final replay = !saves || lastWake == 0 || lastWake == wake;
+    if (!replay) {
+      while (log.first + log.answers.length < seen) {
+        log.answers.add(null);
+      }
+    }
+    for (
+      var i = max(seen, log.first) - log.first;
+      replay && i < log.answers.length;
+      i++
+    ) {
       final a = log.answers[i];
       c.down.add(a == null ? refused : accepted(a));
     }
@@ -443,10 +518,121 @@ class LifeRoom {
         c.down.add(erase([n], [encodeRuns(s.runs)]));
       }
     }
+    final told = !replay && log.record;
     c.down.add(
-      Message(type: MessageType.READY, stroke: log.cutStroke, count: log.cutCount),
+      Message(
+        type: MessageType.READY,
+        stroke: log.cutStroke,
+        count: log.cutCount,
+        first: told ? log.first : null,
+        saved: told ? [for (final a in log.answers) a ?? -1] : const [],
+      ),
     );
     return c;
+  }
+
+  /// A room with nothing in memory starts (006 plan, Server: join): from
+  /// storage, or a new room life.
+  void _start() {
+    wake = ++wakes;
+    failing = false;
+    final k = stored;
+    if (k == null) {
+      life = ++lives;
+      given = -1;
+      return;
+    }
+    broughtBack++;
+    life = k.life;
+    next = given + 1000; // 006 FR-24
+    for (final MapEntry(key: n, value: s) in k.strokes.entries) {
+      strokes[n] = _copyStroke(s);
+      done.add(n);
+    }
+    for (final MapEntry(key: t, value: l) in k.logs.entries) {
+      logs[t] = _copyLog(l, (_) => true);
+    }
+    applied.addAll(k.applied);
+    cutPoints.addAll(k.cutPoints);
+    counts.addAll(k.counts);
+    cutIds.addAll(k.cutIds);
+  }
+
+  static ServerStroke _copyStroke(ServerStroke s) =>
+      ServerStroke(s.color, s.width, [...s.points])..runs = [...s.runs];
+
+  /// A record as `encodeRecord` writes it: null for what [saved] denies.
+  static TabLogModel _copyLog(TabLogModel l, bool Function(int) saved) {
+    final cut = l.cutStroke != null && saved(l.cutStroke!);
+    return TabLogModel(l.first)
+      ..answers.addAll([
+        for (final a in l.answers) a != null && saved(a) ? a : null,
+      ])
+      ..cutStroke = cut ? l.cutStroke : null
+      ..cutCount = cut ? l.cutCount : null
+      ..record = true;
+  }
+
+  void _all(Message m) {
+    for (final p in participants) {
+      if (p.alive) p.down.add(m);
+    }
+  }
+
+  /// Everything not saved yet, or nothing (006 plan, Server: save).
+  void save() {
+    if (!saves) return;
+    if (!savesWork) {
+      failed++;
+      if (!failing) _all(Message(type: MessageType.SAVING, unsaved: true));
+      failing = true;
+      return;
+    }
+    final drawing = {
+      for (final p in participants)
+        if (p.drawing != null) p.drawing!,
+    };
+    final was = stored;
+    final k = stored = KeptModel(life!);
+    for (final MapEntry(key: n, value: s) in strokes.entries) {
+      if (done.contains(n)) k.strokes[n] = _copyStroke(s);
+    }
+    if (was != null) k.logs.addAll(was.logs);
+    for (final t in dirty) {
+      k.logs[t] = _copyLog(logs[t]!, (n) => !drawing.contains(n));
+    }
+    dirty.clear();
+    k.applied.addAll(applied);
+    for (final n in drawing) {
+      final ps = strokes[n]!.points;
+      for (var i = 0; i < ps.length; i += 2) {
+        final pt = (ps[i], ps[i + 1]);
+        if (!cutPoints.contains(pt)) k.applied.remove(pt);
+      }
+    }
+    k.cutPoints.addAll(cutPoints);
+    k.counts.addAll(counts);
+    k.cutIds.addAll(cutIds);
+    savedIds.addAll([for (final n in counts.keys) (life!, n)]);
+    goneThenSaved += goneUnsaved.length;
+    goneUnsaved.clear();
+    if (failing) {
+      caughtUp++;
+      failing = false;
+      _all(Message(type: MessageType.SAVING, unsaved: false));
+    }
+  }
+
+  /// The timer: while saving fails, one more try (006 FR-25).
+  void retry() {
+    if (failing && participants.isNotEmpty) save();
+  }
+
+  /// Nobody came for 30 days (006 FR-12): only a room nobody is in.
+  void deleteBoard() {
+    if (participants.isNotEmpty || stored == null) return;
+    deleted++;
+    stored = null;
   }
 
   void _others(Conn from, Message m) {
@@ -469,6 +655,9 @@ class LifeRoom {
       case MessageType.START:
         if (c.drawing != null) return;
         final n = next++;
+        given = n;
+        idOf[m] = (life!, n);
+        logs[c.tab]!.record = true;
         _apply(m.points!, isStart: true);
         strokes[n] = ServerStroke(m.color!, m.width!, [...m.points!]);
         c.drawing = n;
@@ -510,10 +699,16 @@ class LifeRoom {
           }
           strokes.remove(n);
           done.remove(n);
+          if (saves && !savedIds.contains((life!, n))) goneUnsaved.add(n);
           ns.add(n);
           parts.add(m.parts![i]);
         }
-        if (ns.isNotEmpty) _others(c, erase(ns, parts));
+        if (ns.isEmpty) return;
+        final log = logs[c.tab]!;
+        if (!log.record) dirty.add(c.tab);
+        log.record = true;
+        save();
+        _others(c, erase(ns, parts));
       default:
         fail('unexpected ${m.type}');
     }
@@ -523,6 +718,9 @@ class LifeRoom {
     final n = c.drawing!;
     done.add(n);
     c.drawing = null;
+    counts[n] = strokes[n]!.points.length ~/ 2;
+    dirty.add(c.tab);
+    save();
     _others(c, end(n));
   }
 
@@ -536,15 +734,24 @@ class LifeRoom {
         ..cutStroke = n
         ..cutCount = ps.length ~/ 2;
       cutPoints.add((ps[ps.length - 2], ps[ps.length - 1]));
+      cutIds.add(n);
       _finish(c);
     }
     if (participants.isEmpty && !keepLife) {
       emptied++;
+      if (failing) save(); // the last full save (006 FR-25)
       _endLife();
     }
   }
 
+  /// The memory goes, and with it the room life unless something is stored.
   void _endLife() {
+    if (failing) lostSaves++;
+    failing = false;
+    dirty.clear();
+    counts.clear();
+    cutIds.clear();
+    goneUnsaved.clear();
     strokes.clear();
     done.clear();
     logs.clear();
@@ -554,7 +761,8 @@ class LifeRoom {
     life = null;
   }
 
-  /// Every connection is lost and the room keeps nothing (Q20).
+  /// Every connection is lost and the room keeps nothing (Q20) but what is
+  /// stored (006 FR-3).
   void restart() {
     restarts++;
     for (final p in conns) {
@@ -574,7 +782,10 @@ class LifeRoom {
 /// builds the room's board aside and merges it with [readmit] at `ready`;
 /// answers through [takeAnswer] and [answerStroke]; sends only while
 /// Connected and not downloading; a loss keeps in-flight sends apart until
-/// the next `ready` (006 FR-23).
+/// the next `ready` (006 FR-23). Spec 006, in a room that [LifeRoom.saves]:
+/// it joins with the `wake` of its last full connection, shows the notice as
+/// `welcome` and `saving` say, and keeps the notice of the loss of its last
+/// full connection until the next `ready`, where [fates] checks the merge.
 class LossTab {
   LossTab(this.tab, this.room);
   final int tab;
@@ -594,9 +805,22 @@ class LossTab {
   /// readmission; own strokes with exact spans resolved otherwise.
   var exactCuts = 0, resolvedCut = 0, resolvedWhole = 0;
 
+  /// Spec 006: as RoomClient keeps them (plan, Client: a readmission).
+  int wake = 0, newWake = 0;
+  var unsaved = false, noticeAtLoss = false;
+
+  /// Whether the current connection is a full one (Definitions: last full
+  /// connection); how many answers were replayed on it before `ready`.
+  var full = false;
+  var replayed = 0;
+
+  /// The check of what becomes of each own change, only in a room that saves.
+  late final Fates? fates = room.saves ? Fates(this) : null;
+
   void join() {
-    conn = room.join(tab, conns++, o.seen);
+    conn = room.join(tab, conns++, o.seen, wake);
     connected = false;
+    replayed = 0;
   }
 
   /// The tab notices its connection is gone (watchdog, close, 003 FR-32):
@@ -608,6 +832,12 @@ class LossTab {
     c
       ..alive = false
       ..down.clear();
+    if (full) noticeAtLoss = unsaved;
+    full = false;
+    if (incoming != null && replayed > 0) {
+      fates?.count('cut short');
+      if (unsaved && !noticeAtLoss) fates?.count('cut short unsaved');
+    }
     if (connected) {
       // RoomClient marks the strokes the server may have cut first (005 D5).
       board = withUnsure(board, {...board.unsure, ...unsureStrokes(board, o)});
@@ -624,23 +854,32 @@ class LossTab {
     switch (m.type) {
       case MessageType.WELCOME:
         connected = true;
+        unsaved = m.unsaved ?? false;
         if (!admitted) {
           admitted = true;
           board = admittedBoard(tab);
           life = m.life;
+          wake = m.wake ?? 0;
+          full = true;
         } else {
           incoming = emptyBoard;
           newLife = m.life;
+          newWake = m.wake ?? 0;
         }
+      case MessageType.SAVING:
+        unsaved = m.unsaved!;
       case MessageType.ACCEPTED || MessageType.REFUSED:
         final n = m.type == MessageType.ACCEPTED ? m.stroke : null;
         final r = takeAnswer(o, n);
         o = r.outbox;
+        if (incoming != null) replayed++;
+        if (r.local != null) fates?.answered(r.local!, n);
         if (r.local != null) board = answerStroke(board, r.local!, n);
       case MessageType.READY:
         final into = incoming;
         if (into == null) return; // the first admission's
         final same = newLife == life;
+        final back = same && newWake != wake;
         for (final s in board.strokes) {
           if (s.local == null) continue;
           if (same && s.number != null && s.number == m.stroke) {
@@ -649,15 +888,21 @@ class LossTab {
             resolvedWhole++;
           }
         }
+        final returned = !same
+            ? const LifeEnded()
+            : back
+            ? BroughtBack(first: m.first, saved: m.saved ?? const [])
+            : const StayedAlive();
         final r = readmit(
           board,
           into,
           o,
-          returned: same ? const StayedAlive() : const LifeEnded(),
-          noticeAtLoss: false,
+          returned: returned,
+          noticeAtLoss: noticeAtLoss,
           cutStroke: m.stroke,
           cutCount: m.count,
         );
+        fates?.check(into, returned, r.board, r.outbox);
         if (same) {
           sameLife++;
           if (r.board.nextLocal > board.nextLocal) splits++;
@@ -668,6 +913,8 @@ class LossTab {
         board = r.board;
         o = r.outbox;
         life = newLife;
+        wake = newWake;
+        full = true;
         incoming = null;
       default:
         if (incoming != null) {
@@ -683,6 +930,7 @@ class LossTab {
     if (c == null || !connected || incoming != null) return;
     final r = nextStrokeSend(o, now);
     if (r.expired) return notice();
+    if (r.send != null) fates?.sent(r.outbox, r.send!);
     o = r.outbox;
     if (r.send != null && c.alive) c.up.add(r.send!);
   }
@@ -701,6 +949,7 @@ class LossTab {
     void take(BoardStep r) {
       board = r.board;
       o = queueRemovals(o, r.removed, r.cut);
+      fates?.erased(r);
       for (final c in r.cut) {
         if (c.exact.isNotEmpty) exactCuts++;
       }
@@ -722,6 +971,289 @@ class LossTab {
       o.awaiting.isEmpty &&
       conn!.up.isEmpty &&
       conn!.down.isEmpty;
+}
+
+/// One erasure a tab made on a stroke: the whole of it, or runs of cut marks
+/// and exact spans; [sent]: the message it went out in, if any.
+class Erasure {
+  Erasure({
+    this.whole = false,
+    this.runs = const [],
+    this.exact = const [],
+  });
+  final bool whole;
+  final List<int> runs;
+  final List<Span> exact;
+  Message? sent;
+}
+
+/// What spec 006's tables say becomes of a tab's own changes at a `ready`
+/// (FR-23: S1 to S5; FR-32: R1 to R4; FR-33), worked out from what the
+/// room's model really applied and saved and from what the tab really sent
+/// and was told, never from its outbox: [check] compares it with what
+/// [readmit] made of them.
+class Fates {
+  Fates(this.t);
+  final LossTab t;
+  LifeRoom get room => t.room;
+
+  /// How often each row and each kind of event happened.
+  final counts = <String, int>{};
+  void count(String what) =>
+      counts.update(what, (n) => n + 1, ifAbsent: () => 1);
+
+  /// Sent since the last `ready` and not known applied, in order.
+  final _log = <({Message message, int? local})>[];
+
+  /// By own stroke: its latest start sent; whether its end went out, and
+  /// whether a later start answered live showed it applied (Q36: an answer
+  /// before `ready` shows nothing about other changes).
+  final _startOf = <int, Message>{};
+  final _endSent = <int>{}, _endKnown = <int>{};
+  final _localOf = <int, int>{};
+
+  /// Erasures not known applied, by stroke: an own one's local as ~local,
+  /// any other's identity.
+  final _erasures = <int, List<Erasure>>{};
+
+  static bool _full(List<int> runs) => listEquals(runs, const [0, maxMarks]);
+  static List<int> _union(Iterable<Erasure> es) =>
+      es.fold(const [], (a, e) => unionRuns(a, e.runs));
+
+  void erased(BoardStep r) {
+    int key(Stroke s) => s.local == null ? s.number! : ~s.local!;
+    for (final s in r.removed) {
+      (_erasures[key(s)] ??= []).add(Erasure(whole: true));
+    }
+    for (final c in r.cut) {
+      (_erasures[key(c.stroke)] ??= []).add(
+        Erasure(runs: c.runs, exact: c.exact),
+      );
+    }
+  }
+
+  /// [m] went out, leaving outbox [after].
+  void sent(StrokeOutbox after, Message m) {
+    final local = after.inFlight.last.local;
+    _log.add((message: m, local: local));
+    if (m.type == MessageType.START) _startOf[local!] = m;
+    if (m.type == MessageType.END) _endSent.add(local!);
+    for (final n in m.strokes ?? const <int>[]) {
+      final own = _localOf[n];
+      for (final e in _erasures[own == null ? n : ~own] ?? const <Erasure>[]) {
+        e.sent ??= m;
+      }
+    }
+  }
+
+  /// Own stroke [local]'s start was answered: live, everything sent before
+  /// it was applied, and saved unless the tab shows the notice (spec Q30).
+  void answered(int local, int? number) {
+    if (number != null) _localOf[number] = local;
+    if (t.incoming != null) return;
+    final at = _log.indexWhere(
+      (l) => identical(l.message, _startOf[local]),
+    );
+    for (final l in _log.sublist(0, at)) {
+      if (l.message.type == MessageType.END) _endKnown.add(l.local!);
+      if (l.message.type != MessageType.ERASE) continue;
+      for (final (i, n) in l.message.strokes!.indexed) {
+        final there = room.stored?.strokes[n];
+        if (t.unsaved || there == null) continue;
+        final d = decodeParts(l.message.parts![i])!;
+        if (d.whole || minusRuns(d.runs, there.runs).isNotEmpty) {
+          fail('tab ${t.tab} knows a removal of $n that is not saved');
+        }
+      }
+      for (final es in _erasures.values) {
+        es.removeWhere((e) => identical(e.sent, l.message));
+      }
+    }
+    _log.removeRange(0, at + 1);
+  }
+
+  /// Spec Q30, at every step: a tab without the notice knows as applied, or
+  /// has seen finished, only strokes that were saved. Between a loss and the
+  /// next `ready` the notice at the loss counts.
+  void checkKnown() {
+    if (!t.admitted || (t.full ? t.unsaved : t.noticeAtLoss)) return;
+    for (final s in t.board.strokes) {
+      final n = s.number;
+      if (n == null || !s.done) continue;
+      if (s.local != null && !_endKnown.contains(s.local)) continue;
+      if (!room.savedIds.contains((t.life!, n))) {
+        fail('tab ${t.tab} without the notice knows $n, which was not saved');
+      }
+    }
+  }
+
+  /// The identity own stroke [local] has in the room's life as it is now, if
+  /// it is (or was, before being erased) one of its finished strokes.
+  int? _idOf(int local) {
+    final id = room.idOf[_startOf[local]];
+    return id != null && id.$1 == room.life && room.counts.containsKey(id.$2)
+        ? id.$2
+        : null;
+  }
+
+  /// Before the merge is taken: [into] the room's board, [after] and [o] what
+  /// [readmit] made of it, the tab's board and outbox still as they were.
+  void check(Board into, Returned returned, Board after, StrokeOutbox o) {
+    final alive = returned is StayedAlive;
+    final ended = returned is LifeEnded;
+    final lost = !alive && t.noticeAtLoss;
+    final how = lost ? 'with' : 'without';
+    void row(String r) {
+      if (!alive) count('$r $how${ended ? ', new life' : ''}');
+    }
+
+    // Start numbers (Gap 1, Gap 2).
+    final log = room.logs[t.tab]!;
+    expect(o.seen, log.first + log.answers.length, reason: 'seen');
+    expect(o.seen, greaterThanOrEqualTo(t.o.seen), reason: 'seen');
+    expect(o.starts.first, o.seen);
+    if (returned is BroughtBack) {
+      count(returned.first == null ? 'no record' : 'record');
+      if (o.seen > t.o.seen) count('ahead');
+      if (returned.first != null &&
+          t.o.seen + t.o.awaiting.length > o.seen) {
+        count('beyond');
+      }
+    }
+
+    final own = <List<Object?>>[]; // unsent strokes the tab still has
+    final mine = <int, List<int>?>{}; // its removals left; null: whole
+    void removals(int? id, List<Erasure> es) {
+      if (es.isEmpty) return;
+      final there = [
+        for (final s in into.strokes)
+          if (s.number == id) s.parts,
+      ];
+      if (id == null || there.isEmpty) return row('R1');
+      if (es.any((e) => e.sent == null)) row('R2');
+      final sent = es.where((e) => e.sent != null);
+      if (sent.isEmpty) return;
+      final shown =
+          sent.every((e) => !e.whole) &&
+          minusRuns(_union(sent), there.single).isEmpty;
+      row(shown ? 'R3' : 'R4');
+    }
+
+    final visible = t.board;
+    for (final s in visible.strokes) {
+      final local = s.local;
+      if (local == null) continue;
+      final es = _erasures.remove(~local) ?? const <Erasure>[];
+      final exact = s.exact ?? const <Span>[];
+      if (!ended && local == visible.unstarted) {
+        own.add([null, s.points, false, s.parts]);
+        continue;
+      }
+      final id = _idOf(local);
+      removals(id, es);
+      final endSent = _endSent.contains(local);
+      final all = unionRuns(s.parts, roundOut(exact, lineLength(s.points)));
+      if (id == null) {
+        if (_endKnown.contains(local)) {
+          final was = room.idOf[_startOf[local]]!;
+          if (!lost && !(ended && room.savedIds.contains(was))) {
+            fail('tab ${t.tab}: known applied, no notice, not saved');
+          }
+          row('known, gone');
+        } else if (lost && endSent) {
+          row('S5');
+        } else {
+          row(endSent ? 'S5' : 'S1');
+          if (!_full(all)) own.add([null, s.points, s.done, all]);
+        }
+        continue;
+      }
+      final a = room.counts[id]!, k = s.points.length ~/ 2;
+      final cut = room.cutIds.contains(id);
+      if (!cut) expect(a, k, reason: 'whole');
+      row(!endSent ? 'S2' : cut ? 'S4' : 'S3');
+      final kept = [
+        for (final e in es)
+          if (!lost || e.sent == null) e,
+      ];
+      final keptExact = [for (final e in kept) ...e.exact];
+      if (a < k) {
+        final e = splitErased(s.parts, exact, s.points, a);
+        if (!(lost && endSent) && !e.secondWhole) {
+          own.add([null, s.points.sublist(2 * (a - 1)), s.done, e.second]);
+        }
+        final m = splitErased(_union(kept), keptExact, s.points, a);
+        mine[id] = m.firstWhole || m.first.isNotEmpty && e.firstWhole
+            ? null
+            : m.first;
+      } else {
+        if (visible.drawing == local) {
+          own.add([null, s.points.sublist(2 * (a - 1)), false, const <int>[]]);
+        }
+        mine[id] = keptExact.isNotEmpty && _full(all)
+            ? null
+            : unionRuns(
+                _union(kept),
+                roundOut(keptExact, lineLength(s.points)),
+              );
+      }
+    }
+    for (final MapEntry(:key, value: es) in _erasures.entries) {
+      final id = key < 0
+          ? _idOf(~key)
+          : ended
+          ? null
+          : key;
+      removals(id, es);
+      if (id == null) continue;
+      final kept = es.where((e) => !lost || e.sent == null);
+      mine[id] = kept.any((e) => e.whole) ? null : _union(kept);
+    }
+
+    List<int>? partsOf(Stroke s) {
+      if (!mine.containsKey(s.number)) return s.parts;
+      final runs = mine[s.number];
+      final parts = runs == null ? null : unionRuns(s.parts, runs);
+      return parts == null || _full(parts) ? null : parts;
+    }
+
+    expect(
+      [
+        for (final s in after.strokes) [s.number, s.points, s.done, s.parts],
+      ],
+      [
+        for (final s in into.strokes)
+          if (partsOf(s) case final parts?)
+            [s.number, s.points, s.done, parts],
+        ...own,
+      ],
+      reason: 'tab ${t.tab}, $returned, $how the notice at the loss',
+    );
+    expect(after.drawing == null, visible.drawing == null);
+
+    // From here on: nothing was sent yet, and what is left is unsent.
+    _erasures.clear();
+    for (final s in into.strokes) {
+      if (!mine.containsKey(s.number)) continue;
+      final runs = mine[s.number];
+      final rest = runs == null ? null : minusRuns(runs, s.parts);
+      if (rest == null || rest.isNotEmpty) {
+        _erasures[s.number!] = [
+          Erasure(whole: rest == null, runs: rest ?? const []),
+        ];
+      }
+    }
+    for (final s in after.strokes) {
+      if (s.local != null && s.parts.isNotEmpty) {
+        _erasures[~s.local!] = [Erasure(runs: s.parts)];
+      }
+    }
+    _log.clear();
+    _startOf.clear();
+    _endSent.clear();
+    _endKnown.clear();
+    _localOf.clear();
+  }
 }
 
 void main() {
@@ -3313,6 +3845,327 @@ void main() {
           expect(resolvedCut, greaterThan(10));
           expect(resolvedWhole, greaterThan(20));
           expect(withParts, greaterThan(100));
+        },
+      );
+
+      test(
+        'extended (006): the same with saving that fails and works again, '
+        'restarts, everyone leaving, deletion, and readmissions cut short '
+        'after a replayed answer; at every ready each own change ends as '
+        'FR-23\'s and FR-32\'s tables say for the first loss, and seen is the '
+        'number of the next start; at every step a tab without the notice '
+        'knows as applied only what is saved; no change is applied twice; '
+        'every board ends the same, and the same again brought back (P3, P4, '
+        'P9; FR-1, FR-4, FR-5, FR-7, FR-8, FR-15, FR-22 to FR-24, FR-31 to '
+        'FR-33; Q30, Q36)',
+        () {
+          final n = <String, int>{};
+          void add(String what, int by) =>
+              n.update(what, (v) => v + by, ifAbsent: () => by);
+          for (var seed = 0; seed < 300; seed++) {
+            final random = Random(seed);
+            final room = LifeRoom(saves: true);
+            final tabs = [for (var t = 0; t < 4; t++) LossTab(t, room)];
+            for (final t in tabs.take(3)) {
+              t.join();
+            }
+            final joinAt = random.nextInt(200);
+            final pace = 1 + random.nextInt(6);
+            var now = 0;
+            var x = 0.0;
+            Offset at() => Offset(++x, (random.nextDouble() * 6000).round() / 10);
+            Offset? pos() => random.nextInt(10) == 0 ? null : at();
+            T? any<T>(Iterable<T> of) =>
+                of.isEmpty ? null : of.elementAt(random.nextInt(of.length));
+
+            void drawOn(LossTab t) {
+              if (!t.admitted) return;
+              final b = t.board;
+              if (b.drawing != null && random.nextInt(pace) != 0) return;
+              if (b.drawing == null) {
+                final width = [2.0, 4.0, 8.0][random.nextInt(3)];
+                t.draw(
+                  (b) => pressStroke(withSelection(b, width: width), at(), now),
+                );
+              } else if (random.nextInt(4) == 0) {
+                t.draw((b) => releaseStroke(b, pos(), now));
+              } else {
+                t.draw((b) => moveStroke(b, pos(), now));
+              }
+            }
+
+            // Near a random place on a finished stroke, half the time an own
+            // one, mostly with the Eraser.
+            void eraseOn(LossTab t) {
+              if (!t.admitted || t.board.drawing != null) return;
+              final done = t.board.strokes.where((s) => s.done);
+              var own = done.where((s) => s.local != null);
+              // While Reconnecting, mostly one the server may have cut.
+              final unsure = own.where((s) => t.board.unsure.contains(s.local));
+              if (unsure.isNotEmpty && random.nextInt(4) != 0) own = unsure;
+              final s = any(own.isNotEmpty && random.nextBool() ? own : done);
+              if (s == null) return;
+              final ps = s.points;
+              final i = random.nextInt(ps.length ~/ 2);
+              final j = min(i + 1, ps.length ~/ 2 - 1);
+              final from = Offset(ps[2 * i], ps[2 * i + 1]);
+              final on = Offset.lerp(
+                from,
+                Offset(ps[2 * j], ps[2 * j + 1]),
+                random.nextDouble(),
+              )!;
+              Offset near() => on.translate(
+                random.nextDouble() * 30 - 15,
+                random.nextDouble() * 30 - 15,
+              );
+              t.eraseAt(
+                random.nextInt(5) == 0 ? Tool.strokeErase : Tool.erase,
+                any(eraserHits)!,
+                [for (var k = 1 + random.nextInt(3); k > 0; k--) near()],
+              );
+            }
+
+            /// The network drops [c]; what it carries is lost.
+            void drop(Conn c) => c
+              ..alive = false
+              ..up.clear()
+              ..down.clear();
+            void everyoneLeaves() {
+              for (final c in room.participants) {
+                for (var k = random.nextInt(6); k > 0; k--) {
+                  if (c.alive && c.up.isNotEmpty) room.serve(c);
+                }
+                drop(c);
+              }
+              while (room.participants.isNotEmpty) {
+                room.remove(room.participants.first);
+              }
+            }
+
+            for (var step = 0; step < 900; step++) {
+              if (step == joinAt) tabs[3].join();
+              now += random.nextInt(30);
+              final t = tabs[random.nextInt(2)];
+              final other = tabs[random.nextInt(tabs.length)];
+              switch (random.nextInt(60)) {
+                case < 14:
+                  drawOn(t);
+                case < 22:
+                  eraseOn(tabs[random.nextInt(3)]);
+                case < 29:
+                  // One send, or everything that waits.
+                  final t = tabs[random.nextInt(3)];
+                  for (var k = random.nextInt(4) == 0 ? 20 : 1; k > 0; k--) {
+                    t.pump(now);
+                    if (k > 1) now += strokeSpacingMs;
+                  }
+                case < 37:
+                  final c = any(room.conns.where((c) => c.up.isNotEmpty));
+                  if (c != null) room.serve(c);
+                case < 46:
+                  final t = any(
+                    tabs.where((t) => t.conn?.down.isNotEmpty ?? false),
+                  );
+                  for (var k = random.nextInt(4); k >= 0; k--) {
+                    if (t?.conn?.down.isNotEmpty ?? false) t!.deliver();
+                  }
+                case 46:
+                  final c = other.conn;
+                  if (c != null && c.alive) {
+                    // What was on its way to the server still arrives, half
+                    // the time.
+                    while (random.nextBool() && c.up.isNotEmpty) {
+                      room.serve(c);
+                    }
+                    drop(c);
+                    if (random.nextInt(3) == 0) room.remove(c);
+                  }
+                case 47:
+                  final c = any(room.participants.where((c) => !c.alive));
+                  if (c != null) room.remove(c);
+                case 48 || 49:
+                  if (other.conn != null &&
+                      (!other.conn!.alive || random.nextInt(8) == 0)) {
+                    other.notice();
+                  }
+                case < 54:
+                  final t = any(
+                    tabs.where(
+                      (t) => t.conn == null && (t.tab < 3 || step > joinAt),
+                    ),
+                  );
+                  t?.join();
+                case 54 || 55:
+                  room.savesWork = random.nextInt(5) < 2;
+                case 56:
+                  room.retry();
+                case 57:
+                  switch (random.nextInt(room.failing ? 6 : 12)) {
+                    case 0 || 1:
+                      room.restart();
+                    case 2:
+                      everyoneLeaves();
+                    case 3:
+                      if (random.nextBool()) everyoneLeaves();
+                      room.deleteBoard();
+                    case 4:
+                      // The last save, at the last leave, catches up.
+                      room.savesWork = true;
+                      everyoneLeaves();
+                  }
+                default:
+                  // Cut short once an answer was replayed (Q36).
+                  final t = any(
+                    tabs.where((t) => t.incoming != null && t.replayed > 0),
+                  );
+                  if (t != null) {
+                    drop(t.conn!);
+                    t.notice();
+                  }
+              }
+              for (final t in tabs) {
+                t.fates!.checkKnown();
+              }
+            }
+
+            // Settle: saving works again, strokes released, every tab back
+            // in, everything sent.
+            room
+              ..savesWork = true
+              ..retry();
+            for (final t in tabs.take(2)) {
+              if (t.board.drawing != null) {
+                t.draw((b) => releaseStroke(b, null, now));
+              }
+            }
+            void settle() {
+              var rounds = 0;
+              while (!tabs.every((t) => t.settled)) {
+                if (++rounds > 5000) fail('seed $seed never settles');
+                for (final t in tabs) {
+                  if (t.conn != null && !t.conn!.alive) t.notice();
+                  if (t.conn == null) t.join();
+                }
+                for (final c in [...room.conns]) {
+                  while (c.up.isNotEmpty) {
+                    room.serve(c);
+                  }
+                }
+                for (final t in tabs) {
+                  while (t.conn != null && t.conn!.down.isNotEmpty) {
+                    t.deliver();
+                  }
+                  t.fates!.checkKnown();
+                }
+                now += strokeSpacingMs;
+                for (final t in tabs) {
+                  t.pump(now);
+                }
+              }
+            }
+
+            List<List<Object?>> strokesOf(Map<int, ServerStroke> strokes) => [
+              for (final MapEntry(key: n, value: s) in strokes.entries)
+                [n, s.color, s.width, s.points, true, s.runs, null],
+            ];
+            void expectBoards(List<List<Object?>> server, String when) {
+              for (final t in tabs) {
+                expect(
+                  [
+                    for (final s in t.board.strokes)
+                      [
+                        s.number,
+                        s.color,
+                        s.width,
+                        s.points,
+                        s.done,
+                        s.parts,
+                        s.exact,
+                      ],
+                  ],
+                  server,
+                  reason: 'seed $seed, tab ${t.tab}, $when',
+                );
+                expect(t.board.drawing, isNull, reason: 'seed $seed');
+                expect(t.board.unstarted, isNull, reason: 'seed $seed');
+                expect(t.board.unsure, isEmpty, reason: 'seed $seed');
+                expect(t.unsaved, isFalse, reason: 'seed $seed');
+              }
+            }
+
+            settle();
+            final server = strokesOf(room.strokes);
+            expectBoards(server, 'settled');
+            expect(
+              strokesOf(room.stored?.strokes ?? const {}),
+              server,
+              reason: 'seed $seed: stored',
+            );
+            everyoneLeaves();
+            settle();
+            expectBoards(server, 'brought back');
+            expect(room.twice, 0, reason: 'seed $seed: applied twice');
+            expect(room.discarded, 0, reason: 'seed $seed: past 10,000 px');
+
+            add('strokes', room.strokes.length);
+            add('restarts', room.restarts);
+            add('emptied', room.emptied);
+            add('deleted', room.deleted);
+            add('failed saves', room.failed);
+            add('caught up', room.caughtUp);
+            add('unsaved changes gone', room.lostSaves);
+            add('erased before the catch-up', room.goneThenSaved);
+            for (final t in tabs) {
+              add('losses', t.losses);
+              t.fates!.counts.forEach(add);
+            }
+          }
+          // ignore: avoid_print
+          print(
+            'P3 with saving: ${[for (final k in n.keys.toList()..sort()) '$k ${n[k]}'].join(', ')}',
+          );
+          // Each kind of event and each row of both tables, with and without
+          // the notice at the loss, happened often enough.
+          const floors = {
+            'losses': 3000,
+            'cut short': 35,
+            'cut short unsaved': 12,
+            'restarts': 400,
+            'emptied': 600,
+            'deleted': 80,
+            'failed saves': 1200,
+            'caught up': 200,
+            'unsaved changes gone': 200,
+            'erased before the catch-up': 18,
+            'record': 850,
+            'no record': 600,
+            'ahead': 100,
+            'beyond': 250,
+            'S1 with': 500,
+            'S1 without': 1200,
+            'S2 with': 12,
+            'S2 without': 50,
+            'S3 with': 120,
+            'S3 without': 2000,
+            'S4 with': 24,
+            'S4 without': 70,
+            'S5 with': 250,
+            'S5 without': 500,
+            'S5 with, new life': 250,
+            'S5 without, new life': 600,
+            'R1 with': 350,
+            'R1 without': 800,
+            'R2 with': 120,
+            'R2 without': 270,
+            'R3 with': 25,
+            'R3 without': 370,
+            'R4 with': 130,
+            'R4 without': 240,
+          };
+          floors.forEach(
+            (what, floor) =>
+                expect(n[what] ?? 0, greaterThanOrEqualTo(floor), reason: what),
+          );
         },
       );
     },

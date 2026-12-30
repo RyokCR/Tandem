@@ -17,14 +17,15 @@ typedef OutboxItem = ({Message message, int seq, int? local});
 /// [awaiting]: locals of starts sent and not yet answered, in send order,
 /// kept across losses; [startSentMs]: when each own unanswered start was
 /// sent on the current connection, by local (003 FR-32); [nextSeq]: the next
-/// removal's number; [seen]: answers taken since page load, so the number of
-/// the next one; [lastSentMs]: when the tab's last stroke send went out, on
-/// any connection (004 FR-12); [sent]: what was in flight when the last full
-/// connection was lost and is not known applied, oldest first, kept apart
-/// from [queue] until the next `ready` (006 FR-23, FR-34); [starts]: the own
-/// strokes whose starts went out since the last full connection began, in
-/// send order, refused ones included, [first] the first one's number (006
-/// FR-31).
+/// removal's number; [seen]: answers taken since page load, or told by the
+/// `ready` of a room brought back (006 FR-31), so the number of the next one,
+/// that of the first start in [awaiting]; [lastSentMs]: when the tab's last
+/// stroke send went out, on any connection (004 FR-12); [sent]: what was in
+/// flight when the last full connection was lost and is not known applied,
+/// oldest first, kept apart from [queue] until the next `ready` (006 FR-23,
+/// FR-34); [starts]: the own strokes whose starts went out since the last
+/// full connection began, in send order, refused ones included, [first] the
+/// first one's number (006 FR-31).
 /// A held removal of own unanswered stroke [local] (003 FR-13): [seq] its
 /// place in the order; [runs] what it erases: null the whole stroke, empty
 /// none yet (only exact spans, never sent: 005 D5), else runs (005 D6).
@@ -52,6 +53,17 @@ sealed class Returned {
 /// The room stayed alive for the tab (006 Definitions).
 class StayedAlive extends Returned {
   const StayedAlive();
+}
+
+/// The room was brought back while the tab was away, in the same room life
+/// (006 Definitions). [first], [saved]: what `ready` says of the tab's
+/// starts: number [first] + i was saved as stroke [saved][i], or was not
+/// (-1). [first] null: the room has no record of the tab, whatever [saved]
+/// holds, since an absent one is read as empty (006 FR-31).
+class BroughtBack extends Returned {
+  const BroughtBack({this.first, this.saved = const []});
+  final int? first;
+  final List<int> saved;
 }
 
 /// The tab's room life ended.
@@ -288,14 +300,20 @@ StrokeOutbox lostConnection(StrokeOutbox o) => _with(
   startSentMs: const {},
 );
 
-/// What is unsent once the room stayed alive: [StrokeOutbox.sent] back in
-/// front of the queue in send order, with its seqs. A returned `erase` item
+/// What is unsent once the room is back: [StrokeOutbox.sent] back in front
+/// of the queue in send order, with its seqs. A returned `erase` item
 /// absorbs the later unsent ones of its stroke, at the earlier place and
-/// seq, so a stroke keeps one unsent removal (005 FR-13, D6).
-List<OutboxItem> _returned(StrokeOutbox o) {
+/// seq, so a stroke keeps one unsent removal (005 FR-13, D6). [removals]
+/// false: the removals sent are lost, and what was erased later stands alone
+/// (006 FR-32: R4).
+List<OutboxItem> _returned(StrokeOutbox o, {bool removals = true}) {
   final queue = <OutboxItem>[];
   final erasing = <int, int>{}; // stroke -> index of its removal in queue
-  for (final i in [...o.sent, ...o.queue]) {
+  final sent = [
+    for (final i in o.sent)
+      if (removals || i.message.type != MessageType.ERASE) i,
+  ];
+  for (final i in [...sent, ...o.queue]) {
     if (i.message.type != MessageType.ERASE) {
       queue.add(i);
       continue;
@@ -372,19 +390,21 @@ List<int> _rounded(Stroke s) {
 bool _full(List<int> runs) =>
     runs.length == 2 && runs[0] == 0 && runs[1] == maxMarks;
 
-/// [s] numbered [number] showing [parts] erased, with no exact spans.
-Stroke _settled(Stroke s, int? number, List<int> parts) => (
-  number: number,
-  local: s.local,
-  color: s.color,
-  width: s.width,
-  points: s.points,
-  done: s.done,
-  before: s.before,
-  parts: parts,
-  exact: null,
-  lengthBefore: s.lengthBefore,
-);
+/// [s] numbered [number] showing [parts] erased, with no exact spans unless
+/// given [exact].
+Stroke _settled(Stroke s, int? number, List<int> parts, {List<Span>? exact}) =>
+    (
+      number: number,
+      local: s.local,
+      color: s.color,
+      width: s.width,
+      points: s.points,
+      done: s.done,
+      before: s.before,
+      parts: parts,
+      exact: exact,
+      lengthBefore: s.lengthBefore,
+    );
 
 /// Unsent changes: queued, held, or in flight at the loss and not known
 /// applied; in-flight ones on the current connection don't count (004 FR-20,
@@ -525,7 +545,8 @@ OutboxStep nextStrokeSend(StrokeOutbox o, int nowMs) {
 /// Definitions); [cutStroke], [cutCount]: `ready`'s stroke the server ended
 /// at its last applied point and how many points it kept. A stroke's
 /// `parts` is what the board shows erased of it. 004 FR-8, FR-12 to FR-19,
-/// FR-23, FR-24; 005 FR-8 to FR-18, FR-23; 006 FR-23, FR-32 to FR-34.
+/// FR-23, FR-24; 005 FR-8 to FR-18, FR-23; 006 FR-7, FR-8, FR-22, FR-23,
+/// FR-31 to FR-34.
 ///
 /// Stayed alive: whatever the notice, nothing is lost, and what was in
 /// flight at the loss is unsent again ([_returned]). Starts still awaiting
@@ -551,6 +572,15 @@ OutboxStep nextStrokeSend(StrokeOutbox o, int nowMs) {
 /// remaining removals applied (FR-10), plus the own strokes not fully
 /// applied, in [visible]'s order.
 ///
+/// Brought back: each own change goes by the tables of 006 FR-23 and FR-32
+/// ([_resolved], then the same merge). A stroke not saved is sent whole as a
+/// new one (S1, S5), one saved keeps its identity, and only what the server
+/// had not applied of it is sent (S2 to S4); removals keep what [incoming]
+/// lacks (R1 to R3), those sent and not saved included (R4). With the notice
+/// at the loss, what had been sent and was not saved is lost instead: a
+/// stroke whose end was sent (S5), the rest of a cut one (S4) and a removal,
+/// whose stroke shows it again unless it was erased later (R4).
+///
 /// Room life ended: [unsentWhole] is sent whole, except, with the notice at
 /// the loss, a stroke whose end had been sent, which is lost with all that is
 /// its own (006 FR-23: S5; FR-34); every removal, sent, held or queued, is
@@ -560,9 +590,10 @@ OutboxStep nextStrokeSend(StrokeOutbox o, int nowMs) {
 /// stroke sent whole or in progress waits for them. The board is [incoming]
 /// plus those strokes (004 FR-17 to FR-19, FR-24, Q15, Q27; 005 FR-17, Q19).
 ///
-/// Either way nothing is left in doubt ([Board.unsure] and
-/// [StrokeOutbox.sent] empty), [StrokeOutbox.seen] stays,
-/// [StrokeOutbox.starts] begins again at it, and
+/// In all three nothing is left in doubt ([Board.unsure] and [StrokeOutbox.sent]
+/// empty); [StrokeOutbox.seen] stays or, brought back with a record, is the
+/// number after its last one, as if its answers had been replayed (006
+/// FR-22, FR-31); [StrokeOutbox.starts] begins again at it; and
 /// [StrokeOutbox.lastSentMs] is kept: the outbox's first send goes at once,
 /// or 50 ms after the tab's last one if that is later (FR-12).
 ({Board board, StrokeOutbox outbox}) readmit(
@@ -574,79 +605,240 @@ OutboxStep nextStrokeSend(StrokeOutbox o, int nowMs) {
   int? cutStroke,
   int? cutCount,
 }) {
+  switch (returned) {
+    case LifeEnded():
+      return _newLife(visible, incoming, o, noticeAtLoss);
+    case StayedAlive():
+      return _merge(
+        visible,
+        incoming,
+        o,
+        _returned(o),
+        cutStroke: cutStroke,
+        cutCount: cutCount,
+      );
+    case BroughtBack():
+      final r = _resolved(visible, incoming, o, returned, noticeAtLoss);
+      return _merge(
+        r.visible,
+        incoming,
+        r.outbox,
+        r.queue,
+        lost: noticeAtLoss,
+        cutStroke: cutStroke,
+        cutCount: cutCount,
+      );
+  }
+}
+
+/// The own strokes whose `end` was in flight at the loss (006 FR-23: end
+/// sent).
+Set<int> _endSent(StrokeOutbox o) => {
+  for (final i in o.sent)
+    if (i.message.type == MessageType.END) i.local!,
+};
+
+/// Where stroke [n]'s `erase` item is in [q], or -1.
+int _eraseAt(List<OutboxItem> q, int n) => q.indexWhere(
+  (i) => i.message.type == MessageType.ERASE && i.message.strokes!.single == n,
+);
+
+/// The new removals of what the strokes sent whole, [whole], show erased
+/// (005 FR-17, 006 FR-33): held until each start is accepted, in the order of
+/// each stroke's first erasure (the place of its old removal in [o], by its
+/// number on [visible]), then the others. At the next seq, which no stroke
+/// queued or in progress exceeds: none waits for them (005 FR-17), and
+/// [queueRemovals] raises the next seq past one a later erase touches (003
+/// FR-30).
+List<HeldRemoval> _newRemovals(
+  Board visible,
+  StrokeOutbox o,
+  List<Stroke> whole,
+) {
+  final numbers = {for (final s in visible.strokes) ?s.local: s.number};
+  int? place(int local) {
+    for (final h in o.held) {
+      if (h.local == local) return h.seq;
+    }
+    final n = numbers[local];
+    if (n == null) return null;
+    final sent = _eraseAt(o.sent, n), queued = _eraseAt(o.queue, n);
+    return sent >= 0
+        ? o.sent[sent].seq
+        : queued >= 0
+        ? o.queue[queued].seq
+        : null;
+  }
+
+  final erased =
+      [
+        for (final (k, s) in whole.indexed)
+          if (s.parts.isNotEmpty) (k: k, s: s, at: place(s.local!)),
+      ]..sort((x, y) {
+        final a = x.at, b = y.at;
+        if (a != null && b != null && a != b) return a.compareTo(b);
+        if (a == null && b != null) return 1;
+        if (a != null && b == null) return -1;
+        return x.k.compareTo(y.k);
+      });
+  return [
+    for (final e in erased)
+      (local: e.s.local!, seq: o.nextSeq, runs: e.s.parts),
+  ];
+}
+
+/// [readmit] into a new room life, with ([notice]) or without the notice at
+/// the loss.
+({Board board, StrokeOutbox outbox}) _newLife(
+  Board visible,
+  Board incoming,
+  StrokeOutbox o,
+  bool notice,
+) {
+  final lost = notice ? _endSent(o) : const <int>{};
+  final whole = [
+    for (final s in unsentWhole(visible, o))
+      if (!lost.contains(s.local)) s,
+  ];
+  return (
+    board: _board(
+      visible,
+      strokes: [...incoming.strokes, ...whole],
+      unstarted: null,
+    ),
+    outbox: (
+      queue: [for (final s in whole) ..._whole(s, o.nextSeq)],
+      inFlight: const [],
+      held: _newRemovals(visible, o, whole),
+      awaiting: const [],
+      startSentMs: const {},
+      nextSeq: o.nextSeq,
+      seen: o.seen,
+      lastSentMs: o.lastSentMs,
+      sent: const [],
+      starts: (first: o.seen, locals: const []),
+    ),
+  );
+}
+
+/// What [visible] and [o] are once the room, [back], has said which own
+/// strokes it saved (006 FR-22, FR-23), ready for [_merge], and what is
+/// unsent. A saved stroke has its identity, and its held removal waits as an
+/// `erase` item of it (R2). One not saved has no number and shows erased what
+/// it did, rounded to its own marks: it is queued whole where its first item
+/// was, with a new held removal ([_newRemovals]), or is gone if nothing of it
+/// is left (S1, S5, FR-33). With [notice], one of those whose end was sent
+/// is gone (S5), and so are the removals sent (R4). A stroke known applied
+/// (numbered, finished, none of its items unsent) is as the room has it,
+/// whatever [back] says (Q27). [StrokeOutbox.seen] is what the replayed
+/// answers would have made it.
+({Board visible, StrokeOutbox outbox, List<OutboxItem> queue}) _resolved(
+  Board visible,
+  Board incoming,
+  StrokeOutbox o,
+  BroughtBack back,
+  bool notice,
+) {
+  final first = back.first;
+  // Own unanswered strokes saved: their identities. A start numbered below
+  // [BroughtBack.first] counts as saved, as a stroke nobody can name any more
+  // (FR-22); one past the end of [BroughtBack.saved] was never answered.
+  final saved = <int, int>{};
+  final old = <int>{};
+  if (first != null) {
+    for (final (i, local) in o.awaiting.indexed) {
+      final k = o.seen + i - first;
+      if (k < 0) {
+        if (local != visible.drawing) old.add(local);
+      } else if (k < back.saved.length && back.saved[k] >= 0) {
+        saved[local] = back.saved[k];
+      }
+    }
+  }
+  bool numberSaved(int local, int n) {
+    if (first == null) return _pointsOf(incoming, n) != null;
+    final at = o.starts.locals.indexOf(local);
+    return back.saved.contains(n) || at >= 0 && o.starts.first + at < first;
+  }
+
+  final lost = notice ? _endSent(o) : const <int>{};
+  final pending = {
+    for (final i in [...o.sent, ...o.queue]) i.local,
+    visible.drawing,
+  };
+  final strokes = <Stroke>[], whole = <Stroke>[];
+  for (final s in visible.strokes) {
+    final local = s.local, n = s.number;
+    if (local == null ||
+        local == visible.unstarted ||
+        !pending.contains(local)) {
+      strokes.add(s);
+    } else if (n != null && numberSaved(local, n)) {
+      strokes.add(s);
+    } else if (saved[local] case final id?) {
+      strokes.add(_settled(s, id, s.parts, exact: s.exact));
+    } else if (!old.contains(local) && !lost.contains(local)) {
+      final parts = _rounded(s);
+      if (_full(parts)) continue; // never sent (005 FR-15)
+      final w = _settled(s, null, parts);
+      strokes.add(w);
+      whole.add(w);
+    }
+  }
+
+  // Whole strokes keep the place and seq of their first item, so they still
+  // wait for the removals made before them that stay (003 FR-30).
+  final queue = <OutboxItem>[];
+  final byLocal = {for (final w in whole) w.local: w};
+  final placed = <int?>{};
+  for (final i in _returned(o, removals: !notice)) {
+    final w = byLocal[i.local];
+    if (w == null) {
+      queue.add(i);
+    } else if (placed.add(i.local)) {
+      queue.addAll(_whole(w, i.seq));
+    }
+  }
+  for (final w in whole) {
+    // In progress, everything drawn so far applied.
+    if (!placed.contains(w.local)) queue.addAll(_whole(w, o.nextSeq));
+  }
+  for (final h in o.held) {
+    if (saved[h.local] case final id?) {
+      queue.add((message: _erase(id, h.runs), seq: h.seq, local: null));
+    }
+  }
+  return (
+    visible: _board(visible, strokes: strokes, unstarted: visible.unstarted),
+    outbox: _with(
+      o,
+      held: _newRemovals(visible, o, whole),
+      seen: first == null ? null : first + back.saved.length,
+    ),
+    queue: queue,
+  );
+}
+
+/// [readmit] into the same room life: [queue] is what is unsent, [o] the rest
+/// of the outbox. [lost]: the room was brought back with the notice at the
+/// loss, so the rest of a cut stroke whose end was sent is lost (006 FR-23:
+/// S4), and a removal is only what was erased after those that were sent,
+/// which [queue] then lacks; the whole stroke, or first part, if that erasing
+/// left nothing of it on [visible] (006 FR-32: R4).
+({Board board, StrokeOutbox outbox}) _merge(
+  Board visible,
+  Board incoming,
+  StrokeOutbox o,
+  List<OutboxItem> queue, {
+  bool lost = false,
+  int? cutStroke,
+  int? cutCount,
+}) {
   final own = [
     for (final s in visible.strokes)
       if (s.local != null) s,
   ];
-  int eraseAt(List<OutboxItem> q, int n) => q.indexWhere(
-    (i) =>
-        i.message.type == MessageType.ERASE && i.message.strokes!.single == n,
-  );
-  if (returned is LifeEnded) {
-    final lost = {
-      if (noticeAtLoss)
-        for (final i in o.sent)
-          if (i.message.type == MessageType.END) i.local,
-    };
-    final whole = [
-      for (final s in unsentWhole(visible, o))
-        if (!lost.contains(s.local)) s,
-    ];
-    // The place of each stroke's first erasure: its old removal's seq.
-    final numbers = {for (final s in own) s.local!: s.number};
-    int? place(int local) {
-      for (final h in o.held) {
-        if (h.local == local) return h.seq;
-      }
-      final n = numbers[local];
-      if (n == null) return null;
-      final sent = eraseAt(o.sent, n), queued = eraseAt(o.queue, n);
-      return sent >= 0
-          ? o.sent[sent].seq
-          : queued >= 0
-          ? o.queue[queued].seq
-          : null;
-    }
-
-    // In the order of each stroke's first erasure, then the others.
-    final erased =
-        [
-          for (final (k, s) in whole.indexed)
-            if (s.parts.isNotEmpty) (k: k, s: s, at: place(s.local!)),
-        ]..sort((x, y) {
-          final a = x.at, b = y.at;
-          if (a != null && b != null && a != b) return a.compareTo(b);
-          if (a == null && b != null) return 1;
-          if (a != null && b == null) return -1;
-          return x.k.compareTo(y.k);
-        });
-    return (
-      board: _board(
-        visible,
-        strokes: [...incoming.strokes, ...whole],
-        unstarted: null,
-      ),
-      outbox: (
-        queue: [for (final s in whole) ..._whole(s, o.nextSeq)],
-        inFlight: const [],
-        // At the next seq, which no stroke queued or in progress exceeds: none
-        // waits for them (FR-17), and [queueRemovals] raises the next seq
-        // past one a later erase touches (003 FR-30).
-        held: [
-          for (final e in erased)
-            (local: e.s.local!, seq: o.nextSeq, runs: e.s.parts),
-        ],
-        awaiting: const [],
-        startSentMs: const {},
-        nextSeq: o.nextSeq,
-        seen: o.seen,
-        lastSentMs: o.lastSentMs,
-        sent: const [],
-        starts: (first: o.seen, locals: const []),
-      ),
-    );
-  }
-
+  final restLost = lost ? _endSent(o) : const <int>{};
   final unknown = o.awaiting.toSet();
   final onBoard = {for (final s in own) s.local!: s};
   // A held removal of a start never applied goes with its stroke only when
@@ -657,7 +849,6 @@ OutboxStep nextStrokeSend(StrokeOutbox o, int nowMs) {
     for (final h in o.held)
       if (!unknown.contains(h.local) || onBoard.containsKey(h.local)) h,
   ];
-  var queue = _returned(o);
   var nextLocal = visible.nextLocal;
   var drawing = visible.drawing;
   var unstarted = visible.unstarted;
@@ -677,7 +868,7 @@ OutboxStep nextStrokeSend(StrokeOutbox o, int nowMs) {
   // The next seq never changes here: a stroke in progress keeps its seq for
   // every item, so none is held back behind a removal of it (FR-12).
   void setRemoval(int n, List<int>? runs) {
-    final at = eraseAt(queue, n);
+    final at = _eraseAt(queue, n);
     if (at >= 0) {
       queue = [...queue]
         ..[at] = (message: _erase(n, runs), seq: queue[at].seq, local: null);
@@ -687,6 +878,12 @@ OutboxStep nextStrokeSend(StrokeOutbox o, int nowMs) {
         (message: _erase(n, runs), seq: o.nextSeq, local: null),
       ];
     }
+  }
+
+  // What was erased of stroke n after the removals that are lost.
+  List<int> later(int n) {
+    final at = _eraseAt(queue, n);
+    return at < 0 ? const [] : _runsOf(queue[at].message) ?? [0, maxMarks];
   }
 
   for (final local in locals) {
@@ -723,12 +920,17 @@ OutboxStep nextStrokeSend(StrokeOutbox o, int nowMs) {
     if (a < k) {
       // Cut: each part keeps erased what the board shows of it, rounded to
       // its own marks (005 FR-18, Q23, Q26).
-      final at = eraseAt(queue, n);
+      final at = _eraseAt(queue, n);
       final place = at < 0 ? null : queue[at].seq;
-      final e = splitErased(s.parts, s.exact ?? const [], s.points, a);
-      setRemoval(n, e.firstWhole ? null : e.first);
-      if (e.secondWhole) {
-        // Nothing left of part 2, never sent: nor its removal (004 FR-24).
+      final exact = s.exact ?? const <Span>[];
+      final e = splitErased(s.parts, exact, s.points, a);
+      final mine = lost ? splitErased(later(n), exact, s.points, a) : e;
+      final gone =
+          mine.firstWhole || lost && e.firstWhole && mine.first.isNotEmpty;
+      setRemoval(n, gone ? null : mine.first);
+      if (e.secondWhole || restLost.contains(local)) {
+        // Nothing left of part 2, never sent: nor its removal (004 FR-24); or
+        // lost (006 FR-23: S4).
         drop(local);
         replaced[local] = null;
         continue;
@@ -804,7 +1006,10 @@ OutboxStep nextStrokeSend(StrokeOutbox o, int nowMs) {
       if (s.exact != null) {
         // Not cut: what the board shows erased, rounded (005 FR-18).
         final parts = _rounded(s);
-        setRemoval(n, _full(parts) ? null : parts);
+        final mine = lost
+            ? unionRuns(later(n), roundOut(s.exact!, lineLength(s.points)))
+            : parts;
+        setRemoval(n, _full(parts) && mine.isNotEmpty ? null : mine);
       }
     }
   }

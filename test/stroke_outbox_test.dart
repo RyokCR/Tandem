@@ -3781,6 +3781,1182 @@ void main() {
       ]);
       expect(r.board.strokes.last.points, [10, 10, 11, 11, 12, 12, 13, 13]);
     });
+
+    // --- Spec 006 T4: a room brought back while the tab was away. ---
+
+    /// `ready` with a record: the tab's start number [first] + i was saved
+    /// as saved[i], -1 if it was not.
+    BroughtBack record(List<int> saved, [int first = 0]) =>
+        BroughtBack(first: first, saved: saved);
+    const noRecord = BroughtBack(); // an absent `saved` is read as []
+
+    /// A stroke through 0 to 3 of which the first [sends] messages went out
+    /// (its start, its points, its end), answered 7 if [known]; lost.
+    _Tab lostStroke(int sends, {bool known = false, bool release = true}) {
+      final t = _Tab();
+      t.draw([0, 1, 2, 3], release: release);
+      for (var i = 0; i < sends; i++) {
+        t.send();
+        if (i == 0 && known) t.answer(7);
+      }
+      t.lose();
+      return t;
+    }
+
+    /// [n] points along the diagonal, from 0.
+    List<double> upTo(int n) => [
+      for (var i = 0; i < n; i++) ...[i.toDouble(), i.toDouble()],
+    ];
+    String ptsJson(List<double> xs) => encode(
+      Message(type: MessageType.POINTS, points: [for (final x in xs) ...[x, x]]),
+    );
+    final wholeWire = [
+      startJson,
+      ptsJson([1, 2, 3]),
+      endJson,
+    ];
+    final restWire = [
+      startAt([1, 1]),
+      ptsJson([2, 3]),
+      endJson,
+    ];
+    List<Object?> ids(Board b) => [
+      for (final s in b.strokes) (s.number, s.local),
+    ];
+
+    /// A line from 0 to 1000 with a point at 400, along y = [y], of which
+    /// the first [sends] messages went out, answered [number] if given.
+    void lineSent(_Tab t, int sends, {int? number, double y = 0}) {
+      t.drawLine([Offset(0, y), Offset(400, y), Offset(1000, y)]);
+      for (var i = 0; i < sends; i++) {
+        t.send();
+        if (i == 0 && number != null) t.answer(number);
+      }
+    }
+
+    void eraseX(_Tab t, double x, [double y = 0]) =>
+        t.eraseWith(Tool.erase, 4, [Offset(x, y)]);
+    final lineWire = [
+      startAt([0, 0]),
+      encode(
+        Message(type: MessageType.POINTS, points: const [400, 0, 1000, 0]),
+      ),
+      endJson,
+    ];
+    const line = <double>[0, 0, 400, 0, 1000, 0];
+    const first400 = <double>[0, 0, 400, 0];
+
+    for (final notice in [false, true]) {
+      final how = 'brought back, ${notice ? 'with' : 'without'} the notice';
+
+      test('006 $how: S1, a stroke whose end was not sent and not saved goes '
+          'whole, with a record and without one; so does one of a tab whose '
+          'record has no start (FR-7, FR-23)', () {
+        for (final (sends, known) in [
+          (0, false),
+          (1, false),
+          (1, true),
+          (2, false),
+          (2, true),
+        ]) {
+          for (final back in [
+            record([if (sends > 0) -1]),
+            noRecord,
+          ]) {
+            final why = 'sends $sends, known $known, record ${back.first}';
+            final t = lostStroke(sends, known: known);
+            final seen = t.o.seen;
+            take(
+              t,
+              t.rejoin(
+                room({
+                  3: [90, 90],
+                }),
+                returned: back,
+                noticeAtLoss: notice,
+              ),
+            );
+            expect(ids(t.board), [(3, null), (null, 0)], reason: why);
+            expect(t.board.strokes.last.points, upTo(4), reason: why);
+            expect(t.o.sent, isEmpty, reason: why);
+            expect(t.o.awaiting, isEmpty, reason: why);
+            expect(
+              t.o.seen,
+              back.first == null ? seen : back.saved.length,
+              reason: why,
+            );
+            expect(hasUnsent(t.o), isTrue, reason: why);
+            expect(t.flushWire(), wholeWire, reason: why);
+            expect(hasUnsent(t.o), isFalse, reason: why);
+          }
+        }
+      });
+
+      test('006 $how: S1, a stroke still being drawn is never known applied: '
+          'its start accepted, whether or not anything of it is left in sent '
+          'or queue, it goes whole and the drawing goes on as the same stroke '
+          '(FR-7, FR-23; Review 8)', () {
+        for (final (sends, known) in [(1, false), (1, true), (2, true)]) {
+          for (final back in [
+            record([-1]),
+            noRecord,
+          ]) {
+            final why = 'sends $sends, known $known, record ${back.first}';
+            final t = lostStroke(sends, known: known, release: false);
+            take(
+              t,
+              t.rejoin(room({}), returned: back, noticeAtLoss: notice),
+            );
+            expect(ids(t.board), [(null, 0)], reason: why);
+            expect(t.board.drawing, 0, reason: why);
+            t.move(4);
+            t.release();
+            expect(t.flushWire(), [
+              startJson,
+              ptsJson([1, 2, 3, 4]),
+              endJson,
+            ], reason: why);
+          }
+        }
+        // Nothing of it in sent nor in queue: only its start had gone.
+        final t = _Tab()..draw([0], release: false);
+        t.send();
+        t.answer(7);
+        t.lose();
+        expect([t.o.sent, t.o.queue], [isEmpty, isEmpty]);
+        take(
+          t,
+          t.rejoin(room({}), returned: noRecord, noticeAtLoss: notice),
+        );
+        t.move(1);
+        t.release();
+        expect(t.flushWire(), [startJson, ptJson(1, 1), endJson]);
+      });
+
+      test('006 $how: S2, the end not sent and the server cut it: only the '
+          'rest is sent, from the cut point, also when the first part was '
+          'erased since; nothing if only the end was left (FR-23)', () {
+        for (final (known, back, there) in [
+          (true, record([7]), true),
+          (true, record([7]), false),
+          (false, record([7]), true),
+          (false, record([7]), false),
+          (true, noRecord, true),
+        ]) {
+          final why = 'known $known, record ${back.first}, there $there';
+          Board incoming(int points) => room({if (there) 7: upTo(points)});
+          ({Board board, StrokeOutbox outbox}) rejoin(_Tab t, int points) =>
+              t.rejoin(
+                incoming(points),
+                returned: back,
+                noticeAtLoss: notice,
+                cutStroke: back.first == null ? null : 7,
+                cutCount: back.first == null ? null : points,
+              );
+          var t = lostStroke(2, known: known);
+          take(t, rejoin(t, 2));
+          expect(ids(t.board), [if (there) (7, null), (null, 1)], reason: why);
+          expect(t.board.strokes.last.points, [1, 1, 2, 2, 3, 3], reason: why);
+          expect(t.flushWire(), restWire, reason: why);
+          t = lostStroke(2, known: known); // only the end left
+          take(t, rejoin(t, 4));
+          expect(ids(t.board), [if (there) (7, null)], reason: why);
+          expect(hasUnsent(t.o), isFalse, reason: why);
+          // Still being drawn: with points left, and with none.
+          t = lostStroke(2, known: known, release: false);
+          take(t, rejoin(t, 2));
+          t.move(4);
+          expect(t.flushWire(), [
+            startAt([1, 1]),
+            ptsJson([2, 3, 4]),
+          ], reason: why);
+          t = lostStroke(2, known: known, release: false);
+          take(t, rejoin(t, 4));
+          expect(t.flushWire(), isEmpty, reason: why);
+          t.move(4);
+          expect(t.flushWire(), [
+            startAt([3, 3]),
+            ptJson(4, 4),
+          ], reason: why);
+        }
+      });
+
+      test('006 $how: S3, the end sent and saved whole: never sent again, '
+          'shown as the room has it, also when erased since (FR-22, '
+          'FR-23)', () {
+        for (final (known, back, there) in [
+          (true, record([7]), true),
+          (true, record([7]), false),
+          (false, record([7]), true),
+          (false, record([7]), false),
+          (true, noRecord, true),
+        ]) {
+          final why = 'known $known, record ${back.first}, there $there';
+          final t = lostStroke(3, known: known);
+          take(
+            t,
+            t.rejoin(
+              room({if (there) 7: upTo(4)}),
+              returned: back,
+              noticeAtLoss: notice,
+            ),
+          );
+          expect(ids(t.board), [if (there) (7, null)], reason: why);
+          expect(hasUnsent(t.o), isFalse, reason: why);
+          expect(t.flushWire(), isEmpty, reason: why);
+        }
+      });
+
+      test('006 $how: S4, the end sent and the server cut it: the first part '
+          'stays; the rest is ${notice ? 'lost' : 'sent'}; nothing if only '
+          'the end was left (FR-23, FR-34)', () {
+        for (final (known, back, there) in [
+          (true, record([7]), true),
+          (true, record([7]), false),
+          (false, record([7]), true),
+          (true, noRecord, true),
+        ]) {
+          final why = 'known $known, record ${back.first}, there $there';
+          for (final points in [2, 4]) {
+            final t = lostStroke(3, known: known);
+            take(
+              t,
+              t.rejoin(
+                room({if (there) 7: upTo(points)}),
+                returned: back,
+                noticeAtLoss: notice,
+                cutStroke: back.first == null ? null : 7,
+                cutCount: back.first == null ? null : points,
+              ),
+            );
+            final rest = points == 2 && !notice;
+            expect(ids(t.board), [
+              if (there) (7, null),
+              if (rest) (null, 1),
+            ], reason: why);
+            expect(hasUnsent(t.o), rest, reason: why);
+            expect(t.flushWire(), rest ? restWire : isEmpty, reason: why);
+          }
+        }
+      });
+
+      test('006 $how: S5, the end sent and nothing saved, never applied, '
+          'refused untold or lost with a failed save: '
+          '${notice ? 'lost' : 'sent again whole'} (FR-15, FR-23, '
+          'FR-34)', () {
+        for (final known in [false, true]) {
+          for (final back in [
+            record([-1]),
+            noRecord,
+          ]) {
+            final why = 'known $known, record ${back.first}';
+            final t = lostStroke(3, known: known);
+            take(
+              t,
+              t.rejoin(room({}), returned: back, noticeAtLoss: notice),
+            );
+            expect(ids(t.board), [if (!notice) (null, 0)], reason: why);
+            expect(hasUnsent(t.o), !notice, reason: why);
+            expect(t.flushWire(), notice ? isEmpty : wholeWire, reason: why);
+            if (notice) continue;
+            t.answer(null); // refused as any other start (004 FR-16)
+            expect(t.board.strokes, isEmpty, reason: why);
+            expect(t.board.notice, isTrue, reason: why);
+          }
+        }
+      });
+
+      test('006 $how: a stroke known applied is shown exactly as the room has '
+          'it and never sent: on its board, erased, or missing with the '
+          'record dropped (FR-22, FR-23; Q27)', () {
+        for (final (back, there) in [
+          (record([7, 8]), true),
+          (record([7, 8]), false),
+          (noRecord, true),
+          (noRecord, false),
+          if (notice) (record([-1, -1]), false),
+        ]) {
+          final why = 'record ${back.first} ${back.saved}, there $there';
+          final t = _Tab();
+          for (final x in [0.0, 10.0]) {
+            t.draw([x, x + 1]);
+          }
+          t.sendAll();
+          t.answer(7);
+          t.answer(8); // so 7's end was applied
+          t.lose();
+          take(
+            t,
+            t.rejoin(
+              room({
+                if (there) 7: [0, 0, 1, 1],
+                8: [10, 10, 11, 11],
+              }),
+              returned: back,
+              noticeAtLoss: notice,
+            ),
+          );
+          expect(t.flushWire().contains(startJson), isFalse, reason: why);
+          expect(
+            t.board.strokes.where((s) => s.points.first == 0).map((s) => s.number),
+            [if (there) 7],
+            reason: why,
+          );
+        }
+      });
+
+      test('006 $how: a start still unanswered numbered first + saved.length, '
+          'or above, was not saved: S1 goes whole, S5 is '
+          '${notice ? 'lost' : 'sent again'}, its answer counted from the new '
+          'seen (FR-23; Gap 2)', () {
+        // Starts 5 (saved), 6 and 7 (beyond the record), all sent whole.
+        var t = _Tab();
+        for (var i = 0; i < 5; i++) {
+          t.draw([100.0 + i]);
+        }
+        t.sendAll();
+        for (var i = 0; i < 5; i++) {
+          t.answer(i);
+        }
+        for (final x in [0.0, 10.0, 20.0]) {
+          t.draw([x, x + 1]);
+        }
+        t.sendAll();
+        t.lose();
+        expect(t.o.seen, 5);
+        take(
+          t,
+          t.rejoin(
+            room({
+              5: [0, 0, 1, 1],
+            }),
+            returned: record([3, 4, 5], 3),
+            noticeAtLoss: notice,
+          ),
+        );
+        expect(t.o.seen, 6);
+        expect(ids(t.board), [(5, null), if (!notice) ...[(null, 6), (null, 7)]]);
+        expect(t.flushWire(), [
+          if (!notice)
+            for (final x in [10.0, 20.0]) ...[
+              startAt([x, x]),
+              ptJson(x + 1, x + 1),
+              endJson,
+            ],
+        ]);
+        if (!notice) {
+          expect(t.o.starts.first, 6);
+          t.answer(50);
+          t.answer(51);
+          expect(ids(t.board), [(5, null), (50, 6), (51, 7)]);
+          expect(t.o.seen, 8);
+        }
+        // The last start sent, its end not: exactly at that number.
+        t = lostStroke(1);
+        take(
+          t,
+          t.rejoin(room({}), returned: record([]), noticeAtLoss: notice),
+        );
+        expect(t.o.seen, 0);
+        expect(t.flushWire(), wholeWire);
+        // And one above it, after a stroke at it whose end was sent.
+        t = _Tab()..draw([50]);
+        t.sendAll();
+        t.draw([0, 1, 2, 3]);
+        t.send();
+        t.lose();
+        take(
+          t,
+          t.rejoin(room({}), returned: record([]), noticeAtLoss: notice),
+        );
+        expect(t.flushWire(), [
+          if (!notice) ...[
+            startAt([50, 50]),
+            endJson,
+          ],
+          ...wholeWire,
+        ]);
+      });
+
+      test('006 $how: R1, a removal of a stroke that is not on the board is '
+          'never sent, whether it had been sent, was waiting or was held '
+          '(FR-32)', () {
+        final t = _Tab();
+        t.board = room({
+          4: [4, 4],
+          5: [5, 5],
+        });
+        t.erase((s) => s.number == 4);
+        t.send();
+        t.draw([20, 21]);
+        t.sendAll();
+        t.erase((s) => s.local == 0); // held
+        t.erase((s) => s.number == 5); // waiting
+        t.lose();
+        expect(
+          [t.o.sent, t.o.held, t.o.queue],
+          [hasLength(4), hasLength(1), hasLength(1)],
+        );
+        take(
+          t,
+          t.rejoin(
+            room({
+              9: [9, 9],
+            }),
+            returned: record([-1]),
+            noticeAtLoss: notice,
+          ),
+        );
+        expect(ids(t.board), [(9, null)]);
+        expect(hasUnsent(t.o), isFalse);
+        expect(t.flushWire(), isEmpty);
+      });
+
+      test('006 $how: R2, a removal not sent goes to the stroke on the board, '
+          'less what the board already shows; a held one to the identity its '
+          'stroke was saved under, a first part\'s included (FR-32)', () {
+        var t = _Tab();
+        t.board = room({4: line});
+        eraseX(t, 100);
+        t.lose();
+        eraseX(t, 700);
+        take(
+          t,
+          t.rejoin(
+            roomCut(
+              {4: line},
+              {
+                4: [90, 110],
+              },
+            ),
+            returned: noRecord,
+            noticeAtLoss: notice,
+          ),
+        );
+        expect(t.board.strokes.single.parts, [90, 110, 694, 706]);
+        expect(t.flushWire(), [
+          eraseRuns(4, [694, 706]),
+        ]);
+        // An own unanswered stroke, erased in part before the loss and after
+        // it: rounded to the whole stroke's marks.
+        t = _Tab();
+        lineSent(t, 3);
+        eraseX(t, 100);
+        t.lose();
+        eraseX(t, 700.5);
+        expect(t.board.strokes.single.exact, hasLength(1));
+        take(
+          t,
+          t.rejoin(
+            room({7: line}),
+            returned: record([7]),
+            noticeAtLoss: notice,
+          ),
+        );
+        expect(shows(t.board), [
+          [7, null, line, [94, 106, 694, 707], null],
+        ]);
+        expect(t.o.held, isEmpty);
+        expect(t.flushWire(), [
+          eraseRuns(7, [94, 106, 694, 707]),
+        ]);
+        // Erased completely while its answer was missing: saved whole, and
+        // only its first part saved.
+        for (final (points, cut) in [(line, null), (first400, 7)]) {
+          t = _Tab();
+          lineSent(t, 3);
+          t.eraseWith(Tool.strokeErase, 4, [const Offset(100, 0)]);
+          t.lose();
+          expect(t.o.held, hasLength(1));
+          take(
+            t,
+            t.rejoin(
+              room({7: points}),
+              returned: record([7]),
+              noticeAtLoss: notice,
+              cutStroke: cut,
+              cutCount: cut == null ? null : 2,
+            ),
+          );
+          expect(t.board.strokes, isEmpty);
+          expect(t.flushWire(), [
+            eraseJson([7]),
+          ]);
+        }
+      });
+
+      test('006 $how: R3, a removal sent and saved is never sent again, whole '
+          'or of a part (FR-32)', () {
+        final t = _Tab();
+        t.board = room({
+          4: line,
+          5: [5, 50],
+        });
+        eraseX(t, 100);
+        t.erase((s) => s.number == 5);
+        t.sendAll();
+        t.lose();
+        expect(t.o.sent, hasLength(2));
+        take(
+          t,
+          t.rejoin(
+            roomCut(
+              {4: line},
+              {
+                4: [90, 110],
+              },
+            ),
+            returned: record([]),
+            noticeAtLoss: notice,
+          ),
+        );
+        expect(t.board.strokes.single.parts, [90, 110]);
+        expect(hasUnsent(t.o), isFalse);
+      });
+
+      test('006 $how: R4, a removal sent and not saved is '
+          '${notice ? 'lost, and what it erased shows again; what was erased '
+                    'later goes alone' : 'sent again, joined with what was '
+                    'erased later'} (FR-15, FR-32, FR-34)', () {
+        _Tab tab() {
+          final t = _Tab();
+          t.board = room({4: line});
+          eraseX(t, 100);
+          t.send();
+          return t;
+        }
+
+        void back(_Tab t) => take(
+          t,
+          t.rejoin(
+            room({4: line}),
+            returned: noRecord,
+            noticeAtLoss: notice,
+          ),
+        );
+
+        var t = tab()..lose();
+        back(t);
+        expect(t.board.strokes.single.parts, notice ? isEmpty : [94, 106]);
+        expect(hasUnsent(t.o), !notice);
+        expect(t.flushWire(), [
+          if (!notice) eraseRuns(4, [94, 106]),
+        ]);
+        // Erased more of it, before the loss and while Reconnecting.
+        t = tab();
+        eraseX(t, 700);
+        t.lose();
+        eraseX(t, 300);
+        back(t);
+        final kept = [if (!notice) ...[94, 106], 294, 306, 694, 706];
+        expect(t.board.strokes.single.parts, kept);
+        expect(t.flushWire(), [eraseRuns(4, kept)]);
+        // That later erasing left nothing of it, or was made with the Stroke
+        // eraser: the whole stroke goes.
+        for (final tool in [Tool.erase, Tool.strokeErase]) {
+          t = tab()..lose();
+          t.eraseWith(tool, 4, [
+            const Offset(-10, 0),
+            const Offset(1010, 0),
+          ]);
+          expect(t.board.strokes, isEmpty);
+          back(t);
+          expect(t.board.strokes, isEmpty, reason: '$tool');
+          expect(t.flushWire(), [
+            eraseJson([4]),
+          ], reason: '$tool');
+        }
+      });
+
+      test('006 $how: an own stroke saved whole, erased in part before the '
+          'loss (sent) and after it: rounded to the whole stroke\'s marks; the '
+          'removal sent is ${notice ? 'lost' : 'sent again with it'}; the '
+          'whole stroke goes if the later erasing left nothing (S3; FR-32, '
+          'FR-33)', () {
+        for (final known in [false, true]) {
+          _Tab tab() {
+            final t = _Tab();
+            lineSent(t, 3, number: 7);
+            eraseX(t, 100);
+            t.send();
+            t.lose();
+            return t;
+          }
+
+          void back(_Tab t) => take(
+            t,
+            t.rejoin(
+              room({7: line}),
+              returned: known ? record([7]) : noRecord,
+              noticeAtLoss: notice,
+            ),
+          );
+
+          var t = tab();
+          eraseX(t, 700.5);
+          back(t);
+          final kept = [if (!notice) ...[94, 106], 694, 707];
+          expect(shows(t.board), [
+            [7, null, line, kept, null],
+          ]);
+          expect(t.flushWire(), [eraseRuns(7, kept)]);
+          // A sliver under one stretch is left, which rounding takes.
+          t = tab();
+          for (final path in [
+            [-10.0, 87.5],
+            [112.0, 1010.0],
+          ]) {
+            t.eraseWith(Tool.erase, 4, [for (final x in path) Offset(x, 0)]);
+          }
+          expect(t.board.strokes, hasLength(1));
+          back(t);
+          expect(t.board.strokes, isEmpty);
+          expect(t.flushWire(), [
+            eraseJson([7]),
+          ]);
+        }
+      });
+
+      test('006 $how: S4, a cut stroke erased before the loss (sent) and '
+          'after it: the first part keeps '
+          '${notice ? 'only what was erased later, and goes whole if that '
+                    'left nothing of it; the rest is lost with its '
+                    'erasures' : 'all of it and so does the rest, each '
+                    'rounded to its own marks'} (FR-32 to FR-34)', () {
+        _Tab tab(List<double> sent) {
+          final t = _Tab();
+          lineSent(t, 3, number: 7);
+          for (final x in sent) {
+            eraseX(t, x);
+          }
+          t.send();
+          t.lose();
+          return t;
+        }
+
+        for (final back in [
+          record([7]),
+          noRecord,
+        ]) {
+          void rejoin(_Tab t) => take(
+            t,
+            t.rejoin(
+              room({7: first400}),
+              returned: back,
+              noticeAtLoss: notice,
+              cutStroke: back.first == null ? null : 7,
+              cutCount: back.first == null ? null : 2,
+            ),
+          );
+
+          var t = tab([200, 700]);
+          eraseX(t, 100.5);
+          rejoin(t);
+          // 94.5 to 106.5 and 194 to 206 of 400; 694 to 706 of the rest.
+          final kept = [236, 267, if (!notice) ...[485, 515]];
+          expect(shows(t.board), [
+            [7, null, first400, kept, null],
+            if (!notice)
+              [
+                null,
+                1,
+                [400, 0, 1000, 0],
+                [490, 510],
+                null,
+              ],
+          ]);
+          expect(t.flushWire(), [
+            if (!notice) ...[
+              startAt([400, 0]),
+              ptJson(1000, 0),
+              endJson,
+            ],
+            eraseRuns(7, kept),
+          ]);
+          if (!notice) {
+            t.answer(9);
+            expect(t.flushWire(), [
+              eraseRuns(9, [490, 510]),
+            ]);
+          }
+          expect(hasUnsent(t.o), isFalse);
+          // The later erasing left nothing of the first part.
+          t = tab([200]);
+          t.eraseWith(Tool.erase, 4, [
+            const Offset(-10, 0),
+            const Offset(190, 0),
+          ]);
+          t.eraseWith(Tool.erase, 4, [
+            const Offset(210, 0),
+            const Offset(410, 0),
+          ]);
+          rejoin(t);
+          expect(t.board.strokes.map((s) => s.number), [if (!notice) null]);
+          expect(t.flushWire().last, eraseJson([7]));
+        }
+        // Nothing erased after the removal that was sent: with the notice the
+        // first part shows whole again.
+        final t = tab([200]);
+        take(
+          t,
+          t.rejoin(
+            room({7: first400}),
+            returned: record([7]),
+            noticeAtLoss: notice,
+            cutStroke: 7,
+            cutCount: 2,
+          ),
+        );
+        expect(t.board.strokes.first.parts, notice ? isEmpty : [485, 515]);
+      });
+
+      test('006 $how: S2, a cut stroke erased in part while Reconnecting: '
+          'each part keeps what was erased of it, rounded to its own marks; a '
+          'rest with nothing left is never sent, a first part with nothing '
+          'left is removed whole (FR-32, FR-33; 005 FR-18)', () {
+        for (final known in [false, true]) {
+          _Tab tab(List<List<double>> paths) {
+            final t = _Tab();
+            lineSent(t, 2, number: known ? 7 : null);
+            t.lose();
+            for (final p in paths) {
+              t.eraseWith(Tool.erase, 4, [for (final x in p) Offset(x, 0)]);
+            }
+            take(
+              t,
+              t.rejoin(
+                room({7: first400}),
+                returned: record([7]),
+                noticeAtLoss: notice,
+                cutStroke: 7,
+                cutCount: 2,
+              ),
+            );
+            return t;
+          }
+
+          var t = tab([
+            [100.5],
+            [700],
+          ]);
+          expect(shows(t.board), [
+            [
+              7,
+              null,
+              first400,
+              [236, 267],
+              null,
+            ],
+            [
+              null,
+              1,
+              [400, 0, 1000, 0],
+              [490, 510],
+              null,
+            ],
+          ]);
+          expect(t.flushWire(), [
+            startAt([400, 0]),
+            ptJson(1000, 0),
+            endJson,
+            eraseRuns(7, [236, 267]),
+          ]);
+          t.answer(9);
+          expect(t.flushWire(), [
+            eraseRuns(9, [490, 510]),
+          ]);
+          t = tab([
+            [399, 1010],
+          ]);
+          expect(ids(t.board), [(7, null)]);
+          expect(t.flushWire(), [
+            eraseRuns(7, [982, 1000]),
+          ]);
+          t = tab([
+            [-10, 395],
+          ]);
+          expect(ids(t.board), [(null, 1)]);
+          expect(t.flushWire().last, eraseJson([7]));
+        }
+      });
+
+      test('006 $how: S1${notice ? '' : ' and S5'}, sent whole: what the '
+          'board shows erased goes as a new removal once the start is '
+          'accepted, rounded to the whole stroke\'s marks; erased completely, '
+          'neither is ever sent (FR-33)', () {
+        for (final sends in [0, 1, 2, if (!notice) 3]) {
+          for (final known in [false, if (sends > 0) true]) {
+            for (final back in [
+              record([if (sends > 0) -1]),
+              noRecord,
+            ]) {
+              final why = 'sends $sends, known $known, record ${back.first}';
+              _Tab tab() {
+                final t = _Tab();
+                lineSent(t, sends, number: known ? 7 : null);
+                if (sends == 3) {
+                  eraseX(t, 100);
+                  if (known) t.send(); // its removal in flight
+                }
+                t.lose();
+                return t;
+              }
+
+              void rejoin(_Tab t) => take(
+                t,
+                t.rejoin(room({}), returned: back, noticeAtLoss: notice),
+              );
+
+              var t = tab();
+              eraseX(t, 700.5);
+              rejoin(t);
+              final parts = [if (sends == 3) ...[94, 106], 694, 707];
+              expect(shows(t.board), [
+                [null, 0, line, parts, null],
+              ], reason: why);
+              expect(t.flushWire(), lineWire, reason: why);
+              expect(hasUnsent(t.o), isTrue, reason: why);
+              t.answer(9);
+              expect(t.flushWire(), [eraseRuns(9, parts)], reason: why);
+              t = tab();
+              t.eraseWith(Tool.erase, 4, [
+                const Offset(-10, 0),
+                const Offset(1010, 0),
+              ]);
+              expect(t.board.strokes, isEmpty, reason: why);
+              rejoin(t);
+              expect(hasUnsent(t.o), isFalse, reason: why);
+              expect(t.board.strokes, isEmpty, reason: why);
+              if (sends < 2) continue;
+              // All but a sliver, in doubt: rounding takes it.
+              t = tab();
+              t.eraseWith(Tool.erase, 4, [
+                const Offset(6.5, 0),
+                const Offset(1010, 0),
+              ]);
+              expect(t.board.strokes, hasLength(1), reason: why);
+              rejoin(t);
+              expect(hasUnsent(t.o), isFalse, reason: why);
+              expect(t.board.strokes, isEmpty, reason: why);
+            }
+          }
+        }
+      });
+
+      test('006 $how: the strokes sent whole keep their places among the '
+          'removals that stay: a stroke waits for one made before it, never '
+          'for the new removals, which go in the order of each stroke\'s '
+          'first erasure (FR-33; 003 FR-30, 005 FR-17)', () {
+        final t = _Tab();
+        t.board = room({
+          4: [4, 4],
+          5: [5, 5],
+        });
+        lineSent(t, 2, number: 7); // local 0: its end waits
+        t.erase((s) => s.number == 4); // waiting: seq 0
+        t.drawLine([const Offset(0, 100), const Offset(1000, 100)]); // 1
+        t.lose();
+        eraseX(t, 500, 100); // of local 1, first
+        eraseX(t, 500); // of local 0
+        t.erase((s) => s.number == 5);
+        t.drawLine([const Offset(0, 200), const Offset(1000, 200)]); // 2
+        final r = t.rejoin(
+          room({
+            4: [4, 4],
+            5: [5, 5],
+          }),
+          returned: record([-1]),
+          noticeAtLoss: notice,
+        );
+        expect(locals(r.outbox.queue), [
+          0, 0, 0, 0, null, 1, 1, 1, null, 2, 2, 2, //
+        ]);
+        expect(r.outbox.held.map((h) => h.local), [1, 0]);
+        take(t, r);
+        final sent = t.flushWire(); // no answer: nothing is left waiting
+        expect(sent.where((m) => m == endJson), hasLength(3));
+        final erased4 = sent.indexWhere((m) => m.contains('"erase"'));
+        final erased5 = sent.lastIndexWhere((m) => m.contains('"erase"'));
+        expect(sent.indexOf(startAt([0, 100])), greaterThan(erased4));
+        expect(sent.indexOf(startAt([0, 200])), greaterThan(erased5));
+        for (final n in [20, 21, 22]) {
+          t.answer(n);
+        }
+        expect(t.flushWire(), [
+          partsJson(
+            [20, 21],
+            [
+              encodeRuns([494, 506]),
+              encodeRuns([494, 506]),
+            ],
+          ),
+        ]);
+      });
+
+      // Q36: an answer in a readmission cut short; the notice at the first
+      // loss decides.
+
+      test('006 $how at the first loss, then an answer for a later start and '
+          'a second loss: the earlier stroke goes by the first loss (S3, S5) '
+          '(FR-22, FR-23; Q36)', () {
+        for (final (back, there, again) in [
+          (record([7, -1]), true, false),
+          (record([7, -1]), false, false), // erased since
+          (record([-1, -1]), false, !notice),
+          (noRecord, true, false),
+          (noRecord, false, !notice), // never saved, or its record dropped
+        ]) {
+          final why = 'record ${back.first} ${back.saved}, there $there';
+          final t = answeredAfterLoss()..lose();
+          take(
+            t,
+            t.rejoin(
+              room({
+                if (there) 7: [0, 0, 1, 1],
+              }),
+              returned: back,
+              noticeAtLoss: notice,
+            ),
+          );
+          expect(ids(t.board), [
+            if (there) (7, null),
+            if (again) (null, 0),
+            (null, 1), // B, still being drawn: S1
+          ], reason: why);
+          expect(t.flushWire(), [
+            if (again) ...[startJson, ptJson(1, 1), endJson],
+            startAt([10, 10]),
+          ], reason: why);
+        }
+      });
+
+      test('006 $how at the first loss, then an answer and a second loss: a '
+          'removal sent before the answered start is R1, R3 or R4 '
+          '(FR-32; Q36)', () {
+        for (final back in [
+          record([-1]),
+          noRecord,
+        ]) {
+          for (final (incoming, shown) in [
+            (room({}), <int>[]), // R1
+            (
+              roomCut(
+                {4: line},
+                {
+                  4: [94, 106],
+                },
+              ),
+              [94, 106],
+            ), // R3
+            (room({4: line}), <int>[]), // R4
+          ]) {
+            final t = _Tab();
+            t.board = room({4: line});
+            eraseX(t, 100);
+            t.send();
+            t.draw([10], release: false);
+            t.send();
+            t.lose();
+            t.answer(8);
+            t.lose();
+            take(
+              t,
+              t.rejoin(incoming, returned: back, noticeAtLoss: notice),
+            );
+            final r4 = incoming.strokes.isNotEmpty && shown.isEmpty;
+            expect(t.flushWire(), [
+              if (r4 && !notice) eraseRuns(4, [94, 106]),
+              startAt([10, 10]),
+            ]);
+            if (incoming.strokes.isNotEmpty) {
+              expect(
+                t.board.strokes.first.parts,
+                r4 && !notice ? [94, 106] : shown,
+              );
+            }
+          }
+        }
+      });
+
+      test('006 $how at the first loss, then a second one: the answered '
+          'stroke itself goes by the ordinary rows, sent whole with one start '
+          '(S1 to S5; FR-23; Q36)', () {
+        // Only its start sent, its press still held: S1, then S2.
+        for (final back in [
+          record([-1]),
+          noRecord,
+        ]) {
+          final t = onlyStart()..lose();
+          take(
+            t,
+            t.rejoin(room({}), returned: back, noticeAtLoss: notice),
+          );
+          t.move(11);
+          t.release();
+          expect(t.flushWire(), [
+            startAt([10, 10]),
+            ptJson(11, 11),
+            endJson,
+          ]);
+        }
+        for (final back in [
+          record([8]),
+          noRecord,
+        ]) {
+          final t = onlyStart()..lose();
+          take(
+            t,
+            t.rejoin(
+              room({
+                8: [10, 10],
+              }),
+              returned: back,
+              noticeAtLoss: notice,
+              cutStroke: back.first == null ? null : 8,
+              cutCount: back.first == null ? null : 1,
+            ),
+          );
+          expect(t.flushWire(), isEmpty);
+          t.move(11);
+          expect(t.flushWire(), [
+            startAt([10, 10]),
+            ptJson(11, 11),
+          ]);
+        }
+        // Its end sent too: saved whole (S3), cut (S4), not saved (S5).
+        for (final (points, back) in [
+          (4, record([7])),
+          (4, noRecord),
+          (1, record([7])),
+          (1, noRecord),
+          (0, record([-1])),
+          (0, noRecord),
+        ]) {
+          final why = '$points saved, record ${back.first}';
+          final t = lostStroke(3);
+          t.answer(7);
+          t.lose();
+          take(
+            t,
+            t.rejoin(
+              room({if (points > 0) 7: upTo(points)}),
+              returned: back,
+              noticeAtLoss: notice,
+              cutStroke: points == 1 && back.first != null ? 7 : null,
+              cutCount: points == 1 && back.first != null ? 1 : null,
+            ),
+          );
+          expect(
+            t.flushWire(),
+            points == 4 || notice ? isEmpty : wholeWire,
+            reason: why,
+          );
+        }
+      });
+    }
+
+    test('006 brought back: a second loss changes no outcome, the notice at '
+        'the first loss only and at the second only (FR-23; Definitions: '
+        'last full connection)', () {
+      for (final atFirst in [true, false]) {
+        final t = lostStroke(3);
+        t.draw([20]); // while Reconnecting
+        final sent = t.o.sent;
+        t.lose(); // with the notice at this one only if not at the first
+        expect(t.o.sent, sent);
+        take(
+          t,
+          t.rejoin(
+            room({}),
+            returned: record([-1]),
+            noticeAtLoss: atFirst,
+          ),
+        );
+        expect(t.flushWire(), [
+          if (!atFirst) ...wholeWire,
+          startAt([20, 20]),
+          endJson,
+        ]);
+      }
+    });
+
+    // Gap 1: when seen moves.
+
+    test('006 brought back: seen becomes first + saved.length, with the '
+        'record ahead of the tab, level with it and first above its old seen; '
+        'with no record it stays; starts begins again at it (FR-22, '
+        'FR-31)', () {
+      _Tab tab() => threeStarts()..lose(); // seen 2, one more unanswered
+      for (final (back, seen) in [
+        (record([7, -1, 9]), 3), // ahead
+        (record([-1, 9], 1), 3),
+        (record([7, -1]), 2), // level
+        (record([], 2), 2),
+        (record([], 6), 6), // a record, though none of its answers is left
+        (record([40, 41], 6), 8), // first above it
+        (noRecord, 2),
+        (const BroughtBack(saved: [7, 8, 9]), 2), // told by first alone
+      ]) {
+        final t = tab();
+        final o = t.rejoin(room({}), returned: back).outbox;
+        expect(o.seen, seen, reason: '${back.first} ${back.saved}');
+        expect(o.starts.first, seen);
+        expect(o.starts.locals, isEmpty);
+        expect(o.awaiting, isEmpty);
+      }
+    });
+
+    test('006 brought back with the record ahead, then a new stroke, a short '
+        'loss and the replay from the new seen: the stroke gets its own '
+        'identity, not an older one\'s (P3; FR-22, FR-31)', () {
+      final t = _Tab();
+      t.draw([0]);
+      t.draw([10]);
+      t.sendAll();
+      t.lose();
+      expect(t.o.seen, 0);
+      final saved = room({
+        7: [0, 0],
+        8: [10, 10],
+      });
+      take(t, t.rejoin(saved, returned: record([7, 8])));
+      expect(hasUnsent(t.o), isFalse);
+      t.draw([20]);
+      t.sendAll(); // start number 2: the server's answers are 7, 8, 9
+      t.lose();
+      [7, 8, 9].skip(t.o.seen).forEach(t.answer);
+      expect(t.board.strokes.last.number, 9);
+      expect(t.board.strokes.last.points, [20, 20]);
+      take(
+        t,
+        t.rejoin(
+          room({
+            7: [0, 0],
+            8: [10, 10],
+            9: [20, 20],
+          }),
+        ),
+      );
+      expect(ids(t.board), [(7, null), (8, null), (9, null)]);
+      expect(hasUnsent(t.o), isFalse);
+    });
+
+    test('006 brought back: a start numbered below first counts as saved: it '
+        'is not sent again (FR-22)', () {
+      var t = lostStroke(3);
+      take(t, t.rejoin(room({}), returned: record([9], 1)));
+      expect(t.board.strokes, isEmpty);
+      expect(t.flushWire(), isEmpty);
+      expect(t.o.seen, 2);
+      // So does one answered in a readmission cut short, its answer no longer
+      // in the record, its stroke erased since.
+      t = lostStroke(3);
+      t.answer(7);
+      t.lose();
+      take(t, t.rejoin(room({}), returned: record([9], 1)));
+      expect(t.board.strokes, isEmpty);
+      expect(t.flushWire(), isEmpty);
+    });
   });
 }
 
@@ -3917,6 +5093,7 @@ class _Tab {
   ({Board board, StrokeOutbox outbox}) rejoin(
     Board incoming, {
     bool sameLife = true,
+    Returned? returned,
     bool noticeAtLoss = false,
     int? cutStroke,
     int? cutCount,
@@ -3924,7 +5101,8 @@ class _Tab {
     board,
     incoming,
     o,
-    returned: sameLife ? const StayedAlive() : const LifeEnded(),
+    returned:
+        returned ?? (sameLife ? const StayedAlive() : const LifeEnded()),
     noticeAtLoss: noticeAtLoss,
     cutStroke: cutStroke,
     cutCount: cutCount,
