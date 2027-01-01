@@ -18,8 +18,9 @@ const withV = (query: string, v = VERSION) => (query === "" ? `?v=${v}` : `${que
 
 // A test-side WebSocket that records every message it receives. `query`: spec 004's join query,
 // to which v is added. `raw`: every message as received; `received`: the same with the welcome's
-// version (spec 005, checked in "Versions") and wake (spec 006, checked there and in "A returning
-// tab") left out, so spec 001-004 assertions stay as they were.
+// version (spec 005, checked in "Versions"), wake and unsaved (spec 006, checked there, in "A
+// returning tab" and in "The notice while saving fails") left out, so spec 001-004 assertions
+// stay as they were.
 async function connect(roomId: string, query = "", v = VERSION) {
   const res = await exports.default.fetch(`http://example.com/ws/${roomId}${withV(query, v)}`, {
     headers: { Upgrade: "websocket" },
@@ -35,7 +36,7 @@ async function connect(roomId: string, query = "", v = VERSION) {
     const m: Message = JSON.parse(e.data as string);
     raw.push(m);
     if (m.type === "welcome") {
-      const { version: _, wake: __, ...rest } = m;
+      const { version: _, wake: __, unsaved: ___, ...rest } = m;
       received.push(rest);
     } else received.push(m);
     wake();
@@ -1143,8 +1144,8 @@ describe("Versions (spec 005 FR-32, FR-36; plan D7)", () => {
     const id = newId();
     const a = await join(id);
     const b = await join(id, as(newId(), 0));
-    expect(a.raw[0]).toEqual({ type: "welcome", color: 0, version: VERSION });
-    expect(b.raw[0]).toEqual({ type: "welcome", color: 1, life: welcomeOf(b).life, wake: b.raw[0].wake, version: VERSION });
+    expect(a.raw[0]).toEqual({ type: "welcome", color: 0, unsaved: false, version: VERSION });
+    expect(b.raw[0]).toEqual({ type: "welcome", color: 1, life: welcomeOf(b).life, wake: b.raw[0].wake, unsaved: false, version: VERSION });
     expect(Number.isSafeInteger(b.raw[0].wake) && b.raw[0].wake! > 0).toBe(true); // spec 006 FR-31; 0 means none
   });
 
@@ -1424,6 +1425,8 @@ const failSaves = (id: string) =>
     };
   });
 const mendSaves = (id: string) => runInDurableObject(stubFor(id), (room) => void Reflect.deleteProperty(room, "commit"));
+// What a tab was told about saving after its welcome, in order (spec 006 FR-19).
+const savings = (c: Client) => c.raw.filter((m) => m.type === "saving").map((m) => m.unsaved);
 // What storage holds at the moment each end or erase is sent to the participant of this color.
 const watchSends = (id: string, color: number, shown: Shown[]) =>
   runInDurableObject(stubFor(id), (room, state) => {
@@ -1647,14 +1650,16 @@ describe("A save that fails (spec 006 FR-15, FR-22; plan Storage, D5)", () => {
     a.send(pts(...LINE.slice(2)));
     a.send(END);
     a.send(cut([0], [runs(0, 10)]));
-    expect((await b.count(seen + 4)).slice(seen)).toEqual([
+    expect((await b.count(seen + 5)).slice(seen)).toEqual([
       { type: "start", stroke: 1, color: 0, width: 4, points: [0, 0] },
       { type: "points", stroke: 1, points: LINE.slice(2) },
+      { type: "saving", unsaved: true },
       { type: "end", stroke: 1 },
       cut([0], [runs(0, 10)]),
     ]);
     expect(Object.keys(await keptOf(id))).toEqual(Object.keys(before));
     expect((await keptOf(id)).s0).toBe(before.s0);
+    expect([savings(a), savings(b)]).toEqual([[true], [true]]);
 
     await mendSaves(id);
     b.send(start(5, 5));
@@ -1664,6 +1669,9 @@ describe("A save that fails (spec 006 FR-15, FR-22; plan Storage, D5)", () => {
     expect(strokesOf(rows)).toEqual(["s0", "s1", "s2"]);
     expect(JSON.parse(rows.s0).r).toBe(runs(0, 10));
     expect(recordOf(rows, k.key).answers).toEqual([0, 1]);
+    await a.until(() => a.raw.at(-1)!.type === "end");
+    expect(a.raw.slice(-3).map((m) => m.type)).toEqual(["start", "saving", "end"]);
+    expect([savings(a), savings(b)]).toEqual([[true, false], [true, false]]);
   });
 
   it("the first one failing leaves nothing; the last leave tries again and writes room and visit with the rest", async () => {
@@ -2399,5 +2407,389 @@ describe("A returning tab (spec 006 FR-8, FR-22, FR-31; G4, Gap 1)", () => {
     await draw(id, b, 3);
     await leave(id, o, b);
     expect((await rejoin(id)).board.filter((m) => m.type === "start")).toHaveLength(3); // what it left can be read
+  });
+});
+
+// Spec 006 (T9): failing saves, retries and the notice.
+// Records every try to save in the room and makes those that `fails` names fail, until it is changed. Lost at a restart.
+async function controlSaves(id: string, fails: (rows: ReadonlyMap<string, Row>) => boolean = () => true) {
+  const c = { fails, tries: [] as ReadonlyMap<string, Row>[], keys: () => c.tries.map((rows) => [...rows.keys()].sort()) };
+  await runInDurableObject(stubFor(id), (room) => {
+    const real = room.commit.bind(room);
+    room.commit = (rows) => {
+      c.tries.push(new Map(rows));
+      if (c.fails(rows)) throw new Error("made to fail");
+      real(rows);
+    };
+  });
+  return c;
+}
+const works = () => false;
+// Runs tick as if at `now`, everyone having answered the last ping.
+const tickAt = (id: string, now: number) =>
+  runInDurableObject(stubFor(id), (room) => {
+    for (const p of room.participants.values()) p.lastSeenMs = now;
+    room.tick(now);
+  });
+const RETRY_AFTER = 50_000; // plan "Server: timer in memory": so that one comes within 60 s
+
+describe("The notice while saving fails (spec 006 FR-15, FR-19; plan D9)", () => {
+  it("everyone gets saving once when it starts to fail and once when the board is saved again, each time; a tab joining meanwhile gets unsaved", async () => {
+    const id = newId();
+    const a = await join(id, newTab().query);
+    const b = await join(id);
+    const saves = await controlSaves(id);
+    await draw(id, a, 1);
+    await draw(id, b, 2);
+    b.send(erase(0));
+    await holds(id, 1);
+    await draw(id, a, 3);
+    const keyed = await rejoin(id);
+    const keyless = await join(id);
+    expect([keyed.raw[0].unsaved, keyless.raw[0].unsaved]).toEqual([true, true]);
+    expect(keyed.board).toEqual([...finished(1, 2), ...finished(2, 3)]); // the room goes on as before
+    for (const c of [a, b]) expect(savings(c)).toEqual([true]);
+
+    saves.fails = works;
+    await draw(id, b, 4);
+    await draw(id, a, 5);
+    await handled(a, b);
+    await handled(b, a);
+    await handled(a, keyed);
+    await handled(a, keyless);
+    for (const c of [a, b]) expect(savings(c)).toEqual([true, false]);
+    for (const c of [keyed, keyless]) expect(savings(c)).toEqual([false]);
+    expect((await join(id)).raw[0].unsaved).toBe(false);
+    expect(strokesOf(await keptOf(id))).toEqual(["s1", "s2", "s3", "s4"]);
+
+    saves.fails = () => true;
+    await draw(id, a, 6);
+    await handled(a, b);
+    await handled(b, a);
+    for (const c of [a, b]) expect(savings(c)).toEqual([true, false, true]);
+  });
+
+  // Each way a change is applied. What `b` receives because of it starts with saving, and so does what its author receives.
+  it.each<[string, (a: Client) => void, string[]]>([
+    ["a stroke's end", (a) => a.send(END), ["end"]],
+    ["a removal", (a) => a.send(erase(0)), ["erase"]],
+    ["the end of a stroke whose drawer leaves", (a) => a.ws.close(1000), ["end", "hide"]],
+  ])("the order: %s whose save fails reaches nobody before saving does", async (_, change, types) => {
+    const id = newId();
+    const b = await join(id, newTab().query);
+    await draw(id, b, 1);
+    const a = await join(id, newTab().query);
+    await draw(id, a, 2, false);
+    await b.until(() => b.raw.at(-1)!.type === "start");
+    const [na, nb] = [a.raw.length, b.raw.length];
+    await failSaves(id);
+    change(a);
+    await b.until(() => b.raw.length >= nb + 1 + types.length);
+    expect(b.raw.slice(nb).map((m) => m.type)).toEqual(["saving", ...types]);
+    expect(b.raw[nb]).toEqual({ type: "saving", unsaved: true });
+    if (types.includes("hide")) return;
+    // The author learns that the change was applied from the answer to its next start, or from another's later change.
+    a.send(END);
+    a.send(start(3, 3));
+    await a.until(() => a.raw.at(-1)!.type === "accepted");
+    expect(a.raw.slice(na).map((m) => m.type)).toEqual(["saving", "accepted"]);
+  });
+
+  it("the order at a readmission: the save of its earlier connection's stroke fails, the others get saving before the end, and its welcome says unsaved", async () => {
+    const id = newId();
+    const k = newId();
+    const b = await join(id);
+    const a = await rejoin(id, as(k, 0));
+    await draw(id, a, 1, false);
+    await b.until(() => b.raw.at(-1)!.type === "start");
+    const nb = b.raw.length;
+    await failSaves(id);
+    const again = await rejoin(id, asOf(k, 1, 0, a.wake));
+    expect(again.raw[0]).toMatchObject({ type: "welcome", unsaved: true });
+    expect(savings(again)).toEqual([]);
+    expect(again.ready).toMatchObject({ stroke: 0, count: 1 });
+    await b.until(() => b.raw.length >= nb + 3);
+    expect(b.raw.slice(nb).map((m) => m.type)).toEqual(["saving", "end", "hide"]);
+  });
+});
+
+describe("Saving again (spec 006 FR-19, FR-25; plan D5, D15, Q33)", () => {
+  it("in a quiet room a retry comes 50 s after the last try, whatever asked for it; one that fails sends nothing, one that works ends the notice", async () => {
+    const id = newId();
+    const a = await join(id);
+    await draw(id, a, 1);
+    const saves = await controlSaves(id);
+    await draw(id, a, 2);
+    await tickAt(id, Date.now() + RETRY_AFTER - 10_000); // the change's own try was less than 10 s ago
+    expect(saves.tries).toHaveLength(1);
+    const t = Date.now() + RETRY_AFTER;
+    await tickAt(id, t);
+    expect(saves.tries).toHaveLength(2);
+    await tickAt(id, t + RETRY_AFTER - 1);
+    expect(saves.tries).toHaveLength(2);
+    await tickAt(id, t + RETRY_AFTER);
+    expect(saves.tries).toHaveLength(3);
+    expect(savings(a)).toEqual([true]);
+    saves.fails = works;
+    await tickAt(id, t + 2 * RETRY_AFTER);
+    expect(saves.tries).toHaveLength(4);
+    await a.until(() => savings(a).length === 2);
+    expect(savings(a)).toEqual([true, false]);
+    expect(strokesOf(await keptOf(id))).toEqual(["s0", "s1"]);
+    await tickAt(id, t + 10 * RETRY_AFTER); // nothing to retry any more
+    expect(saves.tries).toHaveLength(4);
+  });
+
+  it("everything missed is written in one transaction", async () => {
+    const id = newId();
+    const k = newTab();
+    const a = await join(id, k.query);
+    const b = await join(id);
+    await drawLine(a, [b], 0);
+    await drawLine(a, [b], 1);
+    const saves = await controlSaves(id);
+    await draw(id, a, 2);
+    await draw(id, b, 3);
+    b.send(cut([0], [runs(0, 10)]));
+    b.send(erase(1));
+    await holds(id, 0, 2, 3);
+    expect(saves.tries).toHaveLength(4);
+    saves.fails = works;
+    await tickAt(id, Date.now() + RETRY_AFTER);
+    expect(saves.tries).toHaveLength(5);
+    expect(saves.keys()[4]).toEqual(["s0", "s1", "s2", "s3", k.key, "visit"]);
+    expect(saves.tries[4].get("s1")).toBe(null);
+    const rows = await keptOf(id);
+    expect(strokesOf(rows)).toEqual(["s0", "s2", "s3"]);
+    expect(JSON.parse(rows.s0).r).toBe(runs(0, 10));
+    expect(recordOf(rows, k.key).answers).toEqual([0, 1, 2]);
+  });
+
+  it("a small save that would fit does not end the notice, nor write part of what was missed", async () => {
+    const id = newId();
+    const a = await join(id);
+    await draw(id, a, 1);
+    const before = await keptOf(id);
+    const saves = await controlSaves(id, (rows) => rows.get("s1") != null); // stroke 1 doesn't fit, anything else does
+    await draw(id, a, 2);
+    await draw(id, a, 3);
+    a.send(erase(0));
+    await holds(id, 1, 2);
+    await tickAt(id, Date.now() + RETRY_AFTER);
+    expect(saves.tries).toHaveLength(4);
+    expect(savings(a)).toEqual([true]);
+    expect(await keptOf(id)).toEqual(before);
+    a.send(erase(1)); // now all of it fits
+    await a.until(() => savings(a).length === 2);
+    expect(strokesOf(await keptOf(id))).toEqual(["s2"]);
+  });
+
+  it("a stroke still being drawn asks for no save and does not keep the notice up", async () => {
+    const id = newId();
+    const k = newTab();
+    const a = await join(id, k.query);
+    const b = await join(id);
+    const saves = await controlSaves(id);
+    await draw(id, a, 1);
+    await draw(id, a, 2, false);
+    a.send(pts(3, 3));
+    a.send(pts(4, 4));
+    await handled(a, b);
+    expect(saves.tries).toHaveLength(1);
+    saves.fails = works;
+    a.send(pts(5, 5));
+    await handled(a, b);
+    expect(saves.tries).toHaveLength(1);
+    await tickAt(id, Date.now() + RETRY_AFTER);
+    await a.until(() => savings(a).length === 2);
+    expect(savings(a)).toEqual([true, false]);
+    const rows = await keptOf(id);
+    expect(strokesOf(rows)).toEqual(["s0"]);
+    expect(recordOf(rows, k.key).answers).toEqual([0, null]);
+    a.send(END);
+    await holds(id, 0, 1);
+    expect(strokesOf(await keptOf(id))).toEqual(["s0", "s1"]);
+  });
+
+  it("a stroke end and a removal right after the catch-up are each saved by their own save; if that one fails the notice shows again", async () => {
+    for (const fails of [works, (rows: ReadonlyMap<string, Row>) => rows.get("s3") != null]) {
+      const id = newId();
+      const a = await join(id);
+      await draw(id, a, 1);
+      const saves = await controlSaves(id);
+      await draw(id, a, 2);
+      saves.fails = fails;
+      saves.tries.length = 0;
+      // All at once: the first end is the catch-up.
+      for (const m of [start(3, 3), END, start(4, 4), END, erase(0)]) a.send(m);
+      await holds(id, 1, 2, 3);
+      if (fails === works) {
+        expect(saves.keys()).toEqual([["s1", "s2", "visit"], ["s3"], ["s0"]]);
+        expect(savings(a)).toEqual([true, false]);
+        expect(strokesOf(await keptOf(id))).toEqual(["s1", "s2", "s3"]);
+      } else {
+        expect(saves.keys()).toEqual([["s1", "s2", "visit"], ["s3"], ["s0", "s3", "visit"]]);
+        await a.until(() => savings(a).length === 3);
+        expect(savings(a)).toEqual([true, false, true]);
+        expect(strokesOf(await keptOf(id))).toEqual(["s0", "s1", "s2"]);
+      }
+    }
+  });
+
+  it.each([["a new room", false], ["a room with something kept", true]])(
+    "a retry with nothing waiting still tries storage, in %s: the notice goes only when that works",
+    async (_, kept) => {
+      const id = newId();
+      const a = await rejoin(id); // draws nothing unless something is to be kept
+      const b = await join(id); // without a key
+      const n = kept ? await draw(id, a, 1) : null;
+      const before = await keptOf(id);
+      const saves = await controlSaves(id);
+      const lost = await draw(id, b, 2);
+      b.send(erase(lost));
+      await (n === null ? holds(id) : holds(id, n));
+      await runInDurableObject(stubFor(id), (room) => expect(room.waiting.size).toBe(0));
+      saves.tries.length = 0;
+      const t = Date.now() + RETRY_AFTER;
+      await tickAt(id, t);
+      expect(saves.keys()).toEqual([kept ? ["visit"] : ["room", "visit"]]);
+      await handled(a, b);
+      expect(savings(b)).toEqual([true]);
+      expect(await keptOf(id)).toEqual(before);
+      saves.fails = works;
+      await tickAt(id, t + RETRY_AFTER);
+      await b.until(() => savings(b).length === 2);
+      expect(savings(b)).toEqual([true, false]);
+      expect(Object.keys(await keptOf(id)).sort()).toEqual(kept ? Object.keys(before).sort() : ["room", "visit"]);
+      await abortAllDurableObjects();
+      const c = await rejoin(id);
+      expect([c.life, c.board]).toEqual([a.life, kept ? finished(0, 1) : []]);
+    },
+  );
+
+  it("a saved board of 500 erased and 500 new strokes finished while saving fails are written in one transaction (Review 9; P10)", async () => {
+    const id = newId();
+    await keep(id, Object.fromEntries(Array.from({ length: 500 }, (_, n) => [`s${n}`, keptStroke(n, n)])));
+    const k = newTab();
+    const a = await rejoin(id, k.query);
+    const saves = await controlSaves(id);
+    for (let n = 0; n < 500; n += 250) {
+      // Each half starts a new second for the message rate (spec 002 FR-27).
+      await runInDurableObject(stubFor(id), (room) => {
+        for (const p of room.participants.values()) p.strokeWindow = [];
+      });
+      for (let i = n; i < n + 250; i += 10) a.send(erase(...Array.from({ length: 10 }, (_, j) => i + j)));
+      await vi.waitFor(() => runInDurableObject(stubFor(id), (room) => expect(room.strokes.size).toBe(250 - n)));
+    }
+    // 499 in the room itself, to stay under the message rate; the last one through the protocol.
+    await seedStrokes(id, 499);
+    await runInDurableObject(stubFor(id), (room) => {
+      for (const p of room.participants.values()) p.strokeWindow = [];
+      for (const n of room.strokes.keys()) room.waiting.add(`s${n}`);
+    });
+    await draw(id, a, 7);
+    const fresh = await runInDurableObject(stubFor(id), (room) => [...room.strokes.keys()].map((n) => `s${n}`));
+    expect(fresh).toHaveLength(500);
+    expect(strokesOf(await keptOf(id))).toHaveLength(500);
+    saves.fails = works;
+    saves.tries.length = 0;
+    await tickAt(id, Date.now() + RETRY_AFTER);
+    expect(saves.tries).toHaveLength(1);
+    const rows = [...saves.tries[0]];
+    expect(rows.filter(([key, v]) => key[0] === "s" && v === null)).toHaveLength(500);
+    expect(rows.filter(([key, v]) => key[0] === "s" && v !== null)).toHaveLength(500);
+    expect(rows.filter(([key]) => key[0] !== "s").map(([key]) => key).sort()).toEqual([k.key, "visit"]);
+    expect(strokesOf(await keptOf(id))).toEqual([...fresh].sort());
+    await abortAllDurableObjects();
+    expect((await rejoin(id)).board.filter((m) => m.type === "start").map((m) => `s${m.stroke}`)).toEqual(fresh);
+  });
+});
+
+describe("A room that ends while saving fails (spec 006 FR-2, FR-15, FR-24, FR-25; G3)", () => {
+  it.each(ENDS)("%s: what was kept before is whole, and the room brought back shows no notice until a save fails in it", async (_, v, stop) => {
+    const id = newId();
+    const a = await rejoin(id);
+    const b = await join(id);
+    await draw(id, a, 1);
+    await draw(id, a, 2);
+    await failSaves(id);
+    await draw(id, a, 3);
+    b.send(erase(0));
+    await holds(id, 1, 2);
+    const before = strokesOf(await keptOf(id));
+    await stop(id, a, b);
+    expect(strokesOf(await keptOf(id))).toEqual(before);
+    await atVersion(v, async () => {
+      await failSaves(id); // saves go on failing, reading works
+      const c = await rejoin(id, newTab().query, v);
+      expect(c.raw[0].unsaved).toBe(false);
+      expect(c.board).toEqual([...finished(0, 1), ...finished(1, 2)]);
+      await tickAt(id, Date.now() + 10 * RETRY_AFTER);
+      expect(savings(c)).toEqual([]);
+      await draw(id, c, 4);
+      expect(savings(c)).toEqual([true]);
+    });
+  });
+
+  it("everyone leaves once saving works again, before any change or retry: everything is saved", async () => {
+    const id = newId();
+    const a = await rejoin(id);
+    await draw(id, a, 1);
+    const saves = await controlSaves(id);
+    await draw(id, a, 2);
+    a.send(erase(0));
+    await holds(id, 1);
+    saves.fails = works;
+    await leave(id, a);
+    const b = await rejoin(id);
+    expect([b.board, b.raw[0].unsaved]).toEqual([finished(1, 2), false]);
+  });
+
+  it("the last participant leaves while drawing and that save fails: one more try, which saves the stroke", async () => {
+    const id = newId();
+    const a = await rejoin(id);
+    await draw(id, a, 1, false);
+    const saves = await controlSaves(id, () => saves.tries.length === 1);
+    await leave(id, a);
+    expect(saves.tries[0].get("s0")).toBe(saves.tries[1].get("s0"));
+    expect((await rejoin(id)).board).toEqual(finished(0, 1));
+  });
+
+  it("a failure that resets the room: what was kept before is whole, and nobody got saving", async () => {
+    const id = newId();
+    const a = await rejoin(id);
+    const b = await join(id);
+    await draw(id, a, 1);
+    const before = await keptOf(id);
+    await runInDurableObject(stubFor(id), (room) => {
+      room.commit = () => {}; // writes nothing and reports nothing: the room stops before it can
+    });
+    await draw(id, a, 2);
+    await abortAllDurableObjects();
+    await a.closed();
+    await b.closed();
+    expect([savings(a), savings(b)]).toEqual([[], []]);
+    expect(await keptOf(id)).toEqual(before);
+    const c = await rejoin(id);
+    expect([c.board, c.raw[0].unsaved]).toEqual([finished(0, 1), false]);
+  });
+
+  it.each(SAME_VERSION)("identities lost when %s while saving fails are never given again", async (_, __, stop) => {
+    const id = newId();
+    const first = await rejoin(id);
+    const given = [await draw(id, first, 1)];
+    await stop(id, first);
+    for (let i = 0; i < 3; i++) {
+      const c = await rejoin(id);
+      await failSaves(id);
+      given.push(await draw(id, c, 2), await draw(id, c, 3, false));
+      await stop(id, c);
+    }
+    const c = await rejoin(id);
+    expect(c.board).toEqual(finished(0, 1));
+    await runInDurableObject(stubFor(id), (room) => void Reflect.deleteProperty(room, "commit"));
+    given.push(await draw(id, c, 4));
+    expect(new Set(given).size).toBe(given.length);
+    expect(given).toEqual([...given].sort((x, y) => x - y));
   });
 });

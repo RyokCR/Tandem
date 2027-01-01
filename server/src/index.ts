@@ -22,7 +22,7 @@ import {
   unionRuns,
 } from "./logic";
 import type { Message } from "./protocol";
-import { decodeKept, encodeRecord, encodeRoom, encodeStroke, encodeVisit, firstIdentity } from "./saved";
+import { decodeKept, encodeRecord, encodeRoom, encodeStroke, encodeVisit, firstIdentity, RETRY_MS } from "./saved";
 
 export type Participant = {
   color: number;
@@ -51,6 +51,7 @@ const randomNumber = () => {
 
 // One instance per room ID (idFromName). Each finished stroke and each removal is saved in the object's storage before
 // it is forwarded (spec 006 FR-3, plan D3); a room where nothing was drawn stores nothing, not even an alarm (FR-11).
+// While that fails the room goes on, and tries again at each later change and from tick (spec 006 FR-15, FR-25).
 // The first join to a room that is not in memory reads all of it back (spec 006 FR-1, FR-20). Participants use the
 // standard WebSocket API, so the object stays in memory while any is connected (002 D2, reversing 001-D6).
 export class Room extends DurableObject<Env> {
@@ -76,10 +77,13 @@ export class Room extends DurableObject<Env> {
   readonly waiting = new Set<string>();
   readonly stored = new Set<string>();
   private kept: string | null = null;
+  // Spec 006 D5: when the last try to save was made while saving fails in the room; null while it doesn't.
+  private failedAt: number | null = null;
   // Spec 006 D4: runs tick while anyone is in the room, null otherwise.
   private timer: ReturnType<typeof setInterval> | null = null;
 
-  private broadcast(from: WebSocket, m: Message) {
+  // from: who doesn't get it, null when everyone does.
+  private broadcast(from: WebSocket | null, m: Message) {
     for (const ws of this.participants.keys()) if (ws !== from) send(ws, m); // FR-11
   }
 
@@ -106,7 +110,8 @@ export class Room extends DurableObject<Env> {
     server.addEventListener("close", () => this.remove(server)); // FR-14, FR-25
     server.addEventListener("error", () => this.remove(server));
     const version = this.env.VERSION; // spec 005 FR-36
-    send(server, tab === null ? { type: "welcome", color, version } : { type: "welcome", color, life: this.life!, wake: this.wake, version });
+    const unsaved = this.failedAt !== null; // spec 006 FR-19
+    send(server, tab === null ? { type: "welcome", color, unsaved, version } : { type: "welcome", color, life: this.life!, wake: this.wake, unsaved, version });
     let ready: Message | undefined;
     if (tab !== null) {
       let log = this.tabs.get(tab);
@@ -262,6 +267,8 @@ export class Room extends DurableObject<Env> {
       if (isStale(p.lastSeenMs, now)) this.remove(ws);
       else send(ws, { type: "ping" });
     }
+    // Spec 006 FR-25: one run early, so that the tries are never more than RETRY_MS apart.
+    if (this.failedAt !== null && now - this.failedAt >= RETRY_MS - PING_INTERVAL_MS) this.save(now);
   }
 
   // Spec 004 FR-13 (D4): answers to a keyed participant's starts, in order.
@@ -273,22 +280,27 @@ export class Room extends DurableObject<Env> {
   }
 
   // Spec 006, plan "Server: save": writes everything waiting, or nothing. Called in the same uninterrupted step as the
-  // change, before it is forwarded (D3). Never throws: what could not be written waits for the next save (FR-15).
-  private save() {
+  // change, before it is forwarded (D3). Never throws: what could not be written waits for the next save (FR-15), and
+  // the room is told when saving starts to fail and when the board is saved again (FR-19), so before the change (D9).
+  private save(now = Date.now()) {
+    const failing = this.failedAt !== null;
     const rows = new Map<string, string | null>();
     for (const key of this.waiting) {
       const row = this.rowOf(key);
       if (row !== null || this.stored.has(key)) rows.set(key, row);
       else this.waiting.delete(key); // gone before it was ever written: nothing to delete (P10)
     }
-    if (rows.size === 0) return;
+    if (rows.size === 0 && !failing) return;
     const first: [string, string][] = [];
     if (this.kept !== this.env.VERSION) first.push(["room", encodeRoom(this.life!, this.env.VERSION)]); // also after a deploy (FR-9)
-    if (this.kept === null) first.push(["visit", encodeVisit(true, Date.now())]);
+    // While saving fails, `visit` in any case: a try that writes nothing would not show that saving works (FR-25).
+    if (this.kept === null || failing) first.push(["visit", encodeVisit(true, now)]);
     try {
       this.commit(new Map([...first, ...rows]));
     } catch {
-      return; // all of it is still waiting
+      this.failedAt = now; // all of it is still waiting
+      if (!failing) this.broadcast(null, { type: "saving", unsaved: true });
+      return;
     }
     this.kept = this.env.VERSION;
     this.waiting.clear();
@@ -296,6 +308,8 @@ export class Room extends DurableObject<Env> {
       if (row === null) this.stored.delete(key);
       else this.stored.add(key);
     }
+    this.failedAt = null;
+    if (failing) this.broadcast(null, { type: "saving", unsaved: false });
   }
 
   // The value to keep under a waiting key, null when the room no longer has it (or, for a record, never had one: FR-22).
@@ -348,6 +362,7 @@ export class Room extends DurableObject<Env> {
       this.waiting.clear();
       this.stored.clear();
       this.kept = null;
+      this.failedAt = null; // a room brought back shows no notice until a save fails in it (FR-15)
       this.strokes.clear();
       this.nextStroke = 0;
       this.tabs.clear();
