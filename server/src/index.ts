@@ -58,6 +58,24 @@ const send = (ws: WebSocket, m: Message | string) => {
   if (ws.readyState === WebSocket.OPEN) ws.send(typeof m === "string" ? m : JSON.stringify(m));
 };
 
+const close = (ws: WebSocket) => {
+  try {
+    ws.close(1000);
+  } catch {
+    // already closed (the runtime replies to a close frame itself at this compatibility_date)
+  }
+};
+
+// The answer to a join attempt that is not admitted: a plain socket, never a participant, told why and closed; its
+// messages are never read (FR-4, D4; spec 005 D7; spec 006 FR-20).
+function refuse(why: Message): Response {
+  const [client, server] = Object.values(new WebSocketPair());
+  server.accept();
+  send(server, why);
+  server.close(1000, why.type);
+  return new Response(null, { status: 101, webSocket: client });
+}
+
 // Spec 004 D3, for a room life and (spec 006 D8) a wake: 0..2^53-1, from 21 + 32 random bits.
 const randomNumber = () => {
   const [hi, lo] = crypto.getRandomValues(new Uint32Array(2));
@@ -67,9 +85,10 @@ const randomNumber = () => {
 // One instance per room ID (idFromName). Each finished stroke and each removal is saved in the object's storage before
 // it is forwarded (spec 006 FR-3, plan D3); a room where nothing was drawn stores nothing, not even an alarm (FR-11).
 // While that fails the room goes on, and tries again at each later change and from tick (spec 006 FR-15, FR-25).
-// The first join to a room that is not in memory reads all of it back (spec 006 FR-1, FR-20), and an alarm deletes all
-// of it once nobody has been in the room for 30 days (spec 006 FR-12). Participants use the
-// standard WebSocket API, so the object stays in memory while any is connected (002 D2, reversing 001-D6).
+// The first join to a room that is not in memory reads all of it back (spec 006 FR-1); while that can't be read nobody
+// is admitted (spec 006 FR-20, FR-29). An alarm deletes all of it once nobody has been in the room for 30 days (spec
+// 006 FR-12). Participants use the standard WebSocket API, so the object stays in memory while any is connected (002
+// D2, reversing 001-D6).
 export class Room extends DurableObject<Env> {
   // Current participants only: remove() deletes, so a socket's hide goes out once (D3).
   readonly participants = new Map<WebSocket, Participant>();
@@ -94,6 +113,8 @@ export class Room extends DurableObject<Env> {
   readonly waiting = new Set<string>();
   readonly stored = new Set<string>();
   private kept: string | null = null;
+  // Spec 006 D11: what is kept was read and is damaged or in a newer format. Not read again until it is deleted.
+  private damaged = false;
   // Spec 006 D5: when the last try to save was made while saving fails in the room; null while it doesn't.
   private failedAt: number | null = null;
   // Spec 006 FR-12, FR-30: the visit still to be recorded, or null; and when presence() last failed. What else is
@@ -113,61 +134,58 @@ export class Room extends DurableObject<Env> {
   }
 
   async fetch(request: Request): Promise<Response> {
-    // One synchronous step, from the reading to the answer: no message or other join comes in between (FR-20).
+    // One synchronous step, from the reading to the answer: no message, timer run or other join comes in between (FR-20).
     const j = parseJoin(new URL(request.url).search)!; // checked by the entry
     const now = Date.now();
-    if (this.life === null) this.load(now);
-    const [client, server] = Object.values(new WebSocketPair());
-    server.accept();
-    // Spec 004 FR-22, P10: only this tab's connections started before this one (D2).
-    const earlier = [...this.participants].filter(([, p]) => j.tab !== null && p.tab === j.tab && p.conn < j.conn).map(([ws]) => ws);
-    const color = pickColor([...this.participants].filter(([ws]) => !earlier.includes(ws)).map(([, p]) => p.color));
-    if (color === null) {
-      // FR-4, D4: a plain socket, never a participant; its messages are never read.
-      send(server, { type: "full" });
-      server.close(1000, "full");
-      return new Response(null, { status: 101, webSocket: client });
-    }
-    for (const ws of earlier) this.remove(ws, true); // before registering: their hide and end skip the new socket
     const tab = j.tab;
-    this.participants.set(server, { color, lastSeenMs: now, cursorWindow: [], strokeWindow: [], drawing: null, tab, conn: tab === null ? 0 : j.conn }); // FR-24
-    this.timer ??= setInterval(() => this.tick(Date.now()), PING_INTERVAL_MS);
-    server.addEventListener("message", (e) => this.onMessage(server, e.data));
-    server.addEventListener("close", () => this.remove(server)); // FR-14, FR-25
-    server.addEventListener("error", () => this.remove(server));
-    const version = this.env.VERSION; // spec 005 FR-36
-    const unsaved = this.failedAt !== null; // spec 006 FR-19
-    send(server, tab === null ? { type: "welcome", color, unsaved, version } : { type: "welcome", color, life: this.life!, wake: this.wake, unsaved, version });
-    let ready: Message | undefined;
-    if (tab !== null) {
-      let log = this.tabs.get(tab);
-      if (!log) {
-        log = { first: j.seen, answers: [], cut: null, left: null, restart: false };
-        this.tabs.set(tab, log);
+    let server: WebSocket | null = null;
+    let earlier: WebSocket[] = [];
+    let before: TabLog | undefined;
+    let answer: Response;
+    try {
+      if (this.life === null && !this.load(now)) return refuse({ type: "unreadable" });
+      // Spec 004 FR-22, P10: only this tab's connections started before this one (D2).
+      earlier = [...this.participants].filter(([, p]) => tab !== null && p.tab === tab && p.conn < j.conn).map(([ws]) => ws);
+      const color = pickColor([...this.participants].filter(([ws]) => !earlier.includes(ws)).map(([, p]) => p.color));
+      if (color === null) return refuse({ type: "full" }); // FR-4
+      for (const ws of earlier) this.remove(ws, true); // before registering: their hide and end skip the new socket
+      if (tab !== null) before = this.tabs.get(tab);
+      const pair = new WebSocketPair();
+      const ws = (server = pair[1]);
+      ws.accept();
+      this.participants.set(ws, { color, lastSeenMs: now, cursorWindow: [], strokeWindow: [], drawing: null, tab, conn: tab === null ? 0 : j.conn }); // FR-24
+      this.timer ??= setInterval(() => this.tick(Date.now()), PING_INTERVAL_MS);
+      ws.addEventListener("message", (e) => this.onMessage(ws, e.data));
+      ws.addEventListener("close", () => this.remove(ws)); // FR-14, FR-25
+      ws.addEventListener("error", () => this.remove(ws));
+      const version = this.env.VERSION; // spec 005 FR-36
+      const unsaved = this.failedAt !== null; // spec 006 FR-19
+      send(ws, tab === null ? { type: "welcome", color, unsaved, version } : { type: "welcome", color, life: this.life!, wake: this.wake, unsaved, version });
+      let ready: Message | undefined;
+      if (tab !== null) {
+        let log = before;
+        if (!log) {
+          log = { first: j.seen, answers: [], cut: null, left: null, restart: false };
+          this.tabs.set(tab, log);
+        }
+        ready = { type: "ready" }; // D5
+        if (j.wake === 0 || j.wake === this.wake) {
+          for (const a of replayFrom(log, j.seen)) send(ws, a === null ? { type: "refused" } : { type: "accepted", stroke: a }); // FR-13
+        } else {
+          // Spec 006 FR-31: the board was read back since the tab's last full connection, so ready says what was saved
+          // instead. The filled-up log is the tab's from now on: its next start is number first + saved.length.
+          log = padAnswers(log, j.seen);
+          this.tabs.set(tab, log);
+          if (this.recorded.has(tab)) ready = { ...ready, ...savedAnswers(log) };
+        }
+        if (log.cut) ready = { ...ready, stroke: log.cut.stroke, count: log.cut.count };
       }
-      ready = { type: "ready" }; // D5
-      if (j.wake === 0 || j.wake === this.wake) {
-        for (const a of replayFrom(log, j.seen)) send(server, a === null ? { type: "refused" } : { type: "accepted", stroke: a }); // FR-13
-      } else {
-        // Spec 006 FR-31: the board was read back since the tab's last full connection, so ready says what was saved
-        // instead. The filled-up log is the tab's from now on: its next start is number first + saved.length.
-        log = padAnswers(log, j.seen);
-        this.tabs.set(tab, log);
-        if (this.recorded.has(tab)) ready = { ...ready, ...savedAnswers(log) };
-      }
-      if (log.cut) ready = { ...ready, stroke: log.cut.stroke, count: log.cut.count };
+      this.sendBoard(ws, ready);
+      answer = new Response(null, { status: 101, webSocket: pair[0] });
+    } catch (e) {
+      this.undo(server, tab, before, earlier.some((ws) => !this.participants.has(ws)), now);
+      throw e; // the entry answers it (spec 006 D17)
     }
-    // 002 FR-19: finished strokes as stored, strokes in progress as drawn so far.
-    for (const [stroke, s] of this.strokes) {
-      if (s.json === null) {
-        send(server, { type: "start", stroke, color: s.color, width: s.width, points: s.points! });
-      } else {
-        send(server, s.json);
-        send(server, { type: "end", stroke });
-        if (s.runs.length > 0) send(server, { type: "erase", strokes: [stroke], parts: [encodeRuns(s.runs)] }); // spec 005 FR-10
-      }
-    }
-    if (ready) send(server, ready);
     // The last step, which never fails the join (spec 006 D18): the tab is in the room again (FR-22).
     const log = tab === null ? undefined : this.tabs.get(tab);
     if (log && log.left !== null) {
@@ -177,14 +195,56 @@ export class Room extends DurableObject<Env> {
     this.drop(now);
     this.presence(now);
     this.askAgain(now);
-    return new Response(null, { status: 101, webSocket: client });
+    return answer;
   }
 
-  // Spec 006, plan "Server: join": everything kept for the room, or a new room life when nothing is. Throws, with
-  // nothing loaded, when it can't be read (FR-20, FR-29).
-  private load(now: number) {
-    const kept = decodeKept(this.readAll());
-    if (kept === "unreadable") throw new Error("What is kept for this room can't be read");
+  // To a joiner, after its welcome: the board and, for a keyed one, ready. Its own method so that tests can make it fail.
+  sendBoard(ws: WebSocket, ready: Message | undefined) {
+    // 002 FR-19: finished strokes as stored, strokes in progress as drawn so far.
+    for (const [stroke, s] of this.strokes) {
+      if (s.json === null) {
+        send(ws, { type: "start", stroke, color: s.color, width: s.width, points: s.points! });
+      } else {
+        send(ws, s.json);
+        send(ws, { type: "end", stroke });
+        if (s.runs.length > 0) send(ws, { type: "erase", strokes: [stroke], parts: [encodeRuns(s.runs)] }); // spec 005 FR-10
+      }
+    }
+    if (ready) send(ws, ready);
+  }
+
+  // Spec 006 D18, FR-20: a join that failed partway changes nothing and is no visit. In the join's own step, so nobody saw
+  // the tab: nothing is sent to the others. before: what the room had of the tab when it was registered. left: this join
+  // had removed an earlier connection of it, which stands as any leaving (Q35).
+  private undo(ws: WebSocket | null, tab: string | null, before: TabLog | undefined, left: boolean, now: number) {
+    if (ws !== null) {
+      if (this.participants.delete(ws) && tab !== null) {
+        if (before) this.tabs.set(tab, before);
+        else this.tabs.delete(tab);
+      }
+      close(ws);
+    }
+    if (left) {
+      this.markLeft(tab, now);
+      this.afterLeaving(now);
+    } else if (this.participants.size === 0) this.forget(); // only this join loaded the room: nothing is written
+  }
+
+  // Spec 006, plan "Server: join": everything kept for the room, or a new room life when nothing is. False, with nothing
+  // loaded, when it can't be read (FR-20, FR-29); a reading that failed is tried again by the next join, damage isn't.
+  private load(now: number): boolean {
+    if (this.damaged) return false;
+    let entries: [string, unknown][];
+    try {
+      entries = this.readAll();
+    } catch {
+      return false;
+    }
+    const kept = decodeKept(entries);
+    if (kept === "unreadable") {
+      this.damaged = true;
+      return false;
+    }
     if (kept === "nothing") this.life = randomNumber(); // a room life starts
     else {
       this.nextStroke = firstIdentity(kept, now);
@@ -207,6 +267,7 @@ export class Room extends DurableObject<Env> {
       this.life = kept.life; // with the version, the room life's name: no tab crosses a deploy
     }
     this.wake = randomNumber() || 1;
+    return true;
   }
 
   // Everything kept for the room. Its own method so that tests can make it fail.
@@ -310,6 +371,7 @@ export class Room extends DurableObject<Env> {
         this.stored.clear();
         this.kept = null;
         this.visit = null;
+        this.damaged = false; // the next join reads an empty storage (FR-29)
       }
     } catch {
       next = step.onFailureMs;
@@ -481,15 +543,22 @@ export class Room extends DurableObject<Env> {
     const p = this.participants.get(ws);
     if (!p) return;
     this.participants.delete(ws);
-    try {
-      ws.close(1000);
-    } catch {
-      // already closed (the runtime replies to a close frame itself at this compatibility_date)
+    close(ws);
+    const log = p.tab === null ? undefined : this.tabs.get(p.tab);
+    this.markLeft(p.tab, now, rejoining); // before its stroke is ended, so that one write has both
+    if (p.drawing !== null) {
+      // 002 FR-20: at its last accepted point; spec 004 FR-14: the cut, for the tab's ready.
+      if (log) log.cut = { stroke: p.drawing, count: this.strokes.get(p.drawing)!.points!.length / 2 };
+      this.finish(ws, p);
     }
-    const tab = p.tab;
+    this.broadcast(ws, { type: "hide", color: p.color });
+    if (!rejoining) this.afterLeaving(now); // else the join's last step, or its undo, does the rest
+  }
+
+  // Spec 006 FR-22, plan "Server: a tab leaves": once a connection of this tab is gone, unless it has another. A tab that
+  // only watched leaves nothing behind (P10); one that is rejoining has not left. Nothing is written yet.
+  private markLeft(tab: string | null, now: number, rejoining = false) {
     const log = tab === null ? undefined : this.tabs.get(tab);
-    // Spec 006 FR-22, plan "Server: a tab leaves": its last connection. Before its stroke is ended, so that one write
-    // has both. A tab that only watched leaves nothing behind (P10); one that is rejoining has not left.
     if (log && ![...this.participants.values()].some((q) => q.tab === tab)) {
       if (!this.recorded.has(tab!)) this.tabs.delete(tab!);
       else if (!rejoining) {
@@ -497,38 +566,39 @@ export class Room extends DurableObject<Env> {
         this.waiting.add(`t${tab}`);
       }
     }
-    const empty = this.participants.size === 0 && !rejoining;
-    if (empty) this.visit = { here: false, at: now }; // spec 006 FR-12
-    if (p.drawing !== null) {
-      // 002 FR-20: at its last accepted point; spec 004 FR-14: the cut, for the tab's ready.
-      if (log) log.cut = { stroke: p.drawing, count: this.strokes.get(p.drawing)!.points!.length / 2 };
-      this.finish(ws, p);
-    }
-    this.broadcast(ws, { type: "hide", color: p.color });
-    if (rejoining) return; // the join's last step does the rest
+    if (this.participants.size === 0 && !rejoining) this.visit = { here: false, at: now }; // FR-12
+  }
+
+  // Writes what is pending of a leaving; if it was the last participant's, the room ends.
+  private afterLeaving(now: number) {
+    const empty = this.participants.size === 0;
     this.drop(now);
     if (empty && this.failedAt !== null) this.save(now); // spec 006 FR-2, FR-25: a last try at what is still waiting
     this.presence(now);
-    if (empty) {
-      if (this.timer !== null) clearInterval(this.timer);
-      this.timer = null;
-      // Spec 006 FR-12: once the leaving is recorded, the alarm is at the first slot after its 30 days. If it could not
-      // be, the alarm already set records it at the next slot (FR-30); one still pending gets its last try.
-      if (this.visit === null) this.ask(nextSlot(now + BOARD_KEPT_MS, this.minute));
-      else this.askAgain(now);
-      // From memory only (spec 006 D7): the next join reads back what is kept. If nothing is, the room life ends here,
-      // and identities can start at 0 again (spec 004; FR-11).
-      this.waiting.clear();
-      this.stored.clear();
-      this.kept = null;
-      this.failedAt = null; // a room brought back shows no notice until a save fails in it (FR-15)
-      this.visit = null;
-      this.strokes.clear();
-      this.nextStroke = 0;
-      this.tabs.clear();
-      this.recorded.clear();
-      this.life = null;
-    }
+    if (!empty) return;
+    // Spec 006 FR-12: once the leaving is recorded, the alarm is at the first slot after its 30 days. If it could not
+    // be, the alarm already set records it at the next slot (FR-30); one still pending gets its last try.
+    if (this.visit === null) this.ask(nextSlot(now + BOARD_KEPT_MS, this.minute));
+    else this.askAgain(now);
+    this.forget();
+  }
+
+  // Empties the room's memory and stops its timer, writing nothing (spec 006 D7): the next join reads back what is kept.
+  // If nothing is, the room life ends here, and identities can start at 0 again (spec 004; FR-11).
+  private forget() {
+    if (this.timer !== null) clearInterval(this.timer);
+    this.timer = null;
+    this.waiting.clear();
+    this.stored.clear();
+    this.kept = null;
+    this.failedAt = null; // a room brought back shows no notice until a save fails in it (FR-15)
+    this.visit = null;
+    this.alarmPending = false; // the next reading makes it pending again
+    this.strokes.clear();
+    this.nextStroke = 0;
+    this.tabs.clear();
+    this.recorded.clear();
+    this.life = null;
   }
 
   private finish(ws: WebSocket, p: Participant) {
@@ -556,12 +626,14 @@ export default {
     if (j.v !== env.VERSION) {
       // Spec 005 FR-32, D7: refused for its version before the room, so never counted, given a color
       // or sent anything of the room; outdated states the server's version (FR-33, D11).
-      const [client, server] = Object.values(new WebSocketPair());
-      server.accept();
-      send(server, { type: "outdated", version: env.VERSION });
-      server.close(1000, "outdated");
-      return new Response(null, { status: 101, webSocket: client });
+      return refuse({ type: "outdated", version: env.VERSION });
     }
-    return env.ROOMS.get(env.ROOMS.idFromName(path[1])).fetch(request); // FR-2, case-sensitive
+    try {
+      return await env.ROOMS.get(env.ROOMS.idFromName(path[1])).fetch(request); // FR-2, case-sensitive
+    } catch (e) {
+      // Spec 006 FR-20, D17: the room can't start, or its own code failed. Not the room ID: it is what opens the board.
+      console.error("A room could not answer a join:", e);
+      return refuse({ type: "unreadable" });
+    }
   },
 } satisfies ExportedHandler<Env>;

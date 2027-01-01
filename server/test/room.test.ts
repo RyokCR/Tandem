@@ -2,6 +2,7 @@ import { env, exports } from "cloudflare:workers";
 import { abortAllDurableObjects, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
 import { encodeRuns, PING_INTERVAL_MS, type TabLog } from "../src/logic";
+import type { Room } from "../src/index";
 import type { Message } from "../src/protocol";
 import { DAY_MS, decodeKept, encodeRecord, encodeRoom, encodeStroke, encodeVisit, nextSlot, slotMinute } from "../src/saved";
 
@@ -2021,11 +2022,9 @@ describe("The board read back (spec 006 FR-1, FR-3 to FR-6, FR-9, FR-14)", () =>
 });
 
 describe("What can't be read never opens as an empty board (spec 006 FR-20, FR-29)", () => {
-  // Not how the join fails, only that it does: no welcome, nobody in the room and nothing of it in memory.
+  // Told why, and nothing else: nobody is in the room and nothing of it is in memory.
   async function notAdmitted(id: string) {
-    const c = await connect(id, newTab().query).catch(() => null);
-    await sleep(50);
-    expect(c?.received.filter((m) => m.type !== "unreadable") ?? []).toEqual([]);
+    await refused(id);
     await runInDurableObject(stubFor(id), (room) =>
       expect([room.participants.size, room.strokes.size, room.tabs.size, room.stored.size, room.waiting.size, room.life]).toEqual([0, 0, 0, 0, 0, null]),
     );
@@ -4163,5 +4162,538 @@ describe("The alarm is set (spec 006 FR-12, FR-30; plan Review 4, D14)", () => {
       await leave(id, a, b);
       await leave(id, await rejoin(id));
       expect([alarms.asked, await alarmOf(id), await keptOf(id)]).toEqual([[], null, {}]);
+    }));
+});
+
+// Spec 006 (T11): joins that can't be answered.
+const UNREADABLE = { type: "unreadable" };
+// A join attempt answered with unreadable and nothing else, and then closed.
+async function refused(id: string, query = newTab().query) {
+  const c = await connect(id, query);
+  await c.closed();
+  expect(c.raw).toEqual([UNREADABLE]);
+}
+// Everything the room remembers that a join could change, its connections as their participants, and whether its timer runs.
+const memoryOf = (id: string) =>
+  runInDurableObject(stubFor(id), (room) => {
+    const r = room as unknown as Record<string, unknown>;
+    const names = ["strokes", "nextStroke", "life", "tabs", "recorded", "waiting", "stored", "kept", "failedAt", "visit", "alarmPending"];
+    const memory: Record<string, unknown> = Object.fromEntries(names.map((n) => [n, r[n]]));
+    return structuredClone<Record<string, unknown>>({ ...memory, participants: [...room.participants.values()], timer: r.timer !== null });
+  });
+const NOTHING_LOADED = {
+  strokes: new Map(), nextStroke: 0, life: null, tabs: new Map(), recorded: new Set(), waiting: new Set(), stored: new Set(),
+  kept: null, failedAt: null, visit: null, alarmPending: false, participants: [], timer: false,
+};
+// Counts the room's readings, and makes them fail while `fails` is true. Lost at a restart.
+async function controlReads(id: string, fails = false) {
+  const c = { fails, readings: 0 };
+  await runInDurableObject(stubFor(id), (room) => {
+    const real = room.readAll.bind(room);
+    room.readAll = () => {
+      c.readings++;
+      if (c.fails) throw new Error("made to fail");
+      return real();
+    };
+  });
+  return c;
+}
+const NEW_TAB = "N".repeat(22); // the key of a tab that no room has seen
+// Makes every join of the room fail when it sends the board: before anything of it, or after ready. Gives their sockets.
+const WHENS = ["before it sends the board", "after ready"];
+const failBoard = (id: string, when: string) =>
+  runInDurableObject(stubFor(id), (room) => {
+    const real = room.sendBoard.bind(room);
+    const sockets: WebSocket[] = [];
+    room.sendBoard = (ws, ready) => {
+      sockets.push(ws);
+      if (when === "after ready") real(ws, ready);
+      throw new Error("made to fail");
+    };
+    return sockets;
+  });
+const mendBoard = (id: string) => runInDurableObject(stubFor(id), (room) => void Reflect.deleteProperty(room, "sendBoard"));
+// Runs `f` with no room answering the entry: each call to one fails as `call` does.
+async function withoutRooms(call: () => Promise<Response>, f: () => Promise<void>) {
+  const vars = env as { ROOMS: unknown };
+  const real = env.ROOMS;
+  vars.ROOMS = { idFromName: (name: string) => real.idFromName(name), get: () => ({ fetch: call }) };
+  try {
+    await f();
+  } finally {
+    vars.ROOMS = real;
+  }
+}
+const CANT_START = () => Promise.reject(new Error("made to fail to start"));
+// What a tab received since `from`, pings left out.
+const newsOf = (c: Client, from: number) => c.raw.slice(from).filter((m) => m.type !== "ping");
+
+describe("A board that can't be read (spec 006 FR-20, FR-29; plan D11)", () => {
+  it("reading fails for one tab and for several joining together, then works: one reading, and everybody gets the whole board", async () => {
+    const id = newId();
+    await keep(id, { s0: keptStroke(0, 1), s1: keptStroke(1, 2) });
+    const before = await keptOf(id);
+    const reads = await controlReads(id, true);
+    await refused(id);
+    await Promise.all([refused(id), refused(id, ""), refused(id)]);
+    expect(reads.readings).toBe(4); // a failed one is not remembered
+    expect([await keptOf(id), await alarmOf(id), await memoryOf(id)]).toEqual([before, null, NOTHING_LOADED]);
+    reads.fails = false;
+    const all = await Promise.all([rejoin(id), rejoin(id), rejoin(id)]);
+    expect(reads.readings).toBe(5);
+    for (const c of all) expect(c.board).toEqual([...finished(0, 1), ...finished(1, 2)]);
+  });
+
+  // Each part that can be damaged, but for the visit.
+  const damaged: [string, Kept][] = [
+    ["a stroke", { s0: '{"l":0,"r":"","s":{}}' }],
+    ["a record", { [`t${"k".repeat(22)}`]: "{}" }],
+    ["the room", { room: "{" }],
+    ["a key of no known kind", { x: "1" }],
+    ["a newer format", { room: '{"format":2,"life":7,"version":"dev"}' }],
+  ];
+  it.each(damaged)("damage in %s: read once however many tabs try, which are no visits; once the 30 days are over and it is deleted, the same room opens empty (Review 5)", async (_, damage) =>
+    inFuture(async () => {
+      const id = newId();
+      await keep(id, leftAt(START, damage));
+      const before = await keptOf(id);
+      const reads = await controlReads(id);
+      await refused(id);
+      await Promise.all([refused(id), refused(id, "")]);
+      vi.setSystemTime(START + 29 * DAY_MS);
+      await refused(id);
+      expect([await keptOf(id), await alarmOf(id)]).toEqual([before, null]);
+      const due = slotAfter(id, START + THIRTY_DAYS);
+      await failDeletion(id);
+      await alarmAt(id, due);
+      await refused(id);
+      await refused(id);
+      expect([reads.readings, await keptOf(id), await alarmOf(id)]).toEqual([1, before, due + DAY_MS]);
+      await mendDeletion(id);
+      expect(await untilDeleted(id)).toBe(due + DAY_MS);
+      const a = await rejoin(id);
+      expect([a.board, a.ready, reads.readings]).toEqual([[], READY, 2]);
+      expect(a.life).not.toBe(7);
+      const n = await draw(id, a, 1);
+      expect(strokesOf(await keptOf(id))).toEqual([`s${n}`]);
+    }));
+
+  it("damage in the visit: nobody is admitted and nothing is deleted, however long it is", async () =>
+    inFuture(async () => {
+      const id = newId();
+      await keep(id, leftAt(START, { visit: "1" }));
+      const before = await keptOf(id);
+      const reads = await controlReads(id);
+      await refused(id);
+      await alarmAt(id, START + 400 * DAY_MS);
+      await refused(id);
+      expect([await keptOf(id), reads.readings]).toEqual([before, 1]);
+    }));
+});
+
+describe("A room that can't answer, then can (spec 006 FR-12, FR-20; plan D17; Q34)", () => {
+  for (const [board, saved] of [["a saved board", true], ["a new board", false]] as const) {
+    for (const [who, inUse] of [["nobody in it", false], ["participants", true]] as const) {
+      it.each(["a first join", "a rejoin"])(`${board}, with ${who}, %s: unreadable, nothing changes, and the next attempt is admitted`, async (kind) =>
+        inFuture(async (move) => {
+          const id = newId();
+          const k = newId();
+          const a = await rejoin(id, as(k, 0));
+          if (saved) await draw(id, a, 1);
+          const o = await join(id);
+          a.ws.close(1000);
+          await inRoom(id, 1);
+          if (!inUse) await leave(id, o);
+          move(DAY_MS);
+          const state = async () => [await keptOf(id), await alarmOf(id), await memoryOf(id)];
+          const before = await state();
+          const got = o.raw.length;
+          const query = (conn: number) => (kind === "a rejoin" ? asOf(k, conn, saved ? 1 : 0, a.wake) : as(NEW_TAB, conn));
+          await withoutRooms(CANT_START, async () => {
+            await refused(id, query(1));
+            await refused(id, query(2));
+          });
+          expect(await state()).toEqual(before);
+          if (inUse) expect([newsOf(o, got), o.isClosed]).toEqual([[], false]);
+          const b = await rejoin(id, query(3));
+          expect(b.board).toEqual(saved ? finished(0, 1) : []);
+          expect(b.raw[0].color).toBe(0);
+        }));
+    }
+  }
+
+  it("whatever the failure, it is logged, without the room's ID; another version still gets outdated, and a malformed join HTTP 400", async () => {
+    const id = newId();
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const atOnce = () => {
+        throw new Error("made to fail at once");
+      };
+      await withoutRooms(atOnce, () => refused(id));
+      await withoutRooms(CANT_START, async () => {
+        await refused(id, "");
+        expect(log.mock.calls.map((args) => args.map(String).join(" "))).toEqual([
+          expect.stringContaining("made to fail at once"),
+          expect.stringContaining("made to fail to start"),
+        ]);
+        expect(JSON.stringify(log.mock.calls.map((args) => args.map(String)))).not.toContain(id);
+        const old = await connect(id, newTab().query, "before");
+        await old.closed();
+        expect(old.raw).toEqual([OUTDATED]);
+        const res = await exports.default.fetch(`http://example.com/ws/${id}?tab=x&v=${VERSION}`, { headers: { Upgrade: "websocket" } });
+        expect(res.status).toBe(400);
+        await res.body?.cancel();
+      });
+      expect(log).toHaveBeenCalledTimes(2);
+    } finally {
+      log.mockRestore();
+    }
+  });
+});
+
+describe("A join that fails partway (spec 006 FR-12, FR-20; plan D18; Q35)", () => {
+  const KINDS = ["a first join", "a keyless join", "a rejoin into the same reading", "a rejoin from an earlier reading"];
+  // A tab's attempt number `conn`: k drew one stroke, in the reading `wake`, and says that it has seen `seen` answers.
+  const queryOf = (kind: string, k: string, conn: number, wake: number, seen: number) =>
+    kind === "a first join" ? as(NEW_TAB, conn) : kind === "a keyless join" ? "" : asOf(k, conn, seen, kind === "a rejoin into the same reading" ? wake : EARLIER);
+  const CASES = KINDS.flatMap((kind) => WHENS.map((when) => [kind, when]));
+
+  it.each(CASES)("%s failing %s, in a room in use: the others, the tab's record and what is kept stay as they were, also later", async (kind, when) =>
+    inFuture(async () => {
+      const id = newId();
+      const k = newId();
+      const ok = newTab();
+      const o = await rejoin(id, ok.query);
+      const w = await join(id);
+      const a = await rejoin(id, as(k, 0));
+      await draw(id, a, 1);
+      a.ws.close(1000);
+      await inRoom(id, 2);
+      await draw(id, o, 2, false);
+      await w.until(() => w.raw.at(-1)!.type === "start");
+      const state = async () => [await keptOf(id), await alarmOf(id), await memoryOf(id)];
+      const before = await state();
+      const from = [o.raw.length, w.raw.length];
+      const alarms = await controlAlarms(id);
+      const saves = await controlSaves(id, works);
+      const sockets = await failBoard(id, when);
+      for (const conn of [1, 2]) await refused(id, queryOf(kind, k, conn, a.wake, 4));
+      expect(await runInDurableObject(stubFor(id), () => sockets.map((ws) => ws.readyState >= WebSocket.CLOSING))).toEqual([true, true]);
+      await sleep(50); // their close events
+      expect(await state()).toEqual(before);
+
+      // Nothing of it is left for the timer or for another tab's save.
+      await tickAt(id, Date.now() + 9 * RETRY_AFTER);
+      expect([saves.tries, alarms.asked]).toEqual([[], []]);
+      o.send(END);
+      await w.until(() => w.raw.at(-1)!.type === "end");
+      expect(saves.keys()).toEqual([["s1", ok.key]]);
+      expect([newsOf(o, from[0]), newsOf(w, from[1])]).toEqual([[], [{ type: "end", stroke: 1 }]]);
+      expect(await keptOf(id)).toEqual({ ...(before[0] as Kept), s1: keptStroke(1, 2), [ok.key]: keptRecord({ answers: [1] }) });
+
+      await mendBoard(id);
+      const b = await connect(id, queryOf(kind, k, 3, a.wake, 1));
+      await b.until(() => b.raw.some((m) => m.type === "end" && m.stroke === 1));
+      expect(b.raw[0].color).toBe(2);
+      expect(b.received.filter((m) => m.type === "start" || m.type === "end")).toEqual([...finished(0, 1), ...finished(1, 2)]);
+      await inRoom(id, 3);
+    }));
+
+  for (const [board, saved] of [["a saved board", true], ["a new board", false]] as const) {
+    it.each(CASES.filter(([kind]) => kind !== "a keyless join"))(`%s failing %s, with nobody in the room and ${board}: no visit, nothing written and nothing left in memory; the next one reads again`, async (kind, when) =>
+      inFuture(async (move) => {
+        const id = newId();
+        const k = newId();
+        const a = await rejoin(id, as(k, 0));
+        if (saved) await draw(id, a, 1);
+        await leave(id, a);
+        const before = [await keptOf(id), await alarmOf(id)];
+        move(MINUTE);
+        const reads = await controlReads(id);
+        const saves = await controlSaves(id, works);
+        const alarms = await controlAlarms(id);
+        await failBoard(id, when);
+        for (const conn of [1, 2]) {
+          await refused(id, queryOf(kind, k, conn, a.wake, 4));
+          expect(await memoryOf(id)).toEqual(NOTHING_LOADED);
+        }
+        await sleep(50);
+        expect(await memoryOf(id)).toEqual(NOTHING_LOADED);
+        expect([await keptOf(id), await alarmOf(id), saves.tries, alarms.asked]).toEqual([...before, [], []]);
+        expect(reads.readings).toBe(2);
+
+        await mendBoard(id);
+        const b = await rejoin(id, queryOf(kind, k, 3, a.wake, saved ? 1 : 0));
+        expect([b.board, b.raw[0].unsaved, reads.readings]).toEqual([saved ? finished(0, 1) : [], false, 3]);
+        expect(b.wake).not.toBe(a.wake);
+        if (saved) expect(b.life).toBe(a.life);
+        if (saved && kind !== "a first join") expect(b.ready).toEqual({ type: "ready", first: 0, saved: [0] });
+      }));
+  }
+
+  it.each(WHENS)("failing %s is no visit: the board still goes 30 days after everyone left, and the room that kept trying opens empty", async (when) =>
+    inFuture(async (move) => {
+      const id = newId();
+      const a = await rejoin(id);
+      await draw(id, a, 1);
+      await leave(id, a);
+      const left = visitOf(await keptOf(id)).at;
+      move(29 * DAY_MS);
+      await failBoard(id, when);
+      await refused(id);
+      await refused(id);
+      const deleted = await untilDeleted(id);
+      expect(deleted).toBe(slotAfter(id, left + THIRTY_DAYS));
+      await mendBoard(id);
+      const b = await rejoin(id);
+      expect([b.board, b.ready]).toEqual([[], READY]);
+      expect(b.life).not.toBe(a.life);
+    }));
+
+  it("the tabs of a restart get their 10 minutes from the join that is admitted, not from one that failed", async () =>
+    inFuture(async (move) => {
+      const id = newId();
+      const k = newTab();
+      await draw(id, await rejoin(id, k.query), 1);
+      await abortAllDurableObjects();
+      const before = await keptOf(id);
+      await failBoard(id, WHENS[1]);
+      await refused(id);
+      expect(await keptOf(id)).toEqual(before);
+      const t = move(MINUTE);
+      await mendBoard(id);
+      await rejoin(id);
+      expect(logOf(await keptOf(id), k.key)).toMatchObject({ left: since(t), restart: true });
+    }));
+
+  it("a record over the limits is not dropped by a join that fails, but by the next timer run", async () =>
+    inFuture(async (move) => {
+      const id = newId();
+      const k = newId();
+      const tabs = goneTabs(100);
+      await keep(id, { s0: keptStroke(0, 1), ...goneRows(tabs), [`t${k}`]: keptRecord({ answers: [0] }) });
+      await rejoin(id); // k was in the room at a restart: for 10 minutes it is outside the 100
+      move(11 * MINUTE);
+      const before = [await keptOf(id), await memoryOf(id)];
+      await failBoard(id, WHENS[1]);
+      await refused(id);
+      expect([await keptOf(id), await memoryOf(id)]).toEqual(before);
+      await tickAt(id, Date.now());
+      expect(recordsIn(await keptOf(id))).toEqual([...tabs.slice(1), k].sort());
+    }));
+
+  // The other steps of a join. The failure comes once, so that the undo can use the same map.
+  const STEPS: [string, boolean, (room: Room) => void][] = [
+    ["while it fills the room with what was read", false, (room) => failOnce(room.strokes, "set", 2)],
+    ["once it has filled it", false, (room) => failOnce(room.stored, "add", 2)],
+    ["once the tab is registered", true, (room) => failOnce(room.participants, "set", 1)],
+    ["once the tab has its entry", true, (room) => failOnce(room.tabs, "set", 1)],
+  ];
+  // The n-th call works and then throws.
+  function failOnce(on: object, method: string, n: number) {
+    const o = on as Record<string, (...args: unknown[]) => unknown>;
+    const real = o[method];
+    o[method] = (...args) => {
+      const result = real.apply(on, args);
+      if (--n > 0) return result;
+      Reflect.deleteProperty(o, method);
+      throw new Error("made to fail");
+    };
+  }
+  it.each(STEPS.flatMap(([step, also, fail]) => (also ? [false, true] : [false]).map((inUse) => [step, inUse ? "in a room in use" : "with nobody in the room", fail, inUse] as const)))(
+    "failing %s, %s: nothing of it is left",
+    async (_, __, fail, inUse) => {
+      const id = newId();
+      await keep(id, leftAt(Date.now(), { s1: keptStroke(1, 2) }));
+      const o = inUse ? await rejoin(id) : null;
+      const state = async () => [await keptOf(id), await alarmOf(id), await memoryOf(id)];
+      const before = await state();
+      await runInDurableObject(stubFor(id), (room) => fail(room));
+      await refused(id);
+      expect(await state()).toEqual(o === null ? [before[0], before[1], NOTHING_LOADED] : before);
+      expect((await rejoin(id)).board).toEqual([...finished(0, 1), ...finished(1, 2)]);
+    },
+  );
+
+  it("what was waiting to be saved for the others still is, and the room still says that saving fails", async () => {
+    const id = newId();
+    const k = newTab();
+    const o = await rejoin(id, k.query);
+    await draw(id, o, 1);
+    const saves = await controlSaves(id);
+    await draw(id, o, 2);
+    const before = [await keptOf(id), await memoryOf(id)];
+    await failBoard(id, WHENS[1]);
+    await refused(id);
+    expect([await keptOf(id), await memoryOf(id)]).toEqual(before);
+    saves.fails = works;
+    await draw(id, o, 3);
+    expect(saves.keys().at(-1)).toEqual(["s1", "s2", k.key, "visit"]);
+    await vi.waitFor(() => expect(savings(o)).toEqual([true, false]));
+  });
+});
+
+describe("A join that fails after removing its tab's earlier connection (spec 006 FR-20, FR-22; plan D18; Q35)", () => {
+  it.each(WHENS.flatMap((when) => [[when, "with others in the room"], [when, "alone in it"]]))("failing %s, %s: the stroke stays ended and saved, and the tab has left", async (when, who) =>
+    inFuture(async (move) => {
+      const id = newId();
+      const k = newId();
+      const alone = who === "alone in it";
+      const a = await rejoin(id, as(k, 0));
+      await draw(id, a, 1);
+      const o = alone ? null : await join(id);
+      await draw(id, a, 2, false);
+      await o?.until(() => o.raw.at(-1)!.type === "start");
+      const first = await keptOf(id);
+      const from = o?.raw.length ?? 0;
+      await failBoard(id, when);
+      const t = move(MINUTE);
+      await refused(id, asOf(k, 1, 2, a.wake));
+      await a.closed();
+      const upTo = Date.now();
+
+      const rows = await keptOf(id);
+      const log = { first: 0, answers: [0, 1], cut: { stroke: 1, count: 1 }, left: since(t), restart: false };
+      expect([strokesOf(rows), logOf(rows, `t${k}`)]).toEqual([["s0", "s1"], log]);
+      const memory = await memoryOf(id);
+      if (o === null) {
+        expect(visitOf(rows)).toEqual({ here: false, at: since(t) });
+        expect(await alarmOf(id)).toBe(slotAfter(id, visitOf(rows).at + THIRTY_DAYS));
+        expect(memory).toEqual(NOTHING_LOADED);
+      } else {
+        expect(rows.visit).toBe(first.visit);
+        expect(memory).toMatchObject({ waiting: new Set(), timer: true, participants: [{ color: 1 }] });
+        await o.until(() => o.raw.length >= from + 2);
+        await tickAt(id, Date.now() + 9 * RETRY_AFTER);
+        expect(newsOf(o, from)).toEqual([{ type: "end", stroke: 1 }, { type: "hide", color: 0 }]);
+        expect(await keptOf(id)).toEqual(rows);
+      }
+
+      // Trying again changes nothing more: it left once, then.
+      move(MINUTE);
+      await refused(id, asOf(k, 2, 2, a.wake));
+      expect(await keptOf(id)).toEqual(rows);
+      expect(logOf(rows, `t${k}`).left).toBeLessThanOrEqual(upTo);
+
+      await mendBoard(id);
+      const b = await rejoin(id, asOf(k, 3, 2, a.wake));
+      expect(b.board).toEqual([...finished(0, 1), ...finished(1, 2)]);
+      expect(b.ready).toEqual({ ...READY, stroke: 1, count: 1, ...(alone ? { first: 0, saved: [0, 1] } : {}) });
+      expect(logOf(await keptOf(id), `t${k}`)).toEqual({ ...log, left: null });
+    }));
+
+  it("with nothing kept yet, alone: the stroke it ended is the room's first save, and what is kept says that everyone left", async () =>
+    inFuture(async () => {
+      const id = newId();
+      const k = newId();
+      const a = await rejoin(id, as(k, 0));
+      await draw(id, a, 1, false);
+      await failBoard(id, WHENS[0]);
+      await refused(id, as(k, 1));
+      const rows = await keptOf(id);
+      expect([strokesOf(rows), visitOf(rows).here, logOf(rows, `t${k}`).left]).toEqual([["s0"], false, visitOf(rows).at]);
+      expect([await alarmOf(id), await memoryOf(id)]).toEqual([slotAfter(id, visitOf(rows).at + THIRTY_DAYS), NOTHING_LOADED]);
+    }));
+
+  it.each([["with others in the room", false], ["alone in it", true]])("a tab that only watched, %s: no entry is left and no record written", async (_, alone) =>
+    inFuture(async (move) => {
+      const id = newId();
+      await keep(id, leftAt(START));
+      const k = newId();
+      const a = await rejoin(id, as(k, 0));
+      if (!alone) await join(id);
+      const before = await keptOf(id);
+      await failBoard(id, WHENS[1]);
+      const t = move(MINUTE);
+      await refused(id, asOf(k, 1, 0, a.wake));
+      await a.closed();
+      expect(await tabsOf(id)).toEqual([]);
+      expect(await keptOf(id)).toEqual(alone ? { ...before, visit: expect.any(String) } : before);
+      expect(visitOf(await keptOf(id))).toEqual(alone ? { here: false, at: since(t) } : visitOf(before));
+    }));
+
+  it("a tab that only watched and is admitted over its own earlier connection draws as any other: its answers are replayed after a loss", async () => {
+    const id = newId();
+    const k = newId();
+    await join(id);
+    await rejoin(id, as(k, 0));
+    const a = await rejoin(id, as(k, 1));
+    const n = await draw(id, a, 1);
+    const b = await rejoin(id, asOf(k, 2, 0, a.wake));
+    expect(b.replay).toEqual([{ type: "accepted", stroke: n }]);
+  });
+
+  it("a tab that still has another connection has not left", async () => {
+    const id = newId();
+    const k = newId();
+    const late = await rejoin(id, as(k, 5));
+    await draw(id, late, 1);
+    const early = await rejoin(id, as(k, 1, 1));
+    const before = [await keptOf(id), (await memoryOf(id)).tabs];
+    await failBoard(id, WHENS[1]);
+    await refused(id, as(k, 3, 1)); // removes connection 1, not 5
+    await early.closed();
+    expect([await keptOf(id), (await memoryOf(id)).tabs]).toEqual(before);
+    expect(late.isClosed).toBe(false);
+  });
+
+  it("its leaving counts toward the 100: the one that left longest ago is dropped, in storage too", async () => {
+    const id = newId();
+    const tabs = goneTabs(100);
+    await keep(id, { s0: keptStroke(0, 1), ...goneRows(tabs) });
+    await join(id);
+    const k = newId();
+    const a = await rejoin(id, as(k, 0));
+    await draw(id, a, 1);
+    await failBoard(id, WHENS[1]);
+    await refused(id, as(k, 1, 1));
+    expect(recordsIn(await keptOf(id))).toEqual([...tabs.slice(1), k].sort());
+    expect((await tabsOf(id)).sort()).toEqual([...tabs.slice(1), k].sort());
+  });
+
+  it("while saving fails, with others in the room: its leaving waits for the next save, which writes it with its own time", async () =>
+    inFuture(async (move) => {
+      const id = newId();
+      const k = newId();
+      const o = await join(id);
+      const a = await rejoin(id, as(k, 0));
+      await draw(id, a, 1);
+      const before = await keptOf(id);
+      const saves = await controlSaves(id, givenStroke);
+      await draw(id, a, 2, false);
+      await failBoard(id, WHENS[1]);
+      const t = move(MINUTE);
+      await refused(id, asOf(k, 1, 2, a.wake));
+      const upTo = Date.now();
+      expect(await keptOf(id)).toEqual(before);
+      saves.fails = works;
+      move(MINUTE);
+      await tickAt(id, Date.now());
+      const { left, answers } = logOf(await keptOf(id), `t${k}`);
+      expect([left, answers]).toEqual([since(t), [0, 1]]);
+      expect(left).toBeLessThanOrEqual(upTo);
+      await vi.waitFor(() => expect(savings(o)).toEqual([true, false]));
+    }));
+
+  it("while saving fails, alone: a last try, then the leaving alone is recorded; what was not saved is lost, and the next admission shows no notice", async () =>
+    inFuture(async (move) => {
+      const id = newId();
+      const k = newId();
+      const a = await rejoin(id, as(k, 0));
+      await draw(id, a, 1);
+      const before = await keptOf(id);
+      const saves = await controlSaves(id, givenStroke);
+      await draw(id, a, 2, false);
+      await failBoard(id, WHENS[1]);
+      const t = move(MINUTE);
+      await refused(id, asOf(k, 1, 2, a.wake));
+      expect(saves.keys()).toEqual([["s1", "t" + k], ["s1", "t" + k, "visit"], ["visit"]]);
+      const rows = await keptOf(id);
+      expect(rows).toEqual({ ...before, visit: rows.visit });
+      expect(visitOf(rows)).toEqual({ here: false, at: since(t) });
+      expect(await memoryOf(id)).toEqual(NOTHING_LOADED);
+      await mendBoard(id);
+      const b = await rejoin(id, asOf(k, 2, 2, a.wake));
+      expect([b.board, b.raw[0].unsaved]).toEqual([finished(0, 1), false]);
     }));
 });
