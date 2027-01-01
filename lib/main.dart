@@ -47,6 +47,7 @@ void main() {
       BoardScreen(
         state: ValueNotifier((status: Status.invalidLink, cursors: const {})),
         board: ValueNotifier(emptyBoard),
+        notices: ValueNotifier((unsaved: false, cantLoad: false)),
         onPointer: (_) {},
         onStrokeDown: (_) {},
         onStrokeMove: (_) {},
@@ -98,6 +99,7 @@ void main() {
   }) => BoardScreen(
     state: client.state,
     board: client.board,
+    notices: client.notices,
     onPointer: onPointer,
     onStrokeDown: onStrokeDown ?? client.strokeDown,
     onStrokeMove: onStrokeMove ?? client.strokeMove,

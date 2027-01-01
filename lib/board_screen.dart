@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart';
 
 import 'colors.dart';
+import 'room_client.dart' show Notices;
 import 'room_state.dart';
 import 'stretches.dart';
 import 'strokes.dart';
@@ -17,6 +18,7 @@ class BoardScreen extends StatefulWidget {
     super.key,
     required this.state,
     required this.board,
+    required this.notices,
     required this.onPointer,
     required this.onStrokeDown,
     required this.onStrokeMove,
@@ -31,6 +33,10 @@ class BoardScreen extends StatefulWidget {
 
   final ValueListenable<RoomState> state;
   final ValueListenable<Board> board;
+
+  /// Whether the not-saved notice and the can't-load message show (006 FR-19,
+  /// FR-21).
+  final ValueListenable<Notices> notices;
 
   /// The pointer's board position, or null when it left the board.
   final ValueChanged<Offset?> onPointer;
@@ -62,6 +68,13 @@ class BoardScreen extends StatefulWidget {
 /// The stroke-limit notice (spec 002 Definitions, FR-23, FR-24).
 const strokeLimitNotice = 'No more strokes can be added to this board.';
 
+/// The not-saved notice and the can't-load message (spec 006 Definitions,
+/// FR-19, FR-21).
+const notSavedNotice =
+    "This board isn't being saved right now. New changes may be lost.";
+const cantLoadMessage =
+    "This board can't be loaded right now. Tandem will keep trying.";
+
 /// The stroke widths' names (spec 002 Definitions).
 const _widths = [(2.0, 'Thin'), (4.0, 'Medium'), (8.0, 'Thick')];
 
@@ -70,41 +83,59 @@ const _sizeNames = ['Small', 'Medium', 'Large'];
 
 class _BoardScreenState extends State<BoardScreen> {
   Status? _announced;
-  var _noticeShown = false;
+  var _shown = const <String>[];
   Offset? _reported;
   final _cache = _StrokeCache();
-  final _toolbar = GlobalKey(), _sizes = GlobalKey(), _notice = GlobalKey();
+  final _toolbar = GlobalKey(), _sizes = GlobalKey();
+
+  /// Each notice's box, in the order they are stacked.
+  final _boxes = {
+    for (final text in [strokeLimitNotice, notSavedNotice, cantLoadMessage])
+      text: GlobalKey(),
+  };
 
   @override
   void initState() {
     super.initState();
     widget.state.addListener(_announce);
-    widget.board.addListener(_announceNotice);
+    widget.board.addListener(_announceNotices);
+    widget.notices.addListener(_announceNotices);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _announce();
-      _announceNotice();
+      _announceNotices();
     });
   }
 
   @override
   void dispose() {
     widget.state.removeListener(_announce);
-    widget.board.removeListener(_announceNotice);
+    widget.board.removeListener(_announceNotices);
+    widget.notices.removeListener(_announceNotices);
     _cache.clear();
     super.dispose();
   }
 
-  /// Each time it goes from hidden to shown (NFR-3; 003 FR-19).
-  void _announceNotice() {
-    final shown = widget.board.value.notice;
-    if (!mounted || shown == _noticeShown) return;
-    _noticeShown = shown;
-    if (!shown) return;
-    SemanticsService.sendAnnouncement(
-      View.of(context),
-      strokeLimitNotice,
-      TextDirection.ltr,
-    );
+  /// The notices that apply, in the order they are stacked (006 FR-28).
+  List<String> _applying() => [
+    if (widget.board.value.notice) strokeLimitNotice,
+    if (widget.notices.value.unsaved) notSavedNotice,
+    if (widget.notices.value.cantLoad) cantLoadMessage,
+  ];
+
+  /// Each notice, each time it goes from hidden to shown (NFR-3; 003 FR-19;
+  /// 006 NFR-4).
+  void _announceNotices() {
+    if (!mounted) return;
+    final before = _shown;
+    _shown = _applying();
+    for (final text in _shown) {
+      if (before.contains(text)) continue;
+      SemanticsService.sendAnnouncement(
+        View.of(context),
+        text,
+        TextDirection.ltr,
+      );
+    }
   }
 
   /// Every status, the first one included, is announced once; focus is left
@@ -173,9 +204,9 @@ class _BoardScreenState extends State<BoardScreen> {
       // Dragging can report positions beyond the board: those are "left".
       void at(PointerEvent e) =>
           _report(bounds.contains(e.localPosition) ? e.localPosition : null);
-      // The toolbar rows and the notice, where shown, are not over the board
-      // (Definitions), except the notice for an erase (003 Q20); read from
-      // their render boxes.
+      // The toolbar rows and the notices, where shown, are not over the board
+      // (Definitions), except the notices for an erase (003 Q20; 006 FR-28);
+      // read from their render boxes.
       final area = context.findRenderObject();
       Rect? rectOf(GlobalKey k) {
         final box = k.currentContext?.findRenderObject() as RenderBox?;
@@ -188,7 +219,8 @@ class _BoardScreenState extends State<BoardScreen> {
           overBoard(e.localPosition, size, [
             ?rectOf(_toolbar),
             ?rectOf(_sizes),
-            if (!erasingGesture(widget.board.value)) ?rectOf(_notice),
+            if (!erasingGesture(widget.board.value))
+              for (final box in _boxes.values) ?rectOf(box),
           ])
           ? e.localPosition
           : null;
@@ -256,10 +288,15 @@ class _BoardScreenState extends State<BoardScreen> {
                 left: 8,
                 top: 56, // below the toolbar with an 8 px margin
                 right: 8,
-                child: ValueListenableBuilder(
-                  valueListenable: widget.board,
-                  builder: (_, b, _) =>
-                      b.notice ? _noticeBox() : const SizedBox(),
+                child: ListenableBuilder(
+                  listenable: Listenable.merge([widget.board, widget.notices]),
+                  builder: (_, _) => Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    spacing: 8,
+                    children: [
+                      for (final text in _applying()) _noticeBox(text),
+                    ],
+                  ),
                 ),
               ),
             ],
@@ -334,18 +371,12 @@ class _BoardScreenState extends State<BoardScreen> {
     ],
   );
 
-  Widget _noticeBox() => Align(
-    alignment: Alignment.topLeft,
-    child: ColoredBox(
-      key: _notice,
-      color: statusBackground,
-      child: const Padding(
-        padding: EdgeInsets.all(8),
-        child: Text(
-          strokeLimitNotice,
-          style: TextStyle(color: statusForeground),
-        ),
-      ),
+  Widget _noticeBox(String text) => ColoredBox(
+    key: _boxes[text],
+    color: statusBackground,
+    child: Padding(
+      padding: const EdgeInsets.all(8),
+      child: Text(text, style: const TextStyle(color: statusForeground)),
     ),
   );
 }

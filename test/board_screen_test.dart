@@ -9,6 +9,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tandem/board_screen.dart';
 import 'package:tandem/colors.dart';
+import 'package:tandem/room_client.dart' show Notices;
 import 'package:tandem/room_state.dart';
 import 'package:tandem/stretches.dart';
 import 'package:tandem/strokes.dart';
@@ -18,17 +19,25 @@ import 'room_client_test.dart' as fake;
 RoomState state(Status status, [Map<int, Offset> cursors = const {}]) =>
     (status: status, cursors: cursors);
 
+/// Neither message of spec 006: saving and reading work.
+const Notices quiet = (unsaved: false, cantLoad: false);
+
 const newBoard = 'Start a new board';
 final board = find.byKey(const Key('board'));
 
 /// A BoardScreen driven by [room]; records what it reports.
 class Harness {
-  Harness([RoomState initial = connecting, Board strokes = emptyBoard])
-    : room = ValueNotifier(initial),
-      board = ValueNotifier(strokes);
+  Harness([
+    RoomState initial = connecting,
+    Board strokes = emptyBoard,
+    Notices messages = quiet,
+  ]) : room = ValueNotifier(initial),
+       board = ValueNotifier(strokes),
+       notices = ValueNotifier(messages);
 
   final ValueNotifier<RoomState> room;
   final ValueNotifier<Board> board;
+  final ValueNotifier<Notices> notices;
   final reported = <Offset?>[];
 
   /// Drawing calls: ('down' | 'move' | 'up', board position or null).
@@ -51,6 +60,7 @@ class Harness {
         home: BoardScreen(
           state: room,
           board: board,
+          notices: notices,
           onPointer: reported.add,
           onStrokeDown: (p) => drawn.add(('down', p)),
           onStrokeMove: (p) => drawn.add(('move', p)),
@@ -89,6 +99,11 @@ class Harness {
 
   Future<void> draw(WidgetTester t, Board b) async {
     board.value = b;
+    await t.pump();
+  }
+
+  Future<void> notify(WidgetTester t, Notices n) async {
+    notices.value = n;
     await t.pump();
   }
 }
@@ -364,6 +379,7 @@ class Room {
       home: BoardScreen(
         state: h.client.state,
         board: h.client.board,
+        notices: h.client.notices,
         onPointer: h.client.pointer,
         onStrokeDown: h.client.strokeDown,
         onStrokeMove: h.client.strokeMove,
@@ -2352,5 +2368,381 @@ void main() {
     // within 48 levels; an erased part left in the image differs by its full
     // ink.
     await expectAsFresh(t, h.board.value, tolerance: 48);
+  });
+
+  group('006: the not-saved notice and the can\'t-load message', () {
+    const unsaved = (unsaved: true, cantLoad: false);
+    const cantLoad = (unsaved: false, cantLoad: true);
+    const both = (unsaved: true, cantLoad: true);
+    // As in the spec's Definitions, not read from the code.
+    const notSavedText =
+        "This board isn't being saved right now. New changes may be lost.";
+    const cantLoadText =
+        "This board can't be loaded right now. Tandem will keep trying.";
+
+    /// The box around a notice's text.
+    Finder box(String text) => find
+        .ancestor(of: find.text(text), matching: find.byType(ColoredBox))
+        .first;
+
+    void expectNeither() {
+      expect(find.text(notSavedText), findsNothing);
+      expect(find.text(cantLoadText), findsNothing);
+    }
+
+    testWidgets('each shows exactly its text, exposed to screen readers, in '
+        'the notice colors at 4.5:1 or more, and goes (FR-19, FR-21, NFR-4)', (
+      t,
+    ) async {
+      final semantics = t.ensureSemantics();
+      final h = Harness(state(Status.connected));
+      await h.pump(t);
+      expectNeither();
+      for (final (shown, text, other) in [
+        (unsaved, notSavedText, cantLoadText),
+        (cantLoad, cantLoadText, notSavedText),
+      ]) {
+        await h.notify(t, shown);
+        expect(find.text(text), findsOneWidget);
+        expect(find.bySemanticsLabel(text), findsOneWidget);
+        expect(find.text(other), findsNothing);
+        final ink = t.widget<Text>(find.text(text)).style!.color!;
+        final paper = t.widget<ColoredBox>(box(text)).color;
+        expect((ink, paper), (statusForeground, statusBackground));
+        expect(
+          (paper.computeLuminance() + 0.05) / (ink.computeLuminance() + 0.05),
+          greaterThanOrEqualTo(4.5),
+        );
+        expect(
+          t.getTopLeft(find.text(text)) - t.getTopLeft(box(text)),
+          const Offset(8, 8),
+        );
+        await h.notify(t, quiet);
+        expectNeither();
+      }
+      semantics.dispose();
+    });
+
+    for (final width in [800.0, 320.0]) {
+      testWidgets('only those that apply, stacked 8 px apart below the '
+          'toolbar, the stroke-limit notice first, each readable, in a window '
+          '${width.toInt()} px wide (FR-28)', (t) async {
+        t.view.devicePixelRatio = 1;
+        t.view.physicalSize = Size(width, 600);
+        addTearDown(t.view.reset);
+        final semantics = t.ensureSemantics();
+        final h = Harness(state(Status.connected));
+        await h.pump(t);
+        final o = t.getTopLeft(board);
+        for (final limit in [false, true]) {
+          for (final n in [quiet, unsaved, cantLoad, both]) {
+            await h.draw(t, boardOf(const [], notice: limit));
+            await h.notify(t, n);
+            final texts = [
+              if (limit) strokeLimitNotice,
+              if (n.unsaved) notSavedText,
+              if (n.cantLoad) cantLoadText,
+            ];
+            var top = o + const Offset(8, 56);
+            for (final text in [
+              strokeLimitNotice,
+              notSavedText,
+              cantLoadText,
+            ]) {
+              if (!texts.contains(text)) {
+                expect(find.text(text), findsNothing, reason: '$limit $n');
+                continue;
+              }
+              final r = t.getRect(box(text));
+              expect(r.topLeft, top, reason: '$text, $limit $n');
+              expect(r.right, lessThanOrEqualTo(width - 8));
+              expect(r.contains(t.getRect(find.text(text)).topLeft), isTrue);
+              expect(r.bottom, t.getRect(find.text(text)).bottom + 8);
+              expect(find.bySemanticsLabel(text), findsOneWidget);
+              top = r.bottomLeft + const Offset(0, 8);
+            }
+          }
+        }
+        semantics.dispose();
+      });
+    }
+
+    for (final text in [notSavedText, cantLoadText]) {
+      testWidgets('drawing: a press on "${text.substring(0, 21)}…" starts '
+          'nothing, a move onto it ends the stroke, and the cursor is still '
+          'reported there (FR-28)', (t) async {
+        final h = Harness(
+          state(Status.connected),
+          boardOf(const [], notice: true),
+          both,
+        );
+        await h.pump(t);
+        final o = t.getTopLeft(board);
+        // Near each corner of the box, so all of it counts.
+        final r = t.getRect(box(text)).deflate(2);
+        final mouse = await t.createGesture(kind: PointerDeviceKind.mouse);
+        await mouse.addPointer(location: o + const Offset(300, 400));
+        for (final at in [r.center, r.topLeft, r.bottomRight]) {
+          h.drawn.clear();
+          h.reported.clear();
+          await mouse.moveTo(at);
+          await mouse.down(at);
+          await mouse.up();
+          expect(h.drawn.where((d) => d.$2 != null), isEmpty, reason: '$at');
+          expect(h.drawn.where((d) => d.$1 == 'down'), isEmpty);
+          expect(h.reported, [at - o]);
+
+          h.drawn.clear();
+          h.reported.clear();
+          await mouse.moveTo(o + const Offset(300, 400));
+          await mouse.down(o + const Offset(300, 400));
+          await mouse.moveTo(at);
+          await mouse.up();
+          expect(h.drawn.where((d) => d.$1 != 'up' || d.$2 != null), [
+            ('down', const Offset(300, 400)),
+            ('move', null),
+          ]);
+          expect(h.reported, [const Offset(300, 400), at - o]);
+        }
+        // Once it has gone, the same place is the board again.
+        await h.notify(t, quiet);
+        h.drawn.clear();
+        await mouse.moveTo(r.center);
+        await mouse.down(r.center);
+        await mouse.up();
+        expect(h.drawn, contains(('down', r.center - o)));
+        await mouse.removePointer();
+      });
+
+      for (final tool in [Tool.erase, Tool.strokeErase]) {
+        testWidgets('${tool.name}: a press on "${text.substring(0, 21)}…" '
+            'starts an erase, and an erase goes on across it (FR-28)', (
+          t,
+        ) async {
+          final h = Harness(
+            state(Status.connected),
+            boardOf(const [], notice: true, tool: tool),
+            both,
+          );
+          await h.pump(t);
+          final o = t.getTopLeft(board);
+          final at = t.getCenter(box(text));
+          final mouse = await t.createGesture(kind: PointerDeviceKind.mouse);
+          await mouse.addPointer(location: at);
+          await mouse.down(at);
+          await mouse.up();
+          expect(h.drawn, [('down', at - o), ('up', at - o)]);
+
+          h.drawn.clear();
+          h.reported.clear();
+          const from = Offset(300, 400), to = Offset(320, 400);
+          await mouse.moveTo(o + from);
+          await mouse.down(o + from);
+          await mouse.moveTo(at);
+          await mouse.moveTo(o + to);
+          await mouse.up();
+          expect(h.drawn.skipWhile((d) => d.$1 != 'down'), [
+            ('down', from),
+            ('move', at - o),
+            ('move', to),
+            ('up', to),
+          ]);
+          expect(h.reported, [from, at - o, to]);
+          await mouse.removePointer();
+        });
+      }
+    }
+
+    testWidgets('each is announced once when it appears, not while it stays '
+        'nor when it goes, again when it reappears; focus does not move '
+        '(NFR-4)', (t) async {
+      final h = Harness(state(Status.connected));
+      await h.pump(t);
+      await key(t, LogicalKeyboardKey.tab);
+      final focus = FocusManager.instance.primaryFocus;
+      announced(t);
+
+      await h.notify(t, unsaved);
+      expect(announced(t), [notSavedText]);
+      await h.notify(t, both);
+      expect(announced(t), [cantLoadText]);
+      // While they stay: the board, the cursors and the status change.
+      await h.draw(t, boardOf(const [], color: 3));
+      await h.set(t, state(Status.connected, {1: const Offset(1, 2)}));
+      expect(announced(t), isEmpty);
+      await h.set(t, state(Status.reconnecting));
+      expect(announced(t), [statusText(Status.reconnecting)]);
+      // The stroke-limit notice appearing and going repeats neither.
+      await h.draw(t, boardOf(const [], notice: true));
+      expect(announced(t), [strokeLimitNotice]);
+      await h.draw(t, boardOf(const []));
+      expect(announced(t), isEmpty);
+      await h.notify(t, cantLoad);
+      expect(announced(t), isEmpty);
+      await h.notify(t, quiet);
+      expect(announced(t), isEmpty);
+      await h.notify(t, both);
+      expect(announced(t), [notSavedText, cantLoadText]);
+      expect(FocusManager.instance.primaryFocus, focus);
+    });
+
+    testWidgets('already there when the screen is built: each announced once '
+        '(NFR-4)', (t) async {
+      final h = Harness(
+        state(Status.connected),
+        boardOf(const [], notice: true),
+        both,
+      );
+      await h.pump(t);
+      expect(announced(t), [
+        'Connected',
+        strokeLimitNotice,
+        notSavedText,
+        cantLoadText,
+      ]);
+      await h.draw(t, boardOf(const [], notice: true, color: 3));
+      expect(announced(t), isEmpty);
+    });
+
+    testWidgets('the can\'t-load message with Connecting…: both readable, no '
+        'controls, a press draws and erases nothing, kept and announced once '
+        'through refused attempts, gone at the admission (FR-21, FR-27)', (
+      t,
+    ) async {
+      final semantics = t.ensureSemantics();
+      final r = Room();
+      await r.pump(t);
+      announced(t);
+      r.act((h) => h.receive(fake.unreadable));
+      await t.pump();
+      expect(announced(t), [cantLoadText]);
+      Future<void> expectWaiting() async {
+        expect(find.text('Connecting…'), findsOneWidget);
+        expect(find.text(cantLoadText), findsOneWidget);
+        for (final n in erasingNames) {
+          expect(control(n), findsNothing, reason: n);
+        }
+        final o = t.getTopLeft(board);
+        final g = await t.startGesture(o + const Offset(300, 300));
+        await g.moveTo(o + const Offset(340, 300));
+        await g.up();
+        await t.pump();
+        expect(r.h.board.strokes, isEmpty);
+        expect(r.h.sent, isEmpty);
+      }
+
+      await expectWaiting();
+      r.act((h) => h.elapseMs(1000)); // the next attempt is being made
+      await t.pump();
+      await expectWaiting();
+      r.act((h) => h.receive(fake.unreadable)); // refused again
+      await t.pump();
+      await expectWaiting();
+      expect(announced(t), isEmpty);
+
+      r.act((h) {
+        h.elapseMs(1000);
+        h.receive(fake.welcomeSaved(1, 1));
+      });
+      await t.pump();
+      expectNeither();
+      expect(control('red'), findsOneWidget);
+      expect(announced(t), ['Connected']);
+      semantics.dispose();
+    });
+
+    testWidgets('both with Reconnecting…: the board and the controls stay and '
+        'drawing goes on; at the admission only what still holds stays '
+        '(FR-19, FR-21, FR-27)', (t) async {
+      final semantics = t.ensureSemantics();
+      final r = Room();
+      await r.pump(t);
+      r.act((h) {
+        h.receive(fake.welcomeSaved(1, 1));
+        h.receive(fake.sStart(0, 4, 8, [100, 400, 300, 400]));
+        h.receive(fake.sEnd(0));
+        h.receive(fake.savingFails);
+      });
+      await t.pump();
+      expect(find.text(notSavedText), findsOneWidget);
+      expect(find.text(cantLoadText), findsNothing);
+      r.act((h) {
+        h.lose();
+        h.elapseMs(1000);
+        h.receive(fake.unreadable);
+      });
+      await t.pump();
+      expect(find.text('Reconnecting…'), findsOneWidget);
+      expect(find.text(notSavedText), findsOneWidget);
+      expect(find.text(cantLoadText), findsOneWidget);
+      for (final n in drawingNames) {
+        expect(control(n), findsOneWidget, reason: n);
+      }
+      expect((await layer(t)).at(200, 400), cursorColors[4]);
+      final o = t.getTopLeft(board);
+      final g = await t.startGesture(o + const Offset(100, 300));
+      await g.moveTo(o + const Offset(300, 300));
+      await g.up();
+      await t.pump();
+      expect(r.h.board.strokes, hasLength(2));
+      expect((await layer(t)).at(200, 300), cursorColors[2]);
+
+      r.act((h) {
+        h.elapseMs(1000);
+        h.receive(fake.welcomeSaved(1, 1, unsaved: true));
+      });
+      await t.pump();
+      expect(find.text('Connected'), findsOneWidget);
+      expect(find.text(notSavedText), findsOneWidget);
+      expect(find.text(cantLoadText), findsNothing);
+      r.act((h) => h.receive(fake.savingWorks));
+      await t.pump();
+      expectNeither();
+      semantics.dispose();
+    });
+
+    testWidgets('neither shows while saving and reading work, whatever the '
+        'status: joining, drawing, erasing, reconnecting, a room brought '
+        'back (FR-16)', (t) async {
+      for (final s in Status.values) {
+        await t.pumpWidget(const SizedBox());
+        await Harness(state(s), boardOf(const [], notice: true)).pump(t);
+        expectNeither();
+      }
+      await t.pumpWidget(const SizedBox());
+      announced(t);
+      final r = Room();
+      await r.pump(t);
+      expectNeither();
+      for (final step in <void Function(fake.Harness)>[
+        (h) => h.receive(fake.welcomeSaved(1, 1)),
+        (h) => h.receive(fake.sStart(0, 4, 8, [100, 400, 300, 400])),
+        (h) => h.receive(fake.sEnd(0)),
+        (h) => h.receive(fake.readySaved()),
+        (h) => h.client.strokeDown(const Offset(50, 300)),
+        (h) => h.client.strokeUp(const Offset(90, 300)),
+        (h) => h.receive(fake.sAccepted(1)),
+        (h) => h.client.toggleStrokeEraser(),
+        (h) => h.client.strokeDown(const Offset(200, 400)),
+        (h) => h.client.strokeUp(const Offset(200, 400)),
+        (h) => h.lose(),
+        (h) => h.elapseMs(1000),
+        (h) => h.receive(fake.welcomeSaved(1, 2)), // brought back
+        (h) => h.receive(fake.sStart(1, 2, 4, [50, 300, 90, 300])),
+        (h) => h.receive(fake.sEnd(1)),
+        (h) => h.receive(fake.readySaved(first: 0, saved: [1])),
+      ]) {
+        r.act(step);
+        await t.pump();
+        expectNeither();
+      }
+      expect(r.h.board.strokes, hasLength(1));
+      expect(announced(t), [
+        'Connecting…',
+        'Connected',
+        'Reconnecting…',
+        'Connected',
+      ]);
+    });
   });
 }
