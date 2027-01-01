@@ -179,6 +179,16 @@ export function logAnswer(log: TabLog, answer: number | null): TabLog {
 export const replayFrom = (log: TabLog, seen: number): (number | null)[] =>
   log.answers.slice(Math.max(seen, log.first) - log.first);
 
+// Spec 006 FR-22, FR-31, plan Q13: the log as if logAnswer(log, null) had run until its next start is number `seen`,
+// worked out directly, so a client's `seen` never makes it build more than MAX_ANSWERS entries (P10). The same log when
+// it already reaches `seen`. Does not change `log`.
+export function padAnswers(log: TabLog, seen: number): TabLog {
+  if (seen <= log.first + log.answers.length) return log;
+  const first = Math.max(log.first, seen - MAX_ANSWERS);
+  const answers = log.answers.slice(first - log.first);
+  return { ...log, first, answers: [...answers, ...Array<null>(seen - first - answers.length).fill(null)] };
+}
+
 // Spec 006 FR-31, for ready: under which identity each start the log holds was saved, -1 if it was not.
 export const savedAnswers = (log: TabLog): { first: number; saved: number[] } => ({
   first: log.first,

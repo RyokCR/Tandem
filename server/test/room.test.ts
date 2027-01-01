@@ -1,9 +1,9 @@
 import { env, exports } from "cloudflare:workers";
 import { abortAllDurableObjects, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
-import { encodeRuns, PING_INTERVAL_MS } from "../src/logic";
+import { encodeRuns, PING_INTERVAL_MS, type TabLog } from "../src/logic";
 import type { Message } from "../src/protocol";
-import { decodeKept } from "../src/saved";
+import { decodeKept, encodeRecord, encodeRoom, encodeStroke, encodeVisit } from "../src/saved";
 
 const newId = () => crypto.randomUUID().replaceAll("-", "").slice(0, 22);
 const stubFor = (id: string) => env.ROOMS.get(env.ROOMS.idFromName(id));
@@ -18,7 +18,8 @@ const withV = (query: string, v = VERSION) => (query === "" ? `?v=${v}` : `${que
 
 // A test-side WebSocket that records every message it receives. `query`: spec 004's join query,
 // to which v is added. `raw`: every message as received; `received`: the same with the welcome's
-// version (spec 005, checked in "Versions") left out, so spec 001-004 assertions stay as they were.
+// version (spec 005, checked in "Versions") and wake (spec 006, checked there and in "A returning
+// tab") left out, so spec 001-004 assertions stay as they were.
 async function connect(roomId: string, query = "", v = VERSION) {
   const res = await exports.default.fetch(`http://example.com/ws/${roomId}${withV(query, v)}`, {
     headers: { Upgrade: "websocket" },
@@ -34,7 +35,7 @@ async function connect(roomId: string, query = "", v = VERSION) {
     const m: Message = JSON.parse(e.data as string);
     raw.push(m);
     if (m.type === "welcome") {
-      const { version: _, ...rest } = m;
+      const { version: _, wake: __, ...rest } = m;
       received.push(rest);
     } else received.push(m);
     wake();
@@ -54,6 +55,7 @@ async function connect(roomId: string, query = "", v = VERSION) {
     // Resolves once `n` messages have been received (in total).
     count: (n: number) => until(() => received.length >= n).then(() => received),
     closed: () => until(() => isClosed),
+    until,
     get isClosed() {
       return isClosed;
     },
@@ -450,7 +452,7 @@ describe("Strokes when a drawer is removed and when the room ends (spec 002 FR-2
     ]);
   });
 
-  it("after everyone leaves, a rejoin gets only welcome: no strokes", async () => {
+  it("after everyone leaves, a rejoin gets the finished strokes, the one its drawer left in progress included (spec 006 FR-1, FR-2)", async () => {
     const id = newId();
     const a = await join(id);
     const b = await join(id);
@@ -466,8 +468,15 @@ describe("Strokes when a drawer is removed and when the room ends (spec 002 FR-2
     );
 
     const d = await join(id);
+    await d.count(5);
     await sleep(100);
-    expect(d.received).toEqual([{ type: "welcome", color: 0 }]);
+    expect(d.received).toEqual([
+      { type: "welcome", color: 0 },
+      { type: "start", stroke: 0, color: 0, width: 4, points: [1, 1] },
+      { type: "end", stroke: 0 },
+      { type: "start", stroke: 1, color: 0, width: 4, points: [2, 2] },
+      { type: "end", stroke: 1 },
+    ]);
   });
 });
 
@@ -830,7 +839,7 @@ describe("Untrusted and flooding erase messages (spec 003 FR-20, FR-21, FR-22)",
 });
 
 describe("Stroke identities when the room ends (spec 003 FR-29)", () => {
-  it("after everyone leaves, identities start at 0 again", async () => {
+  it("after everyone leaves, a new stroke gets an identity above every earlier one, and the earlier strokes are on the board (spec 006 FR-1, FR-24)", async () => {
     const id = newId();
     const a = await join(id);
     a.send(start(1, 1));
@@ -843,10 +852,9 @@ describe("Stroke identities when the room ends (spec 003 FR-29)", () => {
     await vi.waitFor(() => runInDurableObject(stubFor(id), (room) => expect(room.participants.size).toBe(0)));
     const d = await join(id);
     d.send(start(3, 3));
-    expect(await d.count(2)).toEqual([
-      { type: "welcome", color: 0 },
-      { type: "accepted", stroke: 0 },
-    ]);
+    const got = await d.count(4);
+    expect(got).toEqual([{ type: "welcome", color: 0 }, ...finished(1, 2), { type: "accepted", stroke: got[3].stroke }]);
+    expect(got[3].stroke).toBeGreaterThan(1);
   });
 });
 
@@ -957,7 +965,7 @@ describe("Keyed joins (spec 004 FR-17, FR-22; plan D1, D3, D5)", () => {
     }
   });
 
-  it("a lone tab's readmission keeps the board and the room life; after everyone leaves a new life starts, identities from 0, nothing replayed", async () => {
+  it("a lone tab's readmission keeps the board and the room life; after everyone leaves they are the same too, the missed answers are replayed and a new stroke gets an identity never given before (spec 006 FR-1, FR-8, FR-24)", async () => {
     const id = newId();
     const k = newId();
     const a0 = await join(id, as(k, 0));
@@ -971,12 +979,17 @@ describe("Keyed joins (spec 004 FR-17, FR-22; plan D1, D3, D5)", () => {
 
     a1.ws.close(1000);
     await vi.waitFor(() => runInDurableObject(stubFor(id), (room) => expect(room.participants.size).toBe(0)));
-    const a2 = await join(id, as(k, 2, 0)); // seen 0: an old log would replay accepted(0)
+    const a2 = await join(id, as(k, 2, 0)); // seen 0: accepted(0) is replayed
     a2.send(start(2, 2));
-    const got = await a2.count(3);
-    expect(got).toEqual([{ type: "welcome", color: 0, life: got[0].life }, READY, { type: "accepted", stroke: 0 }]);
-    expect(Number.isSafeInteger(got[0].life)).toBe(true);
-    expect(got[0].life).not.toBe(life);
+    const got = await a2.count(6);
+    expect(got).toEqual([
+      { type: "welcome", color: 0, life },
+      { type: "accepted", stroke: 0 },
+      ...finished(0, 1),
+      READY,
+      { type: "accepted", stroke: got[5].stroke },
+    ]);
+    expect(got[5].stroke).toBeGreaterThan(0);
   });
 
   it("replays the answers to the tab's starts from seen, right after welcome and before the board (FR-13)", async () => {
@@ -1131,7 +1144,8 @@ describe("Versions (spec 005 FR-32, FR-36; plan D7)", () => {
     const a = await join(id);
     const b = await join(id, as(newId(), 0));
     expect(a.raw[0]).toEqual({ type: "welcome", color: 0, version: VERSION });
-    expect(b.raw[0]).toEqual({ type: "welcome", color: 1, life: welcomeOf(b).life, version: VERSION });
+    expect(b.raw[0]).toEqual({ type: "welcome", color: 1, life: welcomeOf(b).life, wake: b.raw[0].wake, version: VERSION });
+    expect(Number.isSafeInteger(b.raw[0].wake) && b.raw[0].wake! > 0).toBe(true); // spec 006 FR-31; 0 means none
   });
 
   it("another version gets outdated with the server's version, then the socket is closed; the room never sees it", async () => {
@@ -1774,5 +1788,616 @@ describe("A save that fails (spec 006 FR-15, FR-22; plan Storage, D5)", () => {
     expect(await waiting()).toEqual([]);
     expect(strokesOf(await keptOf(id))).toEqual(["s101"]);
     await runInDurableObject(stubFor(id), (room) => expect([...room.stored]).toEqual(["s101"]));
+  });
+});
+
+// Spec 006 (T8): the board read back at a join.
+const NEXT = "next"; // a version after VERSION
+const leave = async (id: string, ...cs: Client[]) => {
+  for (const c of cs) c.ws.close(1000);
+  await inRoom(id, 0);
+};
+// Runs `f` with the server at version `v`, for the entry and the room.
+async function atVersion(v: string, f: () => Promise<void>) {
+  const vars = env as { VERSION: string };
+  const before = vars.VERSION;
+  vars.VERSION = v;
+  try {
+    await f();
+  } finally {
+    vars.VERSION = before;
+  }
+}
+// How a room's memory goes, and the version of the joins after it.
+const ENDS: [string, string, (id: string, ...cs: Client[]) => Promise<void>][] = [
+  ["everyone leaves", VERSION, leave],
+  ["a restart", VERSION, () => abortAllDurableObjects()],
+  ["a restart as a new version", NEXT, () => abortAllDurableObjects()],
+];
+const SAME_VERSION = ENDS.slice(0, 2);
+// The keyed query of a tab whose last full connection had this wake.
+const asOf = (tab: string, conn: number, seen: number, wake: number) => `${as(tab, conn, seen)}&wake=${wake}`;
+const EARLIER = 1; // a wake no reading gave: an earlier one
+
+// A keyed join (a new tab's by default) up to its ready: its welcome, the replayed answers, the board and ready.
+async function rejoin(id: string, query = newTab().query, v = VERSION) {
+  const c = await connect(id, query, v);
+  await c.until(() => c.raw.some((m) => m.type === "ready"));
+  const at = c.raw.findIndex((m) => m.type === "ready");
+  const between = c.raw.slice(1, at);
+  const isAnswer = (m: Message) => m.type === "accepted" || m.type === "refused";
+  return Object.assign(c, {
+    life: c.raw[0].life!,
+    wake: c.raw[0].wake!,
+    replay: between.filter(isAnswer),
+    board: between.filter((m) => !isAnswer(m)),
+    ready: c.raw[at],
+  });
+}
+// Starts a stroke and gives its identity; finishes it unless told not to, and then waits until the room has handled it.
+async function draw(id: string, c: Client, x: number, end = true): Promise<number> {
+  const answers = () => c.received.filter((m) => m.type === "accepted");
+  const before = answers().length;
+  c.send(start(x, x));
+  if (end) c.send(END);
+  await c.until(() => answers().length > before);
+  const n = answers().at(-1)!.stroke!;
+  if (end) await vi.waitFor(() => runInDurableObject(stubFor(id), (room) => expect(room.strokes.get(n)?.json).toEqual(expect.any(String))));
+  return n;
+}
+// Once everything `c` has sent is handled: its cursor, sent after it, has reached `other`.
+const handled = async (c: Client, other: Client) => {
+  const x = 50_000 + other.received.length;
+  c.send({ type: "cursor", x, y: 1 });
+  await other.until(() => other.received.some((m) => m.type === "cursor" && m.x === x));
+};
+const keptStroke = (stroke: number, x = 0) => encodeStroke({ json: JSON.stringify(finished(stroke, x)[0]), length: 0, runs: [] });
+const keptRecord = (o: Partial<TabLog>) =>
+  encodeRecord({ first: 0, answers: [], cut: null, left: null, restart: false, ...o }, () => true);
+// Puts a board in storage before anybody joins.
+const keep = (id: string, rows: Record<string, string>, version = VERSION) =>
+  runInDurableObject(stubFor(id), (_, s) => {
+    for (const [k, v] of Object.entries({ room: encodeRoom(7, version), visit: encodeVisit(true, Date.now()), ...rows })) s.storage.kv.put(k, v);
+  });
+
+describe("The board read back (spec 006 FR-1, FR-3 to FR-6, FR-9, FR-14)", () => {
+  const HALF = runs(0, 500);
+  const boards: [string, unknown[] | null, Message[]][] = [
+    ["a stroke's end", null, [...[lineStroke(0), { type: "end", stroke: 0 }, cut([0], [HALF])], ...[lineStroke(1), { type: "end", stroke: 1 }]] as Message[]],
+    ["a partial removal", [cut([1], ["0:g"])], [lineStroke(0), { type: "end", stroke: 0 }, cut([0], [HALF]), lineStroke(1), { type: "end", stroke: 1 }, cut([1], ["0:g"])] as Message[]],
+    ["a whole removal", [erase(0)], [lineStroke(1), { type: "end", stroke: 1 }] as Message[]],
+  ];
+  for (const [end, v, stop] of ENDS) {
+    it.each(boards)(`after ${end} right after %s: the same board, twice over`, async (_, removals, board) => {
+      const id = newId();
+      const a = await join(id);
+      const b = await join(id);
+      await drawLine(a, [b], 0);
+      b.send(cut([0], [HALF]));
+      await drawLine(a, [b], 1);
+      for (const r of removals ?? []) {
+        b.send(r);
+        await vi.waitFor(() => expect(a.received.at(-1)).toEqual(r));
+      }
+      await stop(id, a, b);
+      await atVersion(v, async () => {
+        const c = await rejoin(id, newTab().query, v);
+        expect(c.board).toEqual(board);
+        await stop(id, c);
+        expect((await rejoin(id, newTab().query, v)).board).toEqual(board);
+      });
+    });
+  }
+
+  it("brings the strokes back in their stacking order, and stacks new ones above (FR-5)", async () => {
+    const id = newId();
+    const big = Date.now() * 1000 - 5;
+    const ids = [2, 10, 9, 100, big, 3]; // storage lists its keys as text
+    await keep(id, Object.fromEntries(ids.map((n) => [`s${n}`, keptStroke(n, n % 50)])));
+    const a = await rejoin(id);
+    const sorted = [2, 3, 9, 10, 100, big];
+    expect(a.board).toEqual(sorted.flatMap((n) => finished(n, n % 50)));
+    const n = await draw(id, a, 7);
+    expect(n).toBeGreaterThan(big);
+    const b = await rejoin(id);
+    expect(b.board).toEqual([...sorted.flatMap((m) => finished(m, m % 50)), ...finished(n, 7)]);
+    await leave(id, a, b);
+    expect((await rejoin(id)).board).toEqual(b.board);
+  });
+
+  it("a saved board of 500 strokes is a full room: the next start is refused until a stroke is erased (FR-6)", async () => {
+    const id = newId();
+    await keep(id, Object.fromEntries(Array.from({ length: 500 }, (_, n) => [`s${n}`, keptStroke(n)])));
+    const a = await rejoin(id);
+    expect(a.board.filter((m) => m.type === "start").map((m) => m.stroke)).toEqual(Array.from({ length: 500 }, (_, n) => n));
+    a.send(start(1, 1));
+    await vi.waitFor(() => expect(a.received.at(-1)).toEqual({ type: "refused" }));
+    a.send(erase(123));
+    await draw(id, a, 1);
+    a.send(start(1, 1));
+    await vi.waitFor(() => expect(a.received.at(-1)).toEqual({ type: "refused" }));
+  });
+
+  it("a stroke read back can be cut and erased, each kept as before; only what changed is written", async () => {
+    const id = newId();
+    const a = await join(id);
+    const b = await join(id);
+    await drawLine(a, [b], 0);
+    await drawLine(a, [b], 1);
+    await abortAllDurableObjects();
+    const c = await rejoin(id);
+    const d = await join(id);
+    const saves: string[][] = [];
+    await runInDurableObject(stubFor(id), (room) => {
+      const real = room.commit.bind(room);
+      room.commit = (rows) => {
+        saves.push([...rows.keys()]);
+        real(rows);
+      };
+    });
+    d.send(cut([0], ["0:g"]));
+    d.send(erase(1));
+    await vi.waitFor(() => expect(c.received.at(-1)).toEqual(erase(1)));
+    expect(saves).toEqual([["s0"], ["s1"]]);
+    await abortAllDurableObjects();
+    expect((await rejoin(id)).board).toEqual([lineStroke(0), { type: "end", stroke: 0 }, cut([0], ["0:g"])]);
+  });
+
+  it("several tabs joining at once share one reading, and each gets the whole board (FR-20)", async () => {
+    const id = newId();
+    await keep(id, { s0: keptStroke(0, 1), s1: keptStroke(1, 2) });
+    let readings = 0;
+    await runInDurableObject(stubFor(id), (room) => {
+      const real = room.readAll.bind(room);
+      room.readAll = () => {
+        readings++;
+        return real();
+      };
+    });
+    const all = await Promise.all([rejoin(id), rejoin(id), rejoin(id)]);
+    for (const c of all) expect(c.board).toEqual([...finished(0, 1), ...finished(1, 2)]);
+    expect(readings).toBe(1);
+    expect(new Set(all.map((c) => c.wake)).size).toBe(1);
+  });
+
+  it("a deploy: everything saved before it is there, and nothing of the stroke in progress (FR-9, FR-14; G2)", async () => {
+    const id = newId();
+    const a = await rejoin(id);
+    const b = await rejoin(id);
+    await drawLine(a, [b], 0);
+    await drawLine(a, [b], 1);
+    b.send(cut([0], ["0:g"]));
+    a.send(start(3, 3));
+    a.send(pts(4, 4));
+    await vi.waitFor(() => expect(b.received.at(-1)).toMatchObject({ type: "points", stroke: 2 }));
+    await vi.waitFor(() => expect(a.received).toContainEqual(cut([0], ["0:g"])));
+    await abortAllDurableObjects();
+    await atVersion(NEXT, async () => {
+      const old = await connect(id, as(newId(), 1));
+      expect(await old.count(1)).toEqual([{ type: "outdated", version: NEXT }]);
+      const c = await rejoin(id, newTab().query, NEXT);
+      expect(c.board).toEqual([lineStroke(0), { type: "end", stroke: 0 }, cut([0], ["0:g"]), lineStroke(1), { type: "end", stroke: 1 }]);
+    });
+  });
+
+  it("a new version starts a new room life with the same strokes: the old records are ignored, then deleted, and any tab can erase (FR-9)", async () => {
+    const id = newId();
+    const k = newId();
+    const a = await rejoin(id, as(k, 0));
+    await draw(id, a, 1);
+    await draw(id, a, 2);
+    await abortAllDurableObjects();
+    await atVersion(NEXT, async () => {
+      // No tab crosses a deploy; this one only shows that nothing of the old room life's record is used.
+      const b = await rejoin(id, asOf(k, 1, 0, a.wake), NEXT);
+      expect([b.replay, b.ready]).toEqual([[], READY]);
+      expect(b.board).toEqual([...finished(0, 1), ...finished(1, 2)]);
+      b.ws.close(1000);
+      const kc = newTab();
+      const c = await rejoin(id, kc.query, NEXT);
+      c.send(erase(0));
+      const n = await draw(id, c, 3);
+      expect(n).toBeGreaterThan(1);
+      await holds(id, 1, n);
+      const rows = await keptOf(id);
+      expect(JSON.parse(rows.room).version).toBe(NEXT);
+      expect(Object.keys(rows).filter((key) => key[0] === "t")).toEqual([kc.key]);
+      // The next reading finds the new room life, with its own record.
+      await abortAllDurableObjects();
+      const d = await rejoin(id, asOf(kc.key.slice(1), 1, 1, c.wake), NEXT);
+      expect(d.ready).toEqual({ type: "ready", first: 0, saved: [n] });
+      expect(d.life).toBe(c.life);
+    });
+  });
+});
+
+describe("What can't be read never opens as an empty board (spec 006 FR-20, FR-29)", () => {
+  // Not how the join fails, only that it does: no welcome, nobody in the room and nothing of it in memory.
+  async function notAdmitted(id: string) {
+    const c = await connect(id, newTab().query).catch(() => null);
+    await sleep(50);
+    expect(c?.received.filter((m) => m.type !== "unreadable") ?? []).toEqual([]);
+    await runInDurableObject(stubFor(id), (room) =>
+      expect([room.participants.size, room.strokes.size, room.tabs.size, room.stored.size, room.waiting.size, room.life]).toEqual([0, 0, 0, 0, 0, null]),
+    );
+  }
+  const good = { s0: keptStroke(0, 1), s1: keptStroke(1, 2), [`t${"k".repeat(22)}`]: keptRecord({ answers: [0, 1] }) };
+
+  it.each<[string, Record<string, string>]>([
+    ["a stroke", { s1: '{"l":0,"r":"","s":{}}' }],
+    ["a record", { [`t${"k".repeat(22)}`]: "{}" }],
+    ["the room", { room: "{" }],
+    ["the visit", { visit: "1" }],
+    ["a key of no known kind", { x: "1" }],
+    ["a newer format", { room: '{"format":2,"life":7,"version":"dev"}' }],
+  ])("damage in %s: nobody is admitted, nothing kept changes, and it opens whole once it can be read", async (_, damage) => {
+    const id = newId();
+    await keep(id, { ...good, ...damage });
+    const before = await keptOf(id);
+    await notAdmitted(id);
+    await notAdmitted(id);
+    expect(await keptOf(id)).toEqual(before);
+    await abortAllDurableObjects();
+    await runInDurableObject(stubFor(id), (_, s) => void s.storage.kv.delete("x"));
+    await keep(id, good);
+    expect((await rejoin(id)).board).toEqual([...finished(0, 1), ...finished(1, 2)]);
+  });
+
+  it.each([["a saved board", good, [...finished(0, 1), ...finished(1, 2)]], ["a new board", null, []]])(
+    "a failed read of %s: not admitted, nothing changed; the next attempt that can read gets all of it",
+    async (_, rows, board) => {
+      const id = newId();
+      if (rows !== null) await keep(id, rows);
+      const before = await keptOf(id);
+      await runInDurableObject(stubFor(id), (room) => {
+        room.readAll = () => {
+          throw new Error("made to fail");
+        };
+      });
+      await notAdmitted(id);
+      await notAdmitted(id);
+      expect(await keptOf(id)).toEqual(before);
+      await runInDurableObject(stubFor(id), (room) => void Reflect.deleteProperty(room, "readAll"));
+      const c = await rejoin(id);
+      expect([c.board, c.ready]).toEqual([board, READY]);
+    },
+  );
+});
+
+describe("Strokes in progress and identities when the board is read back (spec 006 FR-2, FR-7, FR-24; G3)", () => {
+  it("the stroke the last participant left in progress is on the board; one a restart cut off is not", async () => {
+    const id = newId();
+    const a = await join(id);
+    await draw(id, a, 1, false);
+    await leave(id, a);
+    const b = await rejoin(id);
+    expect(b.board).toEqual(finished(0, 1));
+    await draw(id, b, 2, false);
+    await abortAllDurableObjects();
+    expect((await rejoin(id)).board).toEqual(finished(0, 1));
+  });
+
+  it("identities lost at restarts are never given again, and an old removal of one erases nothing", async () => {
+    const id = newId();
+    const given: number[] = [];
+    const a = await join(id);
+    given.push(await draw(id, a, 1));
+    for (let i = 0; i < 4; i++) {
+      const c = await join(id);
+      given.push(await draw(id, c, 2, false)); // never finished
+      await abortAllDurableObjects();
+    }
+    const c = await rejoin(id);
+    const d = await join(id);
+    for (let i = 0; i < 3; i++) given.push(await draw(id, c, 3));
+    expect(new Set(given).size).toBe(given.length);
+    expect(given).toEqual([...given].sort((x, y) => x - y));
+    c.send(erase(...given.slice(1, 5)));
+    await handled(c, d);
+    expect(d.received.filter((m) => m.type === "erase")).toEqual([]);
+    await holds(id, 0, ...given.slice(5));
+  });
+
+  it("new identities start above every one kept, the records' answers and cuts included, also if the clock went back", async () => {
+    const ahead = (Date.now() + 86_400_000) * 1000; // kept under a clock a day ahead of this one
+    const k = `t${newId()}`;
+    for (const rows of [
+      { [`s${ahead}`]: keptStroke(ahead) },
+      { s0: keptStroke(0), [k]: keptRecord({ answers: [ahead, 0] }) },
+      { s0: keptStroke(0), [k]: keptRecord({ cut: { stroke: ahead, count: 1 } }) },
+    ]) {
+      for (const v of [VERSION, NEXT]) {
+        const id = newId();
+        await keep(id, rows);
+        await atVersion(v, async () => {
+          expect(await draw(id, await rejoin(id, newTab().query, v), 1)).toBe(ahead + 1);
+        });
+      }
+    }
+  });
+
+  it("with the real clock moved back between two restarts, an erased stroke's identity is not given again", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const id = newId();
+      const a = await rejoin(id);
+      await draw(id, a, 1);
+      await abortAllDurableObjects();
+      const b = await rejoin(id);
+      const erased = await draw(id, b, 2);
+      b.send(erase(erased));
+      await holds(id, 0);
+      await abortAllDurableObjects();
+      vi.setSystemTime(Date.now() - 3_600_000);
+      expect(await draw(id, await rejoin(id), 3)).toBeGreaterThan(erased);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("A returning tab (spec 006 FR-8, FR-22, FR-31; G4, Gap 1)", () => {
+  it("wake is the same for every keyed join while the room is in memory, and new at each reading and each start", async () => {
+    const id = newId();
+    const wakes: number[] = [];
+    for (const stop of [leave, leave, () => abortAllDurableObjects()]) {
+      const a = await rejoin(id);
+      const b = await rejoin(id);
+      expect(b.wake).toBe(a.wake);
+      wakes.push(a.wake);
+      if (wakes.length === 2) await draw(id, a, 1); // from here on there is a board to read
+      await stop(id, a, b);
+    }
+    wakes.push((await rejoin(id)).wake);
+    expect(new Set(wakes).size).toBe(4);
+    expect(wakes.every((w) => Number.isSafeInteger(w) && w > 0)).toBe(true);
+  });
+
+  for (const [end, , stop] of SAME_VERSION) {
+    // Starts 0 and 1 of tab k saved (3 others' strokes before, between and after), its board left by `stop`.
+    async function drawn() {
+      const id = newId();
+      const k = newId();
+      const o = await join(id);
+      const a = await rejoin(id, as(k, 0));
+      await draw(id, o, 1);
+      const first = await draw(id, a, 2);
+      await draw(id, o, 3);
+      const second = await draw(id, a, 4);
+      await draw(id, o, 5);
+      await handled(o, a);
+      const board = [1, 2, 3, 4, 5].flatMap((x, n) => finished(n, x));
+      expect([first, second]).toEqual([1, 3]);
+      return { id, k, a, o, board };
+    }
+
+    it.each([
+      ["behind the tab", 5, [1, 3, -1, -1, -1]],
+      ["level with it", 2, [1, 3]],
+      ["ahead of it", 0, [1, 3]],
+    ])(`after ${end}, an earlier wake gets first and saved instead of a replay; the record %s`, async (_, seen, saved) => {
+      const { id, k, a, o, board } = await drawn();
+      await stop(id, a, o);
+      const b = await rejoin(id, asOf(k, 1, seen, a.wake));
+      expect(b.life).toBe(a.life);
+      expect(b.wake).not.toBe(a.wake);
+      expect(b.replay).toEqual([]);
+      expect(b.board).toEqual(board);
+      expect(b.ready).toEqual({ type: "ready", first: 0, saved });
+      // Cut short before ready and repeated, the same answer; also when another tab did the reading.
+      const again = await rejoin(id, asOf(k, 2, seen, a.wake));
+      expect([again.replay, again.ready]).toEqual([[], b.ready]);
+      // Its next start has the number first + saved.length, never below its seen.
+      const next = saved.length;
+      expect(next).toBeGreaterThanOrEqual(seen);
+      const n = await draw(id, again, 6);
+      const m = await draw(id, again, 7);
+      const c = await rejoin(id, asOf(k, 3, next, again.wake));
+      expect([c.replay, c.ready]).toEqual([[{ type: "accepted", stroke: n }, { type: "accepted", stroke: m }], READY]);
+      const d = await rejoin(id, asOf(k, 4, next + 1, again.wake));
+      expect(d.replay).toEqual([{ type: "accepted", stroke: m }]);
+      // All of it is in the record, in those places, at the next reading.
+      await stop(id, d);
+      const e = await rejoin(id, asOf(k, 5, next + 2, d.wake));
+      expect(e.ready).toEqual({ type: "ready", first: 0, saved: [...saved, n, m] });
+    });
+
+    it(`after ${end}, a tab that only watched has no record: neither first nor saved, and its next start has the number of its seen`, async () => {
+      const { id, a, o, board } = await drawn();
+      const k = newId();
+      const w = await rejoin(id, as(k, 0, 4));
+      await stop(id, a, o, w);
+      for (const conn of [1, 2]) {
+        const b = await rejoin(id, asOf(k, conn, 4, w.wake));
+        expect([b.life, b.replay, b.board, b.ready]).toEqual([a.life, [], board, READY]);
+        if (conn === 1) continue; // cut short and repeated: again no record
+        const n = await draw(id, b, 6);
+        const c = await rejoin(id, asOf(k, 3, 4, b.wake));
+        expect([c.replay, c.ready]).toEqual([[{ type: "accepted", stroke: n }], READY]);
+      }
+    });
+
+    it(`after ${end}, ready gives the cut with first and saved; a refused start is -1`, async () => {
+      const id = newId();
+      const k = newId();
+      const o = await join(id);
+      const a = await rejoin(id, as(k, 0));
+      await draw(id, a, 1);
+      await seedStrokes(id, 499);
+      a.send(start(2, 2));
+      await vi.waitFor(() => expect(a.received.at(-1)).toEqual({ type: "refused" }));
+      await runInDurableObject(stubFor(id), (room) => {
+        for (let s = 1; s < 500; s++) room.strokes.delete(s);
+      });
+      await draw(id, a, 3, false);
+      a.send(pts(4, 4));
+      await vi.waitFor(() => expect(o.received.at(-1)).toMatchObject({ type: "points" }));
+      a.ws.close(1000);
+      await inRoom(id, 1);
+      await stop(id, o);
+      const b = await rejoin(id, asOf(k, 1, 2, a.wake));
+      expect(b.ready).toEqual({ type: "ready", stroke: 500, count: 2, first: 0, saved: [0, -1, 500] });
+    });
+
+    it(`after ${end}, a tab whose strokes were all erased is back in its room life, with an empty board and its strokes saved (FR-11; G9)`, async () => {
+      const id = newId();
+      const k = newId();
+      const a = await rejoin(id, as(k, 0));
+      const o = await join(id);
+      await draw(id, a, 1);
+      await draw(id, a, 2);
+      a.ws.close(1000);
+      await inRoom(id, 1);
+      o.send(erase(0, 1));
+      await holds(id);
+      await stop(id, o);
+      const b = await rejoin(id, asOf(k, 1, 2, a.wake));
+      expect([b.life, b.replay, b.board, b.ready]).toEqual([a.life, [], [], { type: "ready", first: 0, saved: [0, 1] }]);
+    });
+  }
+
+  it("a tab whose only stroke a restart cut off has no record (FR-31)", async () => {
+    const id = newId();
+    const k = newId();
+    const o = await join(id);
+    const a = await rejoin(id, as(k, 0));
+    await draw(id, o, 1);
+    await draw(id, a, 2, false);
+    await abortAllDurableObjects();
+    const b = await rejoin(id, asOf(k, 1, 1, a.wake));
+    expect([b.life, b.board, b.ready]).toEqual([a.life, finished(0, 1), READY]);
+  });
+
+  it("no record ends with the tab's first start answered or first removal applied, and with nothing less", async () => {
+    const id = newId();
+    const o = await join(id);
+    await draw(id, o, 1);
+    const since = async (f: (c: Client) => void) => {
+      const k = newId();
+      const a = await rejoin(id, asOf(k, 0, 3, EARLIER));
+      expect(a.ready).toEqual(READY);
+      f(a);
+      await handled(a, o);
+      const b = await rejoin(id, asOf(k, 1, 3, EARLIER));
+      b.ws.close(1000);
+      return b.ready;
+    };
+    expect(await since(() => {})).toEqual(READY);
+    expect(await since((c) => (c.send(END), c.send(pts(1, 1)), c.send(start(1, 1, 99))))).toEqual(READY); // discarded
+    expect(await since((c) => c.send(erase(77)))).toEqual(READY); // ignored: nothing applied
+    expect(await since((c) => c.send(erase(0)))).toEqual({ type: "ready", first: 3, saved: [] });
+    expect(await since((c) => (c.send(start(2, 2)), c.send(END)))).toEqual({ type: "ready", first: 3, saved: [1] });
+    await seedStrokes(id, 499);
+    expect(await since((c) => c.send(start(2, 2)))).toEqual({ type: "ready", first: 3, saved: [-1] });
+  });
+
+  it("a tab that only erased has a record after a restart", async () => {
+    const id = newId();
+    const k = newId();
+    const o = await join(id);
+    await draw(id, o, 1);
+    await draw(id, o, 2);
+    const a = await rejoin(id, as(k, 0));
+    a.send(erase(0));
+    await holds(id, 1);
+    await abortAllDurableObjects();
+    expect((await rejoin(id, asOf(k, 1, 0, a.wake))).ready).toEqual({ type: "ready", first: 0, saved: [] });
+  });
+
+  it("a tab whose record was dropped has no record; the others keep theirs", async () => {
+    const id = newId();
+    const gone = Array.from({ length: 101 }, (_, i) => String(i).padStart(22, "0")); // in the order they left
+    await keep(id, Object.fromEntries(gone.map((t, i) => [`t${t}`, keptRecord({ answers: [i], left: 1000 + i })])));
+    await rejoin(id); // the 101st record of a tab that left is one too many
+    expect((await rejoin(id, asOf(gone[1], 1, 1, EARLIER))).ready).toEqual({ type: "ready", first: 0, saved: [1] });
+    expect((await rejoin(id, asOf(gone[0], 1, 1, EARLIER))).ready).toEqual(READY);
+  });
+
+  it("when nothing could be saved, everyone leaving ends the room life, and its records in memory too", async () => {
+    const id = newId();
+    const k = newId();
+    const a = await rejoin(id, as(k, 0));
+    await failSaves(id);
+    await draw(id, a, 1);
+    await leave(id, a);
+    const again = await rejoin(id, asOf(k, 1, 1, a.wake));
+    expect(again.life).not.toBe(a.life);
+    expect([again.board, again.ready]).toEqual([[], READY]);
+  });
+
+  it("a tab with no wake, and one with the current wake, are replayed their answers as before, and get no first or saved", async () => {
+    const id = newId();
+    const k = newId();
+    const a = await rejoin(id, as(k, 0));
+    await draw(id, a, 1);
+    await draw(id, a, 2);
+    await abortAllDurableObjects();
+    const b = await rejoin(id, as(k, 1, 1));
+    expect([b.replay, b.ready]).toEqual([[{ type: "accepted", stroke: 1 }], READY]);
+    const c = await rejoin(id, asOf(k, 2, 0, b.wake));
+    expect([c.replay, c.ready]).toEqual([[{ type: "accepted", stroke: 0 }, { type: "accepted", stroke: 1 }], READY]);
+  });
+
+  it("no message is added while people draw and erase in a room brought back (FR-31)", async () => {
+    const id = newId();
+    const a = await rejoin(id);
+    await draw(id, a, 1);
+    await abortAllDurableObjects();
+    const b = await rejoin(id);
+    const c = await rejoin(id);
+    const [nb, nc] = [b.raw.length, c.raw.length];
+    const n = await draw(id, b, 2);
+    b.send(erase(0));
+    await handled(b, c);
+    expect(b.raw.slice(nb)).toEqual([{ type: "accepted", stroke: n }]);
+    expect(c.raw.slice(nc).map((m) => m.type)).toEqual(["start", "end", "erase", "cursor"]);
+  });
+
+  it("a stroke applied and erased while saving failed, then a save that worked: after a restart it counts as saved (Review 2)", async () => {
+    const id = newId();
+    const k = newId();
+    const a = await rejoin(id, as(k, 0));
+    const o = await join(id);
+    await failSaves(id);
+    await draw(id, a, 1);
+    o.send(erase(0));
+    await holds(id);
+    await mendSaves(id);
+    await draw(id, o, 2);
+    await holds(id, 1);
+    await abortAllDurableObjects();
+    expect((await rejoin(id, asOf(k, 1, 1, a.wake))).ready).toEqual({ type: "ready", first: 0, saved: [0] });
+  });
+
+  it("the same with a restart before such a save: it counts as not saved (Review 2)", async () => {
+    const id = newId();
+    const k = newId();
+    const a = await rejoin(id, as(k, 0));
+    const o = await join(id);
+    await draw(id, a, 1);
+    await holds(id, 0);
+    await failSaves(id);
+    await draw(id, a, 2);
+    await holds(id, 0, 1);
+    o.send(erase(1));
+    await holds(id, 0);
+    await abortAllDurableObjects();
+    const b = await rejoin(id, asOf(k, 1, 2, a.wake));
+    expect([b.board, b.ready]).toEqual([finished(0, 1), { type: "ready", first: 0, saved: [0, -1] }]);
+  });
+
+  it("a seen of 2^53 - 1 is answered at once with at most 1000 entries, and the room goes on (plan Q13; P10)", async () => {
+    const id = newId();
+    const k = newId();
+    const o = await rejoin(id);
+    const a = await rejoin(id, as(k, 0));
+    await draw(id, a, 1);
+    const b = await rejoin(id, asOf(k, 1, MAX_ID, EARLIER));
+    expect(b.ready).toEqual({ type: "ready", first: MAX_ID - 1000, saved: Array(1000).fill(-1) });
+    const n = await draw(id, o, 2);
+    await vi.waitFor(() => expect(b.received.at(-1)).toEqual({ type: "end", stroke: n }));
+    await draw(id, b, 3);
+    await leave(id, o, b);
+    expect((await rejoin(id)).board.filter((m) => m.type === "start")).toHaveLength(3); // what it left can be read
   });
 });

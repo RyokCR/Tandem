@@ -14,6 +14,7 @@ import {
   logAnswer,
   MAX_ANSWERS,
   MAX_DEPARTED_TABS,
+  padAnswers,
   parseJoin,
   replayFrom,
   savedAnswers,
@@ -599,6 +600,52 @@ describe("answer log (spec 004 FR-13, FR-23; plan D4)", () => {
 
   it("savedAnswers counts from a first above 0", () => {
     expect(savedAnswers(log(3, [null, 9]))).toEqual({ first: 3, saved: [-1, 9] });
+  });
+
+  // Spec 006 plan Q13: a join fills the log up to its seen.
+  describe("padAnswers (spec 006 FR-22, FR-31, P10)", () => {
+    const full = () => log(5, Array.from({ length: 1000 }, (_, i) => (i % 7 === 0 ? null : i))); // starts 5 to 1004
+    // One at a time, as the plan defines it.
+    const oneByOne = (l: TabLog, seen: number) => {
+      while (l.first + l.answers.length < seen) l = logAnswer(l, null);
+      return l;
+    };
+
+    it("gives the same log when it already reaches seen", () => {
+      for (const l of [log(0, []), log(4, []), log(2, [7, null, 9]), full()]) {
+        const end = l.first + l.answers.length;
+        for (const seen of [0, l.first, end - 1, end]) expect(padAnswers(l, seen)).toBe(l);
+      }
+    });
+
+    it.each([1, 2, 999, 1000, 1001, 2500])("%i ahead: the same as logAnswer with null, one at a time", (ahead) => {
+      for (const l of [log(0, []), log(4, []), log(2, [7, null, 9]), full()]) {
+        const seen = l.first + l.answers.length + ahead;
+        const padded = padAnswers(l, seen);
+        expect(padded).toEqual(oneByOne(l, seen));
+        expect(padded.first + padded.answers.length).toBe(seen);
+      }
+    });
+
+    it("keeps the answers that are still among the last 1000, in their places", () => {
+      expect(padAnswers(log(2, [7, null, 9]), 7)).toEqual(log(2, [7, null, 9, null, null]));
+      const l = padAnswers(log(0, [7, null, 9]), 1002);
+      expect([l.first, l.answers.length, l.answers[0], l.answers[1]]).toEqual([2, 1000, 9, null]);
+    });
+
+    it("never builds more than 1000 entries, whatever seen is", () => {
+      for (const l of [log(0, []), log(2, [7, null, 9]), full()]) {
+        expect(padAnswers(l, 2 ** 53 - 1)).toEqual(log(2 ** 53 - 1001, Array(1000).fill(null)));
+      }
+    });
+
+    it("keeps cut, left and restart, and does not change the log given", () => {
+      const l: TabLog = { first: 3, answers: [8], cut: { stroke: 8, count: 2 }, left: 99, restart: true };
+      const before = structuredClone(l);
+      expect(padAnswers(l, 6)).toEqual({ ...before, answers: [8, null, null] });
+      expect(padAnswers(l, 5000)).toEqual({ ...before, first: 4000, answers: Array(1000).fill(null) });
+      expect(l).toEqual(before);
+    });
   });
 });
 
