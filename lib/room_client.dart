@@ -17,8 +17,15 @@ const watchdogTimeout = Duration(seconds: 25);
 
 /// Opens join attempt [conn] (0, 1, 2 … since page load) of this tab,
 /// telling the server the [seen] start answers received so far (004 plan
-/// D1, D8).
-typedef Connect = StreamChannel<dynamic> Function(int conn, int seen);
+/// D1, D8) and the [wake] of the tab's last full connection, 0 if none (006
+/// FR-31).
+typedef Connect =
+    StreamChannel<dynamic> Function(int conn, int seen, int wake);
+
+/// What a tab shows besides its status (006 plan: Interface). [unsaved]: the
+/// not-saved notice, as the server last told it (FR-19, FR-26); [cantLoad]:
+/// the can't-load message (FR-21).
+typedef Notices = ({bool unsaved, bool cantLoad});
 
 /// Thin I/O around the room connection (plan: RoomClient; 004 plan D8):
 /// makes join attempts one at a time through [Connect], keeps trying while
@@ -55,9 +62,14 @@ class RoomClient {
 
   ValueListenable<RoomState> get state => _state;
 
-  /// Own changes unsent: queued or held, while Connected or Reconnecting;
-  /// in-flight ones don't count (004 FR-20, Q29, Q31). While updated: the
-  /// own strokes a new room life would get (005 FR-33, Definitions: unsent
+  /// The not-saved notice and the can't-load message (006 FR-19, FR-21).
+  ValueListenable<Notices> get notices => _notices;
+  final _notices = ValueNotifier<Notices>((unsaved: false, cantLoad: false));
+
+  /// Own changes unsent, while Connected or Reconnecting: queued, held, or in
+  /// flight at the loss and not known applied; those in flight on the current
+  /// connection don't count (004 FR-20, Q29, Q31; 006 FR-34). While updated:
+  /// the own strokes a new room life would get (005 FR-33, Definitions: unsent
   /// changes of a tab showing the updated message). For the leave-page
   /// confirmation.
   bool get hasUnsent => _state.value.status == Status.updated
@@ -70,11 +82,18 @@ class RoomClient {
   StrokeOutbox _outbox = emptyOutbox;
   Timer? _strokeWake;
 
-  /// The tab's room life, and the one a readmission's `welcome` names; the
-  /// room's board built aside from a readmission's `welcome` to its `ready`
-  /// (null when no download is in progress; 004 D3, D7).
+  /// The tab's room life and the `wake` its room named, on its last full
+  /// connection (006 Definitions; 0: none), and those a readmission's
+  /// `welcome` names, the tab's only from its `ready`; the room's board built
+  /// aside from a readmission's `welcome` to its `ready` (null when no
+  /// download is in progress; 004 D3, D7).
   int? _life, _newLife;
+  int _lastWake = 0, _newWake = 0;
   Board? _incoming;
+
+  /// The tab showed the not-saved notice when it noticed the loss of its last
+  /// full connection (006 Definitions: notice at the loss).
+  var _noticeAtLoss = false;
 
   /// A primary press / move / release at a board position; null when the
   /// pointer is not over the board. Draws or erases by the tool while
@@ -157,7 +176,7 @@ class RoomClient {
   /// (004 Definitions: join attempt).
   void _attempt() {
     _attemptStartMs = _nowMs();
-    final ch = _channel = _connect(_conn++, _outbox.seen);
+    final ch = _channel = _connect(_conn++, _outbox.seen, _lastWake);
     _sub = ch.stream.listen(
       _onMessage,
       onError: (Object _) => _ended(),
@@ -192,6 +211,10 @@ class RoomClient {
     }
     _state.value = applyServerMessage(_state.value, m);
     if (was == Status.connected) {
+      if (m.type == MessageType.SAVING) {
+        _show(unsaved: m.unsaved ?? false); // 006 FR-19, also downloading
+        return;
+      }
       if (m.type == MessageType.ACCEPTED || m.type == MessageType.REFUSED) {
         // The answer for the oldest start awaiting one, live or replayed
         // after a readmission's welcome (003 FR-13; 004 FR-13, FR-16, D6).
@@ -215,6 +238,9 @@ class RoomClient {
       _admit(m);
     } else if (_state.value.status == Status.roomFull) {
       _closeAttempt(); // no more attempts (004 FR-5, FR-6)
+      _show(cantLoad: false);
+    } else if (m.type == MessageType.UNREADABLE) {
+      _fail(cantLoad: true); // the status stays (006 FR-20, FR-21)
     } else if (m.type == MessageType.FULL) {
       _fail(); // while Reconnecting: keep trying (004 FR-4)
     }
@@ -227,34 +253,44 @@ class RoomClient {
     _attemptTimer?.cancel();
     _connectedSinceMs = _nowMs();
     _restartWatchdog();
+    _show(unsaved: welcome.unsaved ?? false, cantLoad: false);
     if (!_admitted) {
       _admitted = true;
       _board.value = admittedBoard(welcome.color!);
       _life = welcome.life;
+      _lastWake = welcome.wake ?? 0;
     } else {
       // The room's board is built aside until `ready`; the visible board
       // stays and takes the participant's input (004 D7).
       _incoming = emptyBoard;
       _newLife = welcome.life;
+      _newWake = welcome.wake ?? 0;
     }
   }
 
   /// A readmission's `ready`: the room's board and the visible one merged,
   /// the outbox fixed, then sending starts, still at least 50 ms after the
   /// tab's last stroke send (004 FR-8, FR-12 to FR-19, FR-23, FR-24; plan
-  /// Algorithm: readmit).
+  /// Algorithm: readmit). The room stayed alive for the tab if its life and
+  /// `wake` are those of the last full connection, which this one now becomes
+  /// (006 FR-23, FR-31; plan, Client: a readmission).
   void _readmitted(Message ready) {
     final r = readmit(
       _board.value,
       _incoming!,
       _outbox,
-      returned: _newLife == _life ? const StayedAlive() : const LifeEnded(),
-      noticeAtLoss: false, // no notice at the loss until 006 T5
+      returned: _newLife != _life
+          ? const LifeEnded()
+          : _newWake != _lastWake
+          ? BroughtBack(first: ready.first, saved: ready.saved ?? const [])
+          : const StayedAlive(),
+      noticeAtLoss: _noticeAtLoss,
       cutStroke: ready.stroke,
       cutCount: ready.count,
     );
     _incoming = null;
     _life = _newLife;
+    _lastWake = _newWake;
     _board.value = r.board;
     _outbox = r.outbox;
     _pump();
@@ -282,9 +318,12 @@ class RoomClient {
   /// arriving on it later is ignored (a late admission is left at once), and
   /// the next one starts at FR-2's pace. A failed first attempt starts the
   /// retry run (004 Definitions: join attempt, retry run; FR-5; Q33).
-  void _fail() {
+  /// [cantLoad]: it was refused because the board can't be loaded; any other
+  /// failure hides that message (006 FR-21).
+  void _fail({bool cantLoad = false}) {
     final now = _nowMs();
     _closeAttempt();
+    _show(cantLoad: cantLoad);
     final run = _runStartMs ??= _attemptStartMs;
     _schedule(nextAttemptAtMs(run, _attemptStartMs, now));
   }
@@ -292,14 +331,19 @@ class RoomClient {
   /// The connection is lost (watchdog, error, close, 003 FR-32): Reconnecting
   /// at once with cursors hidden; the stroke or erase in progress goes on and
   /// nothing is sent until readmitted, no cursor update included; what was
-  /// in flight is unsent again and 003 FR-32's clocks stop; a board being
-  /// downloaded is dropped; the next attempt in the retry run (004 FR-1,
-  /// FR-2, FR-8, FR-10, FR-13, FR-23). The strokes the server may have cut
+  /// in flight is kept apart until the next `ready` says what became of it
+  /// (006 FR-23) and 003 FR-32's clocks stop; a board being downloaded is
+  /// dropped; the next attempt in the retry run (004 FR-1, FR-2, FR-8, FR-10,
+  /// FR-13, FR-23). The strokes the server may have cut
   /// are marked first, from what was in flight (005 FR-18, D5); a loss
-  /// before the readmission resolved them adds to them.
+  /// before the readmission resolved them adds to them. The not-saved notice
+  /// stays, and counts as the notice at the loss only if this was a full
+  /// connection, not a readmission before its `ready` (006 FR-26,
+  /// Definitions).
   void _lost() {
     final now = _nowMs();
     _closeAttempt();
+    if (_incoming == null) _noticeAtLoss = _notices.value.unsaved;
     final b = _board.value;
     final unsure = unsureStrokes(b, _outbox);
     if (!b.unsure.containsAll(unsure)) {
@@ -319,13 +363,21 @@ class RoomClient {
   /// Stops for good, showing the updated message: the attempt closed, the
   /// stroke and cursor wakes cancelled, no further attempt (one attempt at a
   /// time: none is scheduled while one is current); the board stays as it
-  /// is (005 FR-33, FR-36; plan D16).
+  /// is (005 FR-33, FR-36; plan D16), and neither notice shows (006 FR-21,
+  /// FR-26).
   void _stop() {
     _closeAttempt();
     _strokeWake?.cancel();
     _wake?.cancel();
     _state.value = (status: Status.updated, cursors: const {});
+    _show(unsaved: false, cantLoad: false);
   }
+
+  /// Sets what is given of [notices].
+  void _show({bool? unsaved, bool? cantLoad}) => _notices.value = (
+    unsaved: unsaved ?? _notices.value.unsaved,
+    cantLoad: cantLoad ?? _notices.value.cantLoad,
+  );
 
   void _schedule(int atMs) {
     final wait = atMs - _nowMs();

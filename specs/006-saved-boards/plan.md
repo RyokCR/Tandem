@@ -400,7 +400,7 @@ A stroke still being drawn is never "known applied", even if its start was accep
 | R2 | Queued and held removals: sent, reduced by what the room's board already shows erased |
 | R3 | In `sent`, all of it erased on the room's board: dropped |
 | R4 without notice | In `sent`: joined with the later one, reduced as R2 |
-| R4 with notice | In `sent`: dropped. A later queued one goes alone; if nothing of the stroke is left on the tab's board, it becomes a whole removal |
+| R4 with notice | In `sent`: dropped. A later queued one goes alone; it becomes a whole removal if the participant's own later erasing left nothing of the stroke on their board, or was made with the Stroke eraser, not if someone else's removal did (spec FR-32; wording corrected 2026-12-31, the code of task 4 already follows it) |
 
 **Room life ended**: as "brought back" with nothing saved, every removal dropped, and strokes known applied gone.
 

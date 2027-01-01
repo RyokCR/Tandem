@@ -41,6 +41,29 @@ String welcomeIn(int life, [int color = 2]) =>
 String ready([int? stroke, int? count]) =>
     jsonEncode({'type': 'ready', 'stroke': ?stroke, 'count': ?count});
 
+// Saved boards (006 plan: Protocol): `welcome` also says whether saving fails
+// and names the room's latest reading; `ready` says which of the tab's starts
+// were saved when the room was brought back.
+String welcomeSaved(int life, int wake, {bool unsaved = false}) => jsonEncode({
+  'type': 'welcome',
+  'color': 2,
+  'life': life,
+  'version': tabVersion,
+  'wake': wake,
+  'unsaved': unsaved,
+});
+String readySaved({int? cut, int? count, int? first, List<int>? saved}) =>
+    jsonEncode({
+      'type': 'ready',
+      'stroke': ?cut,
+      'count': ?count,
+      'first': ?first,
+      'saved': ?saved,
+    });
+const savingFails = '{"type":"saving","unsaved":true}';
+const savingWorks = '{"type":"saving","unsaved":false}';
+const unreadable = '{"type":"unreadable"}';
+
 // Client stroke messages as they reach the wire.
 String cStart(num x, num y, {int color = 2, double width = 4}) =>
     '{"color":$color,"points":[${x.toDouble()},${y.toDouble()}],'
@@ -63,8 +86,8 @@ List<List<Object?>> view(Board b) => [
 /// started, its socket, what reached the server side on it, and whether the
 /// client closed it.
 class Attempt {
-  Attempt(this.conn, this.seen, this.atMs);
-  final int conn, seen, atMs;
+  Attempt(this.conn, this.seen, this.wake, this.atMs);
+  final int conn, seen, wake, atMs;
   final controller = StreamChannelController<dynamic>();
   final sent = <String>[];
   var closed = false;
@@ -100,8 +123,8 @@ class Harness {
   late final RoomClient client;
   var _clockCalls = 0;
 
-  StreamChannel<dynamic> _connect(int conn, int seen) {
-    final a = Attempt(conn, seen, async.elapsed.inMilliseconds);
+  StreamChannel<dynamic> _connect(int conn, int seen, int wake) {
+    final a = Attempt(conn, seen, wake, async.elapsed.inMilliseconds);
     attempts.add(a);
     a.controller.foreign.stream.listen((m) {
       a.sent.add(m as String);
@@ -148,6 +171,16 @@ class Harness {
   }
 
   void elapseMs(int ms) => async.elapse(Duration(milliseconds: ms));
+}
+
+/// A [Harness] on a computer that sleeps: its clock moves on by [sleptMs]
+/// while no timer runs.
+class SleepyHarness extends Harness {
+  SleepyHarness(super.async);
+  var sleptMs = 0;
+
+  @override
+  int now() => super.now() + sleptMs;
 }
 
 void main() {
@@ -2781,6 +2814,668 @@ void main() {
           });
         });
       }
+    });
+  });
+
+  group('saved boards (006 T5)', () {
+    const outdated = '{"type":"outdated","version":"v2"}';
+    const none = (unsaved: false, cantLoad: false);
+    const notSaved = (unsaved: true, cantLoad: false);
+
+    /// Every value of the third notifier from now on.
+    List<Notices> notices(Harness h) {
+      final seen = <Notices>[];
+      h.client.notices.addListener(() => seen.add(h.client.notices.value));
+      return seen;
+    }
+
+    /// Draws a one-point stroke at ([at], [at]) and ends it.
+    void dot(Harness h, double at) {
+      h.client.strokeDown(Offset(at, at));
+      h.client.strokeUp(null);
+    }
+
+    /// The room's board as downloaded: finished one-point strokes, number ->
+    /// position.
+    void download(Harness h, Map<int, double> strokes) {
+      for (final MapEntry(key: n, value: at) in strokes.entries) {
+        h.receive(sStart(n, 2, 4, [at, at]));
+        h.receive(sEnd(n));
+      }
+    }
+
+    /// Loses the connection and waits for the next attempt to be open.
+    void loseAndRetry(Harness h) {
+      final before = h.attempts.length;
+      h.lose();
+      h.elapseMs(1000);
+      expect(h.attempts, hasLength(before + 1));
+      expect(h.status, Status.reconnecting);
+    }
+
+    /// The own strokes' positions on the board, in order.
+    List<double> shown(Harness h) => [
+      for (final s in h.board.strokes) s.points.first,
+    ];
+
+    test('the join sends wake 0 until the first admission, then that of the '
+        'last full connection, unchanged by failed attempts and by a '
+        'readmission cut off before ready; 0 from a server that sends none '
+        '(FR-31)', () {
+      fakeAsync((async) {
+        final h = Harness(async, onConnect: unreachable);
+        h.elapseMs(2000);
+        h.onConnect = null;
+        h.elapseMs(1000);
+        expect([for (final a in h.attempts) a.wake], [0, 0, 0, 0]);
+        h.receive(welcomeSaved(1, 11));
+        h.elapseMs(1000);
+        h.lose(); // before the first admission's `ready`: a full one already
+        expect(h.attempts.last.wake, 11);
+        h.receive(full);
+        h.elapseMs(1000);
+        expect(h.attempts.last.wake, 11);
+        h.receive(welcomeSaved(1, 12));
+        h.elapseMs(1000);
+        loseAndRetry(h); // cut off before `ready`
+        expect(h.attempts.last.wake, 11);
+        h.receive(welcomeSaved(2, 13)); // also into a new room life
+        h.elapseMs(1000);
+        loseAndRetry(h);
+        expect(h.attempts.last.wake, 11);
+        h.receive(welcomeSaved(1, 14));
+        h.receive(readySaved(first: 0, saved: []));
+        h.elapseMs(1000);
+        loseAndRetry(h);
+        expect(h.attempts.last.wake, 14);
+
+        final old = Harness(async)..receive(welcomeIn(1));
+        old.elapseMs(1000);
+        loseAndRetry(old);
+        expect(old.attempts.last.wake, 0);
+        old.receive(welcomeIn(1));
+        old.receive(ready());
+        old.elapseMs(1000);
+        loseAndRetry(old);
+        expect(old.attempts.last.wake, 0);
+        expect(old.client.notices.value, none);
+      });
+    });
+
+    test('the not-saved notice: from welcome and saving while Connected, kept '
+        'while Reconnecting, set again at the readmission, also by a saving '
+        'during the download (FR-19, FR-26)', () {
+      fakeAsync((async) {
+        final joined = Harness(async);
+        expect(joined.client.notices.value, none);
+        joined.receive(welcomeSaved(1, 11, unsaved: true));
+        expect(joined.client.notices.value, notSaved);
+
+        final h = Harness(async)..receive(welcomeSaved(1, 11));
+        final seen = notices(h);
+        expect(h.client.notices.value, none);
+        h.receive(savingFails);
+        expect(seen, [notSaved]);
+        h.receive(savingWorks);
+        expect(seen, [notSaved, none]);
+        h.receive(savingFails);
+        h.elapseMs(1000);
+        h.lose();
+        h.receive(full); // attempts that fail change nothing
+        h.elapseMs(15000);
+        expect(h.status, Status.reconnecting);
+        expect(seen, [notSaved, none, notSaved]);
+        h.receive(welcomeSaved(1, 11)); // saved again meanwhile
+        expect(h.client.notices.value, none);
+        h.receive(readySaved());
+        h.elapseMs(1000);
+        loseAndRetry(h);
+        expect(h.client.notices.value, none);
+        h.receive(welcomeSaved(1, 11, unsaved: true)); // fails meanwhile
+        expect(h.client.notices.value, notSaved);
+        h.receive(savingWorks); // before `ready`
+        expect(h.client.notices.value, none);
+        h.receive(savingFails);
+        h.receive(readySaved());
+        expect(h.client.notices.value, notSaved);
+        expect(h.status, Status.connected);
+        expect(h.sent, isEmpty);
+      });
+    });
+
+    for (final (String name, String refusal) in [
+      ('outdated', outdated),
+      ('a welcome of another version', '{"type":"welcome","version":"v2"}'),
+    ]) {
+      test('the updated message hides both notices: $name (FR-21, FR-26)', () {
+        fakeAsync((async) {
+          final h = Harness(async)..receive(welcomeSaved(1, 11, unsaved: true));
+          h.elapseMs(1000);
+          h.lose();
+          h.receive(unreadable);
+          expect(h.client.notices.value, (unsaved: true, cantLoad: true));
+          h.elapseMs(1000);
+          h.receive(refusal);
+          expect(h.status, Status.updated);
+          expect(h.client.notices.value, none);
+        });
+      });
+    }
+
+    for (final reconnecting in [false, true]) {
+      final status = reconnecting ? Status.reconnecting : Status.connecting;
+      final name = reconnecting
+          ? 'Reconnecting with unsent changes'
+          : 'Connecting';
+      final hidden = reconnecting ? notSaved : none;
+      final both = (unsaved: reconnecting, cantLoad: true);
+
+      /// A tab with an attempt open; Reconnecting, with the not-saved notice
+      /// at the loss and a stroke at 5 drawn since.
+      Harness trying(FakeAsync async) {
+        final h = Harness(async);
+        if (reconnecting) {
+          h.receive(welcomeSaved(1, 11, unsaved: true));
+          h.elapseMs(1000);
+          h.lose();
+          dot(h, 5);
+        }
+        expect(h.status, status);
+        return h;
+      }
+
+      test('unreadable for a tab $name: the message with the status, which '
+          'stays, through each further attempt answered the same; '
+          '${reconnecting ? 'drawing and erasing go on' : 'nothing is drawn'} '
+          '(FR-21, FR-27)', () {
+        fakeAsync((async) {
+          final h = trying(async);
+          final statuses = <Status>[];
+          h.client.state.addListener(() => statuses.add(h.status));
+          final seen = notices(h);
+          final before = h.board;
+          final tried = h.attempts.length;
+          h.receive(unreadable);
+          expect(seen, [both]);
+          expect(h.closed, isTrue);
+          h.elapseMs(999);
+          expect(h.attempts, hasLength(tried)); // spec 004 FR-2's pace
+          h.elapseMs(1);
+          expect(h.attempts, hasLength(tried + 1));
+          h.elapseMs(5000); // the next attempt unanswered so far
+          h.receive(unreadable);
+          h.elapseMs(1000);
+          expect(seen, [both]); // never hidden nor shown again
+          expect(statuses, isEmpty);
+
+          dot(h, 90);
+          h.client.toggleStrokeEraser();
+          h.client.strokeDown(const Offset(5, 5));
+          h.client.strokeUp(null);
+          h.elapseMs(500);
+          if (reconnecting) {
+            expect(shown(h), [90]);
+            expect(h.client.hasUnsent, isTrue);
+          } else {
+            expect(h.board, same(before));
+            expect(h.client.hasUnsent, isFalse);
+          }
+          expect(h.sent, isEmpty);
+        });
+      });
+
+      for (final (String how, Status then, void Function(Harness) end) in [
+        (
+          'full',
+          reconnecting ? status : Status.roomFull,
+          (h) {
+            h.receive(full);
+          },
+        ),
+        ('unreachable', status, (h) => h.lose()),
+        (
+          'closed with no answer',
+          status,
+          (h) {
+            h.controller.foreign.sink.close();
+            h.async.flushMicrotasks();
+          },
+        ),
+        ('no answer in 10 s', status, (h) => h.elapseMs(10000)),
+      ]) {
+        test('the can\'t-load message of a tab $name goes at once when the '
+            'next attempt ends otherwise: $how (FR-21)', () {
+          fakeAsync((async) {
+            final h = trying(async)..receive(unreadable);
+            h.elapseMs(1000);
+            expect(h.client.notices.value, both);
+            end(h);
+            expect(h.client.notices.value, hidden);
+            expect(h.status, then);
+            if (then == Status.roomFull) return;
+            // A later attempt answered so shows it again.
+            h.elapseMs(1000);
+            h.receive(unreadable);
+            expect(h.client.notices.value, both);
+          });
+        });
+      }
+
+      test('the can\'t-load message of a tab $name goes when it is admitted, '
+          'without a reload; '
+          '${reconnecting ? 'its unsent changes are sent' : 'it can draw'} '
+          '(FR-20, FR-21, FR-27)', () {
+        fakeAsync((async) {
+          final h = trying(async)..receive(unreadable);
+          h.elapseMs(1000);
+          h.receive(welcomeSaved(1, 12));
+          expect(h.status, Status.connected);
+          expect(h.client.notices.value, none);
+          download(h, {0: 1});
+          h.receive(readySaved());
+          if (!reconnecting) dot(h, 5);
+          h.elapseMs(1000);
+          expect(h.attempts.last.sent, [cStart(5, 5), cEnd]);
+          expect(shown(h), [1, 5]);
+          expect(h.client.notices.value, none);
+        });
+      });
+
+      test('a late unreadable, of an attempt already over, is ignored by a tab '
+          '$name (FR-21; 004 Q33)', () {
+        fakeAsync((async) {
+          final h = trying(async);
+          final seen = notices(h);
+          final over = h.attempts.last;
+          h.elapseMs(10000); // timed out: the next one starts
+          h.receiveOn(over, unreadable);
+          expect(seen, isEmpty);
+          expect(h.closed, isFalse);
+          h.receive(welcomeSaved(1, 12, unsaved: reconnecting));
+          h.receive(readySaved());
+          h.receiveOn(over, unreadable);
+          h.receive(unreadable); // the attempt ended when it was admitted
+          expect(seen, isEmpty);
+          expect(h.status, Status.connected);
+        });
+      });
+    }
+
+    test('G2: outdated after a deploy, with a finished stroke, a removal and a '
+        'stroke in progress unsent: none of them is ever sent (FR-14)', () {
+      fakeAsync((async) {
+        final h = Harness(async)..receive(welcomeSaved(1, 11));
+        download(h, {0: 100});
+        h.client.strokeDown(const Offset(1, 1)); // in progress at the loss
+        h.receive(sAccepted(1));
+        h.elapseMs(1000);
+        expect(h.sentMessages, [cStart(1, 1)]);
+        h.lose();
+        h.client.strokeMove(const Offset(2, 2));
+        h.client.strokeUp(null);
+        h.client.toggleStrokeEraser();
+        h.client.strokeDown(const Offset(100, 100));
+        h.client.strokeUp(null);
+        h.client.toggleStrokeEraser();
+        h.client.strokeDown(const Offset(50, 50));
+        expect(h.client.hasUnsent, isTrue);
+        h.receive(outdated);
+        expect(h.status, Status.updated);
+        h.client.strokeMove(const Offset(60, 60));
+        h.client.strokeUp(null);
+        h.elapseMs(3600000);
+        expect(h.sentMessages, [cStart(1, 1)]);
+        expect(h.attempts, hasLength(2));
+        expect(h.client.hasUnsent, isTrue); // the browser asks
+      });
+    });
+
+    for (final notice in [false, true]) {
+      test('the leave confirmation, ${notice ? 'with' : 'without'} the notice '
+          'at the loss: asks for a change sent and not known applied, until '
+          'the readmission if it is lost, until it is sent if it is sent '
+          'again (FR-34)', () {
+        fakeAsync((async) {
+          final h = Harness(async)
+            ..receive(welcomeSaved(1, 11, unsaved: notice));
+          dot(h, 1);
+          h.receive(sAccepted(0));
+          h.elapseMs(1000);
+          expect(h.client.hasUnsent, isFalse); // in flight, Connected
+          h.lose();
+          expect(h.client.hasUnsent, isTrue);
+          h.receive(welcomeSaved(1, 12));
+          expect(h.client.hasUnsent, isTrue);
+          h.receive(readySaved(first: 0, saved: [-1]));
+          // The start goes at once, the end 50 ms later.
+          expect(h.client.hasUnsent, !notice);
+          expect(shown(h), notice ? isEmpty : [1]);
+          h.elapseMs(50);
+          expect(h.client.hasUnsent, isFalse);
+          expect(h.attempts.last.sent, notice ? isEmpty : [cStart(1, 1), cEnd]);
+        });
+      });
+
+      test('the leave confirmation, ${notice ? 'with' : 'without'} the notice '
+          'at the loss: doesn\'t ask while Reconnecting when every change is '
+          'known applied (FR-34)', () {
+        fakeAsync((async) {
+          final h = Harness(async)
+            ..receive(welcomeSaved(1, 11, unsaved: notice));
+          dot(h, 1);
+          h.receive(sAccepted(0));
+          h.elapseMs(100);
+          h.client.strokeDown(const Offset(3, 3)); // still pressed
+          h.receive(sAccepted(1)); // so the end of the first was applied
+          h.elapseMs(900);
+          h.lose();
+          expect(h.client.hasUnsent, isFalse);
+          h.elapseMs(5000);
+          expect(h.client.hasUnsent, isFalse);
+        });
+      });
+    }
+
+    test('Gap 1: after a ready whose record is ahead of the tab, the next join '
+        'sends seen = first + saved.length and the new wake, and a new stroke '
+        'gets its own identity; cut off before ready, the old seen and wake '
+        '(FR-22, FR-31)', () {
+      fakeAsync((async) {
+        final h = Harness(async)..receive(welcomeSaved(1, 11));
+        dot(h, 1);
+        dot(h, 3);
+        h.elapseMs(1000); // both sent whole, neither start answered
+        expect(h.sent, hasLength(4));
+        h.lose();
+        expect((h.attempts.last.seen, h.attempts.last.wake), (0, 11));
+        h.receive(welcomeSaved(1, 12));
+        download(h, {5: 1, 6: 3});
+        h.elapseMs(1000);
+        loseAndRetry(h); // before `ready`
+        expect((h.attempts.last.seen, h.attempts.last.wake), (0, 11));
+        h.receive(welcomeSaved(1, 12));
+        download(h, {5: 1, 6: 3});
+        h.receive(readySaved(first: 0, saved: [5, 6]));
+        dot(h, 8);
+        h.elapseMs(1000);
+        expect(h.attempts.last.sent, [cStart(8, 8), cEnd]);
+        h.lose();
+        expect((h.attempts.last.seen, h.attempts.last.wake), (2, 12));
+        h.receive(welcomeSaved(1, 12));
+        h.receive(sAccepted(7)); // the replay from start number 2
+        download(h, {5: 1, 6: 3, 7: 8});
+        h.receive(readySaved());
+        h.elapseMs(1000);
+        expect(h.attempts.last.sent, isEmpty);
+        expect(
+          [for (final s in h.board.strokes) (s.number, s.points.first)],
+          [(5, 1.0), (6, 3.0), (7, 8.0)],
+        );
+        h.lose();
+        expect((h.attempts.last.seen, h.attempts.last.wake), (3, 12));
+      });
+    });
+
+    test('brought back with no record (first left out): a stroke on the board '
+        'is not sent again, one that is not is, and seen stays (FR-22, FR-23, '
+        'FR-31)', () {
+      fakeAsync((async) {
+        for (final kept in [true, false]) {
+          final h = Harness(async)..receive(welcomeSaved(1, 11));
+          dot(h, 1);
+          h.receive(sAccepted(0));
+          h.elapseMs(1000);
+          h.lose();
+          h.receive(welcomeSaved(1, 12));
+          if (kept) download(h, {0: 1});
+          h.receive(readySaved());
+          h.elapseMs(1000);
+          expect(h.attempts.last.sent, kept ? isEmpty : [cStart(1, 1), cEnd]);
+          expect(shown(h), [1]);
+          h.lose();
+          expect(h.attempts.last.seen, 1);
+        }
+      });
+    });
+
+    test('brought back with a record that lists no start: still a record, so a '
+        'start below its first counts as saved (FR-22)', () {
+      fakeAsync((async) {
+        final h = Harness(async)..receive(welcomeSaved(1, 11));
+        dot(h, 1);
+        h.receive(sAccepted(0));
+        h.elapseMs(1000);
+        h.lose();
+        h.receive(welcomeSaved(1, 12)); // the stroke erased by someone since
+        h.receive(readySaved(first: 1, saved: []));
+        h.elapseMs(1000);
+        expect(h.attempts.last.sent, isEmpty);
+        expect(h.board.strokes, isEmpty);
+        h.lose();
+        expect(h.attempts.last.seen, 1);
+      });
+    });
+
+    test('brought back: a cut stroke whose end was sent keeps its first part; '
+        'the rest is sent without the notice at the loss and lost with it, '
+        'and nothing is lost in a room that stayed alive (FR-23: S4)', () {
+      fakeAsync((async) {
+        for (final (int wake, bool notice) in [
+          (12, false),
+          (12, true),
+          (11, true),
+        ]) {
+          final h = Harness(async)
+            ..receive(welcomeSaved(1, 11, unsaved: notice));
+          h.client.strokeDown(const Offset(1, 1));
+          h.receive(sAccepted(0));
+          h.elapseMs(50);
+          h.client.strokeMove(const Offset(2, 2));
+          h.client.strokeUp(null);
+          h.elapseMs(1000);
+          expect(h.sent, hasLength(3));
+          h.lose();
+          h.receive(welcomeSaved(1, wake));
+          download(h, {0: 1});
+          h.receive(
+            wake == 11
+                ? readySaved(cut: 0, count: 1)
+                : readySaved(cut: 0, count: 1, first: 0, saved: [0]),
+          );
+          h.elapseMs(1000);
+          final lost = notice && wake == 12;
+          expect(
+            h.attempts.last.sent,
+            lost
+                ? isEmpty
+                : [
+                    cStart(1, 1),
+                    cPoints([2, 2]),
+                    cEnd,
+                  ],
+          );
+          expect(h.board.strokes, hasLength(lost ? 1 : 2));
+        }
+      });
+    });
+
+    for (final first in [false, true]) {
+      for (final second in [false, true]) {
+        for (final known in [false, true]) {
+          for (final (String into, int life, int wake, int last) in [
+            ('its own room life', 1, 12, 1),
+            ('a new room life, then the same', 2, 21, 2),
+            ('a new room life, then another', 2, 21, 3),
+          ]) {
+            test('G8: a second loss before ready, in $into; the notice at the '
+                'first loss: $first, at the second: $second; '
+                '${known ? 'an earlier stroke known applied' : 'none known '
+                          'applied'} -> as the first loss says (FR-23, '
+                'FR-34)', () {
+              fakeAsync((async) {
+                final h = Harness(async)..receive(welcomeSaved(1, 11));
+                if (known) {
+                  dot(h, 1);
+                  h.receive(sAccepted(0));
+                  h.elapseMs(100);
+                }
+                final n = known ? 1 : 0;
+                dot(h, 3); // its end sent, not known applied: S3 or S5
+                h.receive(sAccepted(n));
+                h.elapseMs(100);
+                if (first) h.receive(savingFails);
+                h.elapseMs(1000);
+                h.lose();
+                dot(h, 5); // not sent: S1
+                h.receive(welcomeSaved(life, wake, unsaved: second));
+                if (life == 1 && known) download(h, {0: 1});
+                h.elapseMs(1000);
+                expect(h.client.notices.value.unsaved, second);
+                loseAndRetry(h);
+                expect(h.client.notices.value.unsaved, second); // FR-26
+                expect(h.attempts.last.wake, 11);
+                expect(h.attempts.last.seen, n + 1);
+                expect(h.client.hasUnsent, isTrue);
+                h.receive(welcomeSaved(last, last == 3 ? 31 : wake));
+                if (last == 1) {
+                  if (known) download(h, {0: 1});
+                  h.receive(readySaved(first: 0, saved: [if (known) 0, -1]));
+                } else {
+                  h.receive(readySaved());
+                }
+                h.elapseMs(1000);
+                expect(h.attempts.last.sent, [
+                  if (!first) ...[cStart(3, 3), cEnd],
+                  cStart(5, 5),
+                  cEnd,
+                ]);
+                expect(shown(h), [if (known && last == 1) 1, if (!first) 3, 5]);
+                expect(h.client.hasUnsent, isFalse);
+              });
+            });
+          }
+        }
+      }
+    }
+
+    test('each loss of a full connection sets the notice at the loss anew '
+        '(FR-23, Definitions)', () {
+      fakeAsync((async) {
+        for (final (bool before, bool now) in [(true, false), (false, true)]) {
+          final h = Harness(async)
+            ..receive(welcomeSaved(1, 11, unsaved: before));
+          h.elapseMs(1000);
+          h.lose();
+          h.receive(welcomeSaved(1, 12, unsaved: now));
+          h.receive(readySaved());
+          dot(h, 1); // its end sent, not known applied
+          h.elapseMs(1000);
+          h.lose();
+          h.receive(welcomeSaved(1, 13));
+          h.receive(readySaved(first: 0, saved: [-1]));
+          h.elapseMs(1000);
+          expect(h.attempts.last.sent, now ? isEmpty : [cStart(1, 1), cEnd]);
+        }
+      });
+    });
+
+    test('G10: readmitted on day 29 into its room life and on day 31 into a '
+        'new one, none of the strokes known applied is sent, and the same with '
+        'no time in between: no clock is read for it (FR-31)', () {
+      fakeAsync((async) {
+        const day = 24 * 3600 * 1000;
+        for (final (int away, int then) in [(29 * day, 2 * day), (0, 0)]) {
+          final h = SleepyHarness(async)..receive(welcomeSaved(1, 11));
+          dot(h, 1);
+          h.receive(sAccepted(0));
+          h.elapseMs(100);
+          dot(h, 3);
+          h.receive(sAccepted(1));
+          h.elapseMs(1000);
+          h.sleptMs += away;
+          loseAndRetry(h);
+          h.receive(welcomeSaved(1, 12));
+          download(h, {0: 1, 1: 3});
+          h.receive(readySaved(first: 0, saved: [0, 1]));
+          h.elapseMs(1000);
+          expect(shown(h), [1, 3]);
+          h.sleptMs += then;
+          loseAndRetry(h);
+          expect(h.client.hasUnsent, isFalse);
+          h.receive(welcomeSaved(2, 21));
+          h.receive(readySaved());
+          h.elapseMs(1000);
+          expect(h.board.strokes, isEmpty);
+          expect(h.sent, hasLength(4)); // the two strokes, once
+        }
+      });
+    });
+
+    for (final notice in [false, true]) {
+      for (final (String then, int life, List<int>? saved) in [
+        ('brought back with the first saved', 1, [0, -1]),
+        ('brought back with neither saved', 1, [-1, -1]),
+        ('a new room life', 2, null),
+      ]) {
+        test('Q36: an answer replayed in a readmission cut short counts for '
+            'its own start only, ${notice ? 'with' : 'without'} the notice at '
+            'the first loss; then $then (FR-23, FR-34)', () {
+          fakeAsync((async) {
+            final h = Harness(async)..receive(welcomeSaved(1, 11));
+            dot(h, 1); // A
+            h.receive(sAccepted(0));
+            h.elapseMs(100);
+            h.client.strokeDown(const Offset(3, 3)); // B, still pressed
+            h.elapseMs(1000);
+            expect(h.sentMessages, [cStart(1, 1), cEnd, cStart(3, 3)]);
+            if (notice) h.receive(savingFails);
+            h.lose();
+            expect(h.attempts.last.seen, 1);
+            // The same reading of the room, whose saves fail by now.
+            h.receive(welcomeSaved(1, 11, unsaved: true));
+            h.receive(sAccepted(1));
+            h.elapseMs(1000);
+            expect(h.client.hasUnsent, isTrue);
+            loseAndRetry(h);
+            expect((h.attempts.last.seen, h.attempts.last.wake), (2, 11));
+            expect(h.client.hasUnsent, isTrue); // because of A
+            h.receive(welcomeSaved(life, 12));
+            final kept = saved?.first == 0;
+            if (kept) download(h, {0: 1});
+            h.receive(
+              readySaved(first: saved == null ? null : 0, saved: saved),
+            );
+            h.elapseMs(1000);
+            expect(h.attempts.last.sent, [
+              if (!kept && !notice) ...[cStart(1, 1), cEnd],
+              cStart(3, 3),
+            ]);
+            expect(shown(h), [if (kept || !notice) 1, 3]);
+            h.client.strokeUp(null);
+            h.elapseMs(1000);
+            expect(h.attempts.last.sent.last, cEnd);
+            expect(h.client.hasUnsent, isFalse);
+          });
+        });
+      }
+    }
+
+    test('N3: with a start alone sent, its press still held, the browser asks '
+        'before its answer is replayed and not after, also after the second '
+        'loss (FR-34)', () {
+      fakeAsync((async) {
+        final h = Harness(async)..receive(welcomeSaved(1, 11));
+        h.client.strokeDown(const Offset(3, 3));
+        h.elapseMs(1000);
+        h.lose();
+        expect(h.client.hasUnsent, isTrue);
+        h.receive(welcomeSaved(1, 11, unsaved: true));
+        expect(h.client.hasUnsent, isTrue);
+        h.receive(sAccepted(0));
+        expect(h.client.hasUnsent, isFalse);
+        loseAndRetry(h);
+        expect(h.client.hasUnsent, isFalse);
+      });
     });
   });
 }
