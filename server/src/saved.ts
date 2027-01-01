@@ -49,8 +49,9 @@ export const encodeRoom = (life: number, version: string): string => JSON.string
 export const encodeStroke = (s: { json: string; length: number; runs: number[] }): string =>
   `{"l":${s.length},"r":"${s.runs.length > 0 ? encodeRuns(s.runs) : ""}","s":${s.json}}`;
 
-// saved: whether the stroke is, or was until it was erased, a saved change. One that is not (in progress,
-// or lost to a failed save) is written as null, its cut too: to a returning tab it was never saved (FR-31).
+// saved: false only for a stroke still being drawn. A save writes everything missed or nothing, so with this record
+// every other stroke is saved, also one erased before it ever had a row (FR-22). One that is not saved is written
+// as null, its cut too: to a returning tab it was never saved (FR-31).
 export const encodeRecord = (log: TabLog, saved: (id: number) => boolean): string =>
   JSON.stringify({
     first: log.first,

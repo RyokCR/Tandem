@@ -1,8 +1,9 @@
 import { env, exports } from "cloudflare:workers";
-import { runInDurableObject } from "cloudflare:test";
+import { abortAllDurableObjects, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
 import { encodeRuns, PING_INTERVAL_MS } from "../src/logic";
 import type { Message } from "../src/protocol";
+import { decodeKept } from "../src/saved";
 
 const newId = () => crypto.randomUUID().replaceAll("-", "").slice(0, 22);
 const stubFor = (id: string) => env.ROOMS.get(env.ROOMS.idFromName(id));
@@ -1368,5 +1369,410 @@ describe("Line length (spec 005 FR-31; plan D3)", () => {
       { type: "start", stroke: 0, color: 0, width: 4, points: [0, 0, 3000, 4000, 6000, 8000, 6000, 8000] },
       { type: "end", stroke: 0 },
     ]);
+  });
+});
+
+// Spec 006 (T7): read straight from storage.
+type Row = string | null;
+type Shown = { type: string; s: string[]; rows: Record<string, string> };
+// The keyed query of a new tab, and the storage key of its record.
+const newTab = () => {
+  const tab = newId();
+  return { query: as(tab, 0), key: `t${tab}` };
+};
+const keptOf = (id: string) =>
+  runInDurableObject(stubFor(id), (_, s) => Object.fromEntries(s.storage.kv.list<string>()));
+const strokesOf = (rows: Record<string, string>) => Object.keys(rows).filter((k) => k[0] === "s").sort();
+const recordOf = (rows: Record<string, string>, key: string): { answers: Row[]; cut: unknown } => JSON.parse(rows[key]);
+const inRoom = (id: string, n: number) =>
+  vi.waitFor(() => runInDurableObject(stubFor(id), (room) => expect(room.participants.size).toBe(n)));
+// Once the room has no stroke in progress and holds exactly these strokes.
+const holds = (id: string, ...strokes: number[]) =>
+  vi.waitFor(() =>
+    runInDurableObject(stubFor(id), (room) => {
+      expect([...room.strokes].filter(([, s]) => s.json !== null).map(([n]) => n)).toEqual(strokes);
+      expect([...room.participants.values()].every((p) => p.drawing === null)).toBe(true);
+    }),
+  );
+// Once stroke `n` is in progress with this many points and stroke 0 is erased.
+const holdsWhileDrawing = (id: string, n: number, points: number) =>
+  vi.waitFor(() =>
+    runInDurableObject(stubFor(id), (room) => {
+      expect(room.strokes.get(n)?.points).toHaveLength(points * 2);
+      expect(room.strokes.has(0)).toBe(false);
+    }),
+  );
+// Makes every save of the room fail, or work again.
+const failSaves = (id: string) =>
+  runInDurableObject(stubFor(id), (room) => {
+    room.commit = () => {
+      throw new Error("made to fail");
+    };
+  });
+const mendSaves = (id: string) => runInDurableObject(stubFor(id), (room) => void Reflect.deleteProperty(room, "commit"));
+// What storage holds at the moment each end or erase is sent to the participant of this color.
+const watchSends = (id: string, color: number, shown: Shown[]) =>
+  runInDurableObject(stubFor(id), (room, state) => {
+    const ws = [...room.participants].find(([, p]) => p.color === color)![0];
+    const real = ws.send.bind(ws);
+    ws.send = (m) => {
+      const type = JSON.parse(m as string).type;
+      const rows = Object.fromEntries(state.storage.kv.list<string>());
+      if (type === "end" || type === "erase") shown.push({ type, s: strokesOf(rows), rows });
+      real(m);
+    };
+  });
+
+describe("Saving each change (spec 006 FR-2 to FR-4, FR-11; plan D3)", () => {
+  it("a stroke's end, a partial removal and a whole one are each kept before the others receive them", async () => {
+    const id = newId();
+    const ka = newTab();
+    const kb = newTab();
+    const a = await join(id, ka.query);
+    const b = await join(id, kb.query);
+    const shown: Shown[] = [];
+    await watchSends(id, b.color, shown);
+    a.send(start(0, 0));
+    a.send(pts(...LINE.slice(2)));
+    a.send(END);
+    a.send(cut([0], [runs(0, 250)]));
+    a.send(cut([0], [runs(500, 750)]));
+    a.send(erase(0));
+    await vi.waitFor(() => expect(shown).toHaveLength(4));
+    expect(shown.map(({ type, s }) => [type, s])).toEqual([
+      ["end", ["s0"]],
+      ["erase", ["s0"]],
+      ["erase", ["s0"]],
+      ["erase", []],
+    ]);
+    const boards = shown.map(({ rows }) => {
+      const kept = decodeKept(Object.entries(rows));
+      if (typeof kept === "string") throw new Error(kept);
+      return kept;
+    });
+    const json = JSON.stringify(lineStroke(0));
+    expect(boards[0].strokes.get(0)).toEqual({ color: 0, width: 4, points: null, json, length: 1000, runs: [] });
+    expect(boards[1].strokes.get(0)!.runs).toEqual([0, 250]);
+    expect(boards[2].strokes.get(0)!.runs).toEqual([0, 250, 500, 750]);
+    // With the first stroke: what is kept for the room, and the drawer's record, which already names it.
+    expect(boards[0]).toMatchObject({ version: VERSION, visit: { here: true } });
+    expect(boards[0].life).toBe(await runInDurableObject(stubFor(id), (room) => room.life));
+    expect([...boards[0].records.keys()]).toEqual([ka.key.slice(1)]);
+    expect(boards[0].records.get(ka.key.slice(1))!.answers).toEqual([0]);
+  });
+
+  it("one erase message is one save, with a row for each stroke it touched, and the eraser's record the first time only", async () => {
+    const id = newId();
+    const kb = newTab();
+    const a = await join(id);
+    const b = await join(id, kb.query);
+    await drawLine(a, [b], 0);
+    await drawLine(a, [b], 1);
+    await drawLine(a, [b], 2);
+    const saves: Record<string, boolean>[] = [];
+    await runInDurableObject(stubFor(id), (room) => {
+      const real = room.commit.bind(room);
+      room.commit = (rows) => {
+        saves.push(Object.fromEntries([...rows].map(([k, v]) => [k, v !== null])));
+        real(rows);
+      };
+    });
+    b.send(cut([0, 1, 99], [runs(0, 10), "", ""]));
+    b.send(cut([2], [runs(0, 10)]));
+    await vi.waitFor(() => expect(saves).toHaveLength(2));
+    expect(saves).toEqual([{ s0: true, s1: false, [kb.key]: true }, { s2: true }]);
+    const rows = await keptOf(id);
+    expect(strokesOf(rows)).toEqual(["s0", "s2"]);
+    expect(recordOf(rows, kb.key)).toMatchObject({ answers: [], cut: null });
+  });
+
+  it("a visit writes nothing, not even an alarm, and neither do starts, points and cursors", async () => {
+    const id = newId();
+    const a = await join(id, newTab().query);
+    const b = await join(id);
+    const nothing = () =>
+      runInDurableObject(stubFor(id), async (_, s) => {
+        expect([...s.storage.kv.list()]).toEqual([]);
+        expect(await s.storage.getAlarm()).toBe(null);
+      });
+    await nothing();
+    a.send({ type: "cursor", x: 1, y: 1 });
+    a.send({ type: "hide" });
+    a.send(start(1, 1));
+    a.send(pts(2, 2));
+    await b.count(5);
+    await nothing();
+    a.send(END);
+    await b.count(6);
+    const before = await keptOf(id);
+    expect(strokesOf(before)).toEqual(["s0"]);
+    a.send(start(3, 3));
+    a.send(pts(4, 4));
+    await b.count(8);
+    expect(await keptOf(id)).toEqual(before);
+  });
+
+  it("a room whose every stroke was erased keeps its record and no strokes (G5)", async () => {
+    const id = newId();
+    const ka = newTab();
+    const a = await join(id, ka.query);
+    const b = await join(id);
+    await drawLine(a, [b], 0);
+    await drawLine(a, [b], 1);
+    b.send(erase(0));
+    b.send(cut([1], [runs(0, 600)]));
+    b.send(cut([1], [runs(600, 1000)])); // nothing left of it
+    await holds(id);
+    const rows = await keptOf(id);
+    expect(Object.keys(rows).sort()).toEqual(["room", ka.key, "visit"]);
+    expect(recordOf(rows, ka.key).answers).toEqual([0, 1]);
+  });
+});
+
+describe("What is never saved (spec 006 FR-7, FR-13)", () => {
+  it("discarded, refused and ignored messages leave nothing on what is kept (G1)", async () => {
+    const id = newId();
+    const a = await join(id, newTab().query);
+    const b = await join(id, newTab().query);
+    await drawLine(a, [b], 0);
+    a.send(start(7, 7)); // a stroke of one point: no part of it can be erased
+    a.send(END);
+    await holds(id, 0, 1);
+    await seedStrokes(id, 498);
+    const before = await keptOf(id);
+    expect(strokesOf(before)).toEqual(["s0", "s1"]);
+    const seen = b.received.length;
+
+    for (const bad of [
+      "not json",
+      pts(1, 1), // no stroke in progress
+      END,
+      start(1, 1, 99),
+      { ...start(1, 1), points: [1, 1, 2, 2] },
+      start(1, 1), // refused: 500 strokes
+      erase(5000), // never given
+      cut([1], [runs(0, 10)]),
+      cut([0], [runs(0, 10), ""]),
+      erase(-1),
+      { type: "erase", strokes: [0] },
+    ]) {
+      a.send(bad);
+      b.send(bad);
+    }
+    // Each one's cursor reaching the other proves that its messages were handled.
+    a.send({ type: "cursor", x: 1, y: 1 });
+    b.send({ type: "cursor", x: 1, y: 1 });
+    await b.count(seen + 2); // refused, a's cursor
+    await vi.waitFor(() => expect(a.received.at(-1)).toMatchObject({ type: "cursor", color: b.color }));
+    expect(b.received.slice(seen).map((m) => m.type).sort()).toEqual(["cursor", "refused"]);
+    expect(await keptOf(id)).toEqual(before);
+  });
+
+  it("the erase message over the rate is not applied, and the stroke stays kept (G1)", async () => {
+    const id = newId();
+    const a = await join(id);
+    const b = await join(id);
+    await drawLine(a, [b], 0);
+    await seedStrokes(id, 30);
+    for (let i = 1; i <= 30; i++) b.send(erase(i));
+    b.send(erase(0));
+    await b.closed();
+    await inRoom(id, 1);
+    expect(strokesOf(await keptOf(id))).toEqual(["s0"]);
+  });
+
+  it("the last participant leaves while drawing: the ended stroke is kept, and the room's memory is cleared (G3)", async () => {
+    const id = newId();
+    const k = newTab();
+    const a = await join(id, k.query);
+    a.send(start(1, 1));
+    a.send(pts(2, 2));
+    await vi.waitFor(() => runInDurableObject(stubFor(id), (room) => expect(room.strokes.get(0)?.points).toHaveLength(4)));
+    a.ws.close(1000);
+    await inRoom(id, 0);
+    const rows = await keptOf(id);
+    expect(strokesOf(rows)).toEqual(["s0"]);
+    const kept = decodeKept(Object.entries(rows));
+    if (typeof kept === "string") throw new Error(kept);
+    expect(JSON.parse(kept.strokes.get(0)!.json)).toEqual({ type: "start", stroke: 0, color: 0, width: 4, points: [1, 1, 2, 2] });
+    expect(recordOf(rows, k.key)).toMatchObject({ answers: [0], cut: { stroke: 0, count: 2 } });
+    await runInDurableObject(stubFor(id), (room) =>
+      expect([room.strokes.size, room.tabs.size, room.waiting.size, room.stored.size, room.life]).toEqual([0, 0, 0, 0, null]),
+    );
+  });
+
+  it("a restart while drawing: nothing of that stroke is kept, and everything finished before it is (G3)", async () => {
+    const id = newId();
+    const k = newTab();
+    const a = await join(id, k.query);
+    const b = await join(id);
+    await drawLine(b, [a], 0);
+    await drawLine(a, [b], 1);
+    a.send(start(1, 1));
+    a.send(pts(2, 2));
+    b.send(erase(0));
+    await holdsWhileDrawing(id, 2, 2);
+    await abortAllDurableObjects();
+    const rows = await keptOf(id);
+    expect(strokesOf(rows)).toEqual(["s1"]);
+    expect(recordOf(rows, k.key)).toMatchObject({ answers: [1], cut: null });
+  });
+});
+
+describe("A save that fails (spec 006 FR-15, FR-22; plan Storage, D5)", () => {
+  it("still forwards the change and leaves storage as it was; the next save writes both", async () => {
+    const id = newId();
+    const k = newTab();
+    const a = await join(id, k.query);
+    const b = await join(id);
+    await drawLine(a, [b], 0);
+    const before = await keptOf(id);
+    const seen = b.received.length;
+    await failSaves(id);
+    a.send(start(0, 0));
+    a.send(pts(...LINE.slice(2)));
+    a.send(END);
+    a.send(cut([0], [runs(0, 10)]));
+    expect((await b.count(seen + 4)).slice(seen)).toEqual([
+      { type: "start", stroke: 1, color: 0, width: 4, points: [0, 0] },
+      { type: "points", stroke: 1, points: LINE.slice(2) },
+      { type: "end", stroke: 1 },
+      cut([0], [runs(0, 10)]),
+    ]);
+    expect(Object.keys(await keptOf(id))).toEqual(Object.keys(before));
+    expect((await keptOf(id)).s0).toBe(before.s0);
+
+    await mendSaves(id);
+    b.send(start(5, 5));
+    b.send(END);
+    await holds(id, 0, 1, 2);
+    const rows = await keptOf(id);
+    expect(strokesOf(rows)).toEqual(["s0", "s1", "s2"]);
+    expect(JSON.parse(rows.s0).r).toBe(runs(0, 10));
+    expect(recordOf(rows, k.key).answers).toEqual([0, 1]);
+  });
+
+  it("the first one failing leaves nothing; the last leave tries again and writes room and visit with the rest", async () => {
+    const id = newId();
+    const a = await join(id);
+    await failSaves(id);
+    a.send(start(1, 1));
+    a.send(END);
+    await holds(id, 0);
+    expect(await keptOf(id)).toEqual({});
+    await mendSaves(id);
+    a.ws.close(1000);
+    await inRoom(id, 0);
+    expect(Object.keys(await keptOf(id)).sort()).toEqual(["room", "s0", "visit"]);
+  });
+
+  it("a write that fails partway leaves every key as it was", async () => {
+    const id = newId();
+    const a = await join(id);
+    a.send(start(1, 1));
+    a.send(END);
+    await holds(id, 0);
+    const before = await keptOf(id);
+    expect(strokesOf(before)).toEqual(["s0"]);
+    await runInDurableObject(stubFor(id), (room) => {
+      const unwritable = (() => {}) as unknown as string; // a function can't be stored
+      expect(() => room.commit(new Map<string, Row>([["s0", null], ["s1", "x"], ["s2", unwritable]]))).toThrow();
+    });
+    expect(await keptOf(id)).toEqual(before);
+  });
+
+  it("a stroke applied and erased while saving failed counts as saved in its tab's record, and has no row", async () => {
+    const id = newId();
+    const k = newTab();
+    const a = await join(id, k.query);
+    const b = await join(id);
+    await failSaves(id);
+    a.send(start(1, 1));
+    a.send(END);
+    await holds(id, 0);
+    b.send(erase(0));
+    await holds(id);
+    await mendSaves(id);
+    b.send(start(2, 2));
+    b.send(END);
+    await holds(id, 1);
+    const rows = await keptOf(id);
+    expect(strokesOf(rows)).toEqual(["s1"]);
+    expect(recordOf(rows, k.key).answers).toEqual([0]);
+  });
+
+  it("so does one that the server ended because its drawer's connection was removed: its cut is in the record too", async () => {
+    const id = newId();
+    const k = newTab();
+    const a = await join(id, k.query);
+    const b = await join(id);
+    await failSaves(id);
+    a.send(start(1, 1));
+    a.send(pts(2, 2));
+    await vi.waitFor(() => runInDurableObject(stubFor(id), (room) => expect(room.strokes.get(0)?.points).toHaveLength(4)));
+    a.ws.close(1000);
+    await holds(id, 0);
+    b.send(erase(0));
+    await holds(id);
+    await mendSaves(id);
+    b.send(start(3, 3));
+    b.send(END);
+    await holds(id, 1);
+    const rows = await keptOf(id);
+    expect(strokesOf(rows)).toEqual(["s1"]);
+    expect(recordOf(rows, k.key)).toMatchObject({ answers: [0], cut: { stroke: 0, count: 2 } });
+  });
+
+  it("a record written while its tab is still drawing a stroke says that one is not saved, until its end", async () => {
+    const id = newId();
+    const k = newTab();
+    const a = await join(id, k.query);
+    const b = await join(id);
+    await drawLine(b, [a], 0);
+    a.send(start(1, 1));
+    a.send(erase(0)); // the tab's first removal: its record is written
+    await holdsWhileDrawing(id, 1, 1);
+    const during = await keptOf(id);
+    expect(strokesOf(during)).toEqual([]);
+    expect(recordOf(during, k.key).answers).toEqual([null]);
+    a.send(END);
+    await holds(id, 1);
+    expect(recordOf(await keptOf(id), k.key).answers).toEqual([1]);
+  });
+
+  it("strokes never written and then erased leave nothing waiting; one written before waits as a deletion (P10)", async () => {
+    const id = newId();
+    const a = await join(id);
+    a.send(start(0, 0));
+    a.send(END);
+    await holds(id, 0);
+    await failSaves(id);
+    for (let batch = 0; batch < 10; batch++) {
+      // Each batch starts a new second for the message rate (spec 002 FR-27).
+      await runInDurableObject(stubFor(id), (room) => {
+        for (const p of room.participants.values()) p.strokeWindow = [];
+      });
+      const ids = Array.from({ length: 10 }, (_, i) => 1 + batch * 10 + i);
+      for (const n of ids) {
+        a.send(start(n, n));
+        a.send(END);
+      }
+      await holds(id, 0, ...ids);
+      a.send(erase(...ids));
+      await holds(id, 0);
+    }
+    const waiting = () => runInDurableObject(stubFor(id), (room) => [...room.waiting].filter((k) => k[0] === "s"));
+    expect(await waiting()).toEqual([]);
+    a.send(erase(0));
+    await holds(id);
+    expect(await waiting()).toEqual(["s0"]);
+    expect(strokesOf(await keptOf(id))).toEqual(["s0"]);
+    await mendSaves(id);
+    a.send(start(1, 1));
+    a.send(END);
+    await holds(id, 101);
+    expect(await waiting()).toEqual([]);
+    expect(strokesOf(await keptOf(id))).toEqual(["s101"]);
+    await runInDurableObject(stubFor(id), (room) => expect([...room.stored]).toEqual(["s101"]));
   });
 });

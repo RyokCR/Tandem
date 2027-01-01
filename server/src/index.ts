@@ -20,6 +20,7 @@ import {
   unionRuns,
 } from "./logic";
 import type { Message } from "./protocol";
+import { encodeRecord, encodeRoom, encodeStroke, encodeVisit } from "./saved";
 
 export type Participant = {
   color: number;
@@ -46,21 +47,27 @@ const randomLife = () => {
   return (hi & 0x1fffff) * 2 ** 32 + lo;
 };
 
-// One instance per room ID (idFromName). Nothing is stored, not even an alarm (spec 006 FR-11), so a room
-// ends with its last participant (FR-22). Participants use the standard WebSocket API, so
-// the object stays in memory while any is connected (002 D2, reversing 001-D6).
+// One instance per room ID (idFromName). Each finished stroke and each removal is saved in the object's storage before
+// it is forwarded (spec 006 FR-3, plan D3); a room where nothing was drawn stores nothing, not even an alarm (FR-11).
+// Nothing is read back yet (spec 006 T8), so a room still ends with its last participant (FR-22). Participants use
+// the standard WebSocket API, so the object stays in memory while any is connected (002 D2, reversing 001-D6).
 export class Room extends DurableObject<Env> {
   // Current participants only: remove() deletes, so a socket's hide goes out once (D3).
   readonly participants = new Map<WebSocket, Participant>();
   // By identity, given in acceptance order and never reused while the room exists (002 D3,
-  // 003 D2, D3); insertion order is stacking order. In memory only, cleared when the room
-  // empties (002 FR-21).
+  // 003 D2, D3); insertion order is stacking order. The finished ones are in storage
+  // too; cleared from memory when the room empties (spec 006 FR-2, D7).
   readonly strokes = new Map<number, Stroke>();
   nextStroke = 0;
   // Spec 004 (plan D3, D4): the room life's random name, and per tab key its answers and cut.
   // Both cleared when the room life ends.
   life: number | null = null;
   readonly tabs = new Map<string, TabLog>();
+  // Spec 006, plan Storage, by storage key (s<identity>, t<tab key>): waiting, what is to be written or deleted at the
+  // next save; stored, what has a row in storage now. kept: whether anything is kept for the room.
+  readonly waiting = new Set<string>();
+  readonly stored = new Set<string>();
+  private kept = false;
   // Spec 006 D4: runs tick while anyone is in the room, null otherwise.
   private timer: ReturnType<typeof setInterval> | null = null;
 
@@ -82,7 +89,11 @@ export class Room extends DurableObject<Env> {
       return new Response(null, { status: 101, webSocket: client });
     }
     for (const ws of earlier) this.remove(ws, true); // before registering: their hide and end skip the new socket
-    this.life ??= randomLife(); // a room life starts
+    if (this.life === null) {
+      // Temporary (spec 006 T8 reads it back instead): what an earlier room life left must not mix with this one's.
+      for (const [key] of [...this.ctx.storage.kv.list()]) this.ctx.storage.kv.delete(key);
+      this.life = randomLife(); // a room life starts
+    }
     const tab = j.tab;
     this.participants.set(server, { color, lastSeenMs: Date.now(), cursorWindow: [], strokeWindow: [], drawing: null, tab, conn: tab === null ? 0 : j.conn }); // FR-24
     this.timer ??= setInterval(() => this.tick(Date.now()), PING_INTERVAL_MS);
@@ -149,8 +160,12 @@ export class Room extends DurableObject<Env> {
         if (!("runs" in parsed) || (s.runs[0] === 0 && s.runs[1] === MAX_MARKS)) this.strokes.delete(id); // 003 FR-14, FR-15
         strokes.push(id);
         parts.push(entry);
+        this.waiting.add(`s${id}`);
       });
-      if (strokes.length > 0) this.broadcast(ws, { type: "erase", strokes, parts }); // as received; nothing back (FR-17)
+      if (strokes.length === 0) return;
+      if (p.tab !== null && !this.stored.has(`t${p.tab}`)) this.waiting.add(`t${p.tab}`); // spec 006 FR-22: its first removal
+      this.save(); // before it is forwarded (spec 006 D3)
+      this.broadcast(ws, { type: "erase", strokes, parts }); // as received; nothing back (FR-17)
       return;
     }
     if (m.type !== "cursor" && m.type !== "hide") {
@@ -204,6 +219,54 @@ export class Room extends DurableObject<Env> {
     if (log) this.tabs.set(p.tab!, logAnswer(log, answer));
   }
 
+  // Spec 006, plan "Server: save": writes everything waiting, or nothing. Called in the same uninterrupted step as the
+  // change, before it is forwarded (D3). Never throws: what could not be written waits for the next save (FR-15).
+  private save() {
+    const rows = new Map<string, string | null>();
+    for (const key of this.waiting) {
+      const row = this.rowOf(key);
+      if (row !== null || this.stored.has(key)) rows.set(key, row);
+      else this.waiting.delete(key); // gone before it was ever written: nothing to delete (P10)
+    }
+    if (rows.size === 0) return;
+    const first: [string, string][] = this.kept
+      ? []
+      : [["room", encodeRoom(this.life!, this.env.VERSION)], ["visit", encodeVisit(true, Date.now())]];
+    try {
+      this.commit(new Map([...first, ...rows]));
+    } catch {
+      return; // all of it is still waiting
+    }
+    this.kept = true;
+    this.waiting.clear();
+    for (const [key, row] of rows) {
+      if (row === null) this.stored.delete(key);
+      else this.stored.add(key);
+    }
+  }
+
+  // The value to keep under a waiting key, null when the room no longer has it. In a record every stroke counts as
+  // saved except one still being drawn (plan Storage, review 2).
+  private rowOf(key: string): string | null {
+    if (key[0] === "s") {
+      const s = this.strokes.get(Number(key.slice(1)));
+      return s?.json == null ? null : encodeStroke({ json: s.json, length: s.length, runs: s.runs });
+    }
+    const log = this.tabs.get(key.slice(1));
+    return log ? encodeRecord(log, (id) => this.strokes.get(id)?.json !== null) : null;
+  }
+
+  // All of it or nothing (FR-15); null deletes the key. Its own method so that tests can make it fail.
+  commit(rows: ReadonlyMap<string, string | null>) {
+    const { storage } = this.ctx;
+    storage.transactionSync(() => {
+      for (const [key, row] of rows) {
+        if (row === null) storage.kv.delete(key);
+        else storage.kv.put(key, row);
+      }
+    });
+  }
+
   // Idempotent: the hide goes out once, so a later reuse of the color is never hidden (D3).
   // keepLife: an earlier connection removed by its tab's join, which never ends the room life (spec 004 D2).
   private remove(ws: WebSocket, keepLife = false) {
@@ -225,7 +288,11 @@ export class Room extends DurableObject<Env> {
     if (this.participants.size === 0 && !keepLife) {
       if (this.timer !== null) clearInterval(this.timer);
       this.timer = null;
-      this.strokes.clear(); // 002 FR-21, FR-22
+      this.save(); // spec 006 FR-2, FR-25: a last try at what is still waiting
+      this.waiting.clear();
+      this.stored.clear();
+      this.kept = false;
+      this.strokes.clear(); // from memory only (spec 006 D7)
       this.nextStroke = 0; // safe: no connection outlives the room (003 D2)
       this.tabs.clear(); // spec 004: the room life ends
       this.life = null;
@@ -238,6 +305,9 @@ export class Room extends DurableObject<Env> {
     s.json = JSON.stringify({ type: "start", stroke, color: s.color, width: s.width, points: s.points });
     s.points = null;
     p.drawing = null;
+    this.waiting.add(`s${stroke}`);
+    if (p.tab !== null) this.waiting.add(`t${p.tab}`); // spec 006 FR-22: the board and the record always match
+    this.save(); // before it is forwarded (spec 006 D3)
     this.broadcast(ws, { type: "end", stroke });
   }
 }
