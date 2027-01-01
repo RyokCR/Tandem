@@ -220,7 +220,8 @@ join(request):                                          # one synchronous step, 
       else: fill strokes, records (atRestart), life; nextStroke = firstIdentity(kept, now)
       wake = a new random number; failing = false (FR-15)
     full check, as today
-    remove the tab's earlier connections, as today      # each one's stroke in progress is ended, saved and forwarded
+    remove the tab's earlier connections, as today      # each one's stroke in progress is ended, saved and forwarded;
+                                                        # the tab is not marked as having left (corrected 2027-01-01)
     before = the tab's record as it is now, or none
     register; start the in-memory timer if it is not running
     welcome { …, wake, unsaved: failing, measure? }
@@ -232,8 +233,9 @@ join(request):                                          # one synchronous step, 
   catch error: undo the join (below); throw error       # the entry answers unreadable and logs it (D17)
   # the last step (D18; Q11): nothing after it can fail
   drop the records over the limits (toDrop)             # in memory, whether or not something is kept (FR-22)
+  the tab's return, if it has a record and was marked as having left: pending, whether or not something is kept (corrected 2027-01-01)
   if something is kept:
-    pending: the dropped records' deletion; the tab's return, if it has a record; if this join did the reading: visit here, the records atRestart marked, and the alarm at nextSlot(now)
+    pending: the dropped records' deletion; if this join did the reading: visit here, the records atRestart marked, and the alarm at nextSlot(now)
                                                         # D14: restart detection within 24 h; re-arms a lost alarm (FR-30, last point)
     try to write what is pending (presence, then alarm) # a failure stays pending for the timer; never a failed join
                                                         # while saving fails: `visit` and the alarm only ("Storage")
@@ -244,6 +246,8 @@ undo the join:                                          # same synchronous step,
   if the tab was registered: take it out of the participants, close its socket, send nothing to the others
                              its record = before (none if this join made it)
   if this join removed earlier connections of the tab: the tab has left, handled as any leaving; if nobody is in the room, "last participant removed"
+                             # the removal marked no leaving, so the undo does: if the tab has a record, left = now and its key waiting;
+                             # then drop the records over the limits and write presence (corrected 2027-01-01)
   else if nobody is in the room: clear the memory and stop the timer; write nothing
 ```
 A join creates an entry in the room's memory (`tabs`) for a tab that has none, starting at its `seen`. The entry is marked "no record" until the tab has a record ("Server: a tab leaves"): its first start answered or its first removal applied. So a readmission cut short before `ready` gives the same answer the next time (Definitions: last full connection). An entry read from storage is always a record. (Corrected 2026-12-30: it said "until that tab's first new start", which left out a tab that only erases.)
@@ -259,7 +263,7 @@ The join no longer waits for `setAlarm` (today it does), so a join to a room in 
 - **A room that this join loaded.** Nobody else can be in it, so its memory is cleared, as at the last leave (D7), but without that leave's save, presence write or alarm. The next join reads storage again, with a new `wake`. A new room life or a measurement room that this join started is gone too; nobody was told of it. Records marked `restart` at the reading are marked again at the next one, so their 10 minutes start later, never sooner (FR-22).
 - **A room with others in it.** It goes on as before, with its timer running. The tab's record is as it was, and no record is dropped in a join before its last step.
 - **What is pending.** The visit, the return and the alarm become pending only in the last step, so a failed join leaves none of them for the timer or for another tab's save to write. What was pending for others before stays pending.
-- **An earlier connection of the same tab** is removed before the tab is registered, because the board the tab receives must have that connection's stroke ended (spec 004 FR-22), and saved before it is sent (D3, D9). That can't be undone. If the join then fails, the tab has left: its stroke stays ended and saved, its leaving is recorded, and if it was alone the ordinary last leave runs. This records the end of the earlier stay, which was a real one, not a visit by the failed attempt. The server would have done the same within 30 seconds of the drop (spec 001 FR-25) if the tab had not come back by then. If the tab was alone while saving fails, the last leave's `save()` fails too and what was not saved is lost (FR-15). It is still a change to what is kept, during an attempt that otherwise changes nothing: accepted by the user (Q12), and one of FR-20's two exceptions (spec Q35).
+- **An earlier connection of the same tab** is removed before the tab is registered, because the board the tab receives must have that connection's stroke ended (spec 004 FR-22), and saved before it is sent (D3, D9). That can't be undone. If the join then fails, the tab has left: its stroke stays ended and saved, its leaving is recorded, and if it was alone the ordinary last leave runs. The removal itself doesn't mark the tab as having left, so the undo has to record the leaving (corrected 2027-01-01; "Server: a tab leaves"). This records the end of the earlier stay, which was a real one, not a visit by the failed attempt. The server would have done the same within 30 seconds of the drop (spec 001 FR-25) if the tab had not come back by then. If the tab was alone while saving fails, the last leave's `save()` fails too and what was not saved is lost (FR-15). It is still a change to what is kept, during an attempt that otherwise changes nothing: accepted by the user (Q12), and one of FR-20's two exceptions (spec Q35).
 
 **Recording the visit last** changes nothing else. If that write fails, the tab is admitted all the same, no notice shows, and the timer tries again within 60 seconds (FR-22, FR-30). A lost alarm is set again whenever a tab is admitted by a join that read the room, as FR-30's last point asks (D14); a join that fails leaves that to the next one. The write is a presence write, not a save, so it neither sends nor delays `saving`; a stroke ended by removing an earlier connection is saved before `welcome` is built, so `unsaved` is already right (D9). `setAlarm` is not awaited: if it fails after the answer, the alarm is pending again.
 
@@ -308,11 +312,17 @@ tick(now): remove silent participants, ping the others, as alarm() does today
 ### Server: a tab leaves (FR-22; correction of 2026-12-30)
 ```
 when a connection is removed and no other connection of its tab is in the room:
-  the tab has a record: left = now, in memory at once; its write is pending if something is kept
+  the tab has a record: left = now, in memory at once; its write is pending, whether or not something is kept;
+                        not when its own new join removes the connection: then nothing is marked (both corrected 2027-01-01)
   it has none:          its entry in `tabs` is deleted; nothing is written for it
-                                                        # while saving fails, a record's write waits for save() ("Storage")
+                                                        # while saving fails, a record's write waits for save() ("Storage");
+                                                        # so it does while nothing is kept: only save() can write then (N1)
   then drop the records over the limits (toDrop)        # not when a join removes it: that join's last step does
 ```
+**Two corrections of 2027-01-01**, from task 10's first sitting; the user accepted both that day ("i accept, start the secong sitting"). No reason of the user's is recorded.
+1. **A tab whose own new join removes its earlier connection isn't marked as having left**, since the same step readmits it. So storage never says that it left. If that join then fails partway, its undo must record the leaving: set `left`, add the record's key to what is waiting, then drop the records over the limits and write presence ("Server: join", undo; task 11).
+2. **A record's leaving or return is marked as waiting also when nothing is kept for the room.** Only `save()` can write then, so N1 holds, and the record goes in with the first save. This plan said that its write is pending only if something is kept.
+
 **A tab has a record** when it has had at least one start answered, accepted or refused, or one removal applied, in this room life, or when its record was read from storage (FR-22, first point). A discarded start, or an erase message of which nothing was applied, gives none. The content of the entry doesn't tell (a tab that only erased has no answers, like one that only watched), so the room keeps a mark in memory. The mark is in neither `TabLog` nor the saved format.
 
 Without the deletion, entries of tabs that only watched would either count toward the 100 and push out real records, or, if `toDrop` skipped them, pile up without limit in a room in use, one for each new tab key (P10). With it, `tabs` holds at most one entry per participant and the 200 records of tabs that are gone: 210 (FR-22). The cases:

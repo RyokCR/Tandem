@@ -1,9 +1,9 @@
 import { env, exports } from "cloudflare:workers";
-import { abortAllDurableObjects, runInDurableObject } from "cloudflare:test";
+import { abortAllDurableObjects, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
 import { encodeRuns, PING_INTERVAL_MS, type TabLog } from "../src/logic";
 import type { Message } from "../src/protocol";
-import { decodeKept, encodeRecord, encodeRoom, encodeStroke, encodeVisit } from "../src/saved";
+import { DAY_MS, decodeKept, encodeRecord, encodeRoom, encodeStroke, encodeVisit, nextSlot, slotMinute } from "../src/saved";
 
 const newId = () => crypto.randomUUID().replaceAll("-", "").slice(0, 22);
 const stubFor = (id: string) => env.ROOMS.get(env.ROOMS.idFromName(id));
@@ -1089,14 +1089,15 @@ describe("Keyed joins (spec 004 FR-17, FR-22; plan D1, D3, D5)", () => {
       restart: false,
     });
 
-    // 101 departed tabs' logs, newer than a's: a new tab's join drops only the oldest one with no live connection.
+    // 101 departed tabs' logs, newer than a's: a new tab's join drops only that of the one that left longest ago,
+    // not the oldest created (spec 006 FR-22, Q26).
     const departed = Array.from({ length: 101 }, () => newId());
     await runInDurableObject(stub, (room) => {
-      for (const t of departed) room.tabs.set(t, { first: 0, answers: [], cut: null, left: null, restart: false });
+      for (const [i, t] of departed.entries()) room.tabs.set(t, { first: 0, answers: [], cut: null, left: 1000 + ((i + 50) % 101), restart: false });
     });
     const kb = newId();
     await join(id, as(kb, 0));
-    expect(await runInDurableObject(stub, (room) => [...room.tabs.keys()])).toEqual([k, ...departed.slice(1), kb]);
+    expect(await runInDurableObject(stub, (room) => [...room.tabs.keys()])).toEqual([k, ...departed.filter((_, i) => i !== 51), kb]);
   });
 
   it("answers 400 to a malformed join query and leaves the room untouched", async () => {
@@ -2792,4 +2793,1375 @@ describe("A room that ends while saving fails (spec 006 FR-2, FR-15, FR-24, FR-2
     expect(new Set(given).size).toBe(given.length);
     expect(given).toEqual([...given].sort((x, y) => x - y));
   });
+});
+
+// Spec 006 (T10, first sitting): who is in the room and when each tab left, and the records' limits.
+type Kept = Record<string, string>;
+const MINUTE = 60_000;
+const visitOf = (rows: Kept): { here: boolean; at: number } => JSON.parse(rows.visit);
+const logOf = (rows: Kept, key: string): TabLog => JSON.parse(rows[key]);
+// A moment after `from` and not after now: waiting for the room moves a faked date a little.
+const since = (from: number) => ({
+  asymmetricMatch: (v: unknown) => typeof v === "number" && v >= from && v <= Date.now(),
+  toString: () => `a time from ${from} on`,
+});
+// Runs `f` with a date the test moves. Only Date is faked, which works across restarts (plan "Testing strategy").
+async function withDate(f: (move: (ms: number) => number) => Promise<void>) {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    await f((ms) => (vi.setSystemTime(Date.now() + ms), Date.now()));
+  } finally {
+    vi.useRealTimers();
+  }
+}
+// A write given a stroke; one of `visit` or of records alone is not.
+const givenStroke = (rows: ReadonlyMap<string, Row>) => [...rows].some(([key, v]) => key[0] === "s" && v !== null);
+const tabsOf = (id: string) => runInDurableObject(stubFor(id), (room) => [...room.tabs.keys()]);
+const recordsIn = (rows: Kept) => Object.keys(rows).filter((key) => key[0] === "t").map((key) => key.slice(1)).sort();
+// `n` tabs that left, in this order, long before now, each with a record.
+const goneTabs = (n: number) => Array.from({ length: n }, (_, i) => String(i).padStart(22, "0"));
+const goneRows = (tabs: string[]) => Object.fromEntries(tabs.map((t, i) => [`t${t}`, keptRecord({ answers: [i], left: 1000 + i })]));
+// A tab joins, draws and leaves, with `n` others in the room.
+async function drawsAndLeaves(id: string, n: number, tab = newId()) {
+  const c = await rejoin(id, as(tab, 0));
+  await draw(id, c, 1);
+  c.ws.close(1000);
+  await inRoom(id, n);
+  return tab;
+}
+
+describe("Who is in the room is recorded (spec 006 FR-12, FR-22, FR-30)", () => {
+  it("each leaving and return of a tab with a record, everyone's leaving and the next visit, with their times", async () =>
+    withDate(async (move) => {
+      const id = newId();
+      const k = newId();
+      const o = await join(id);
+      const a = await rejoin(id, as(k, 0));
+      await draw(id, a, 1);
+      const first = await keptOf(id);
+      expect([visitOf(first).here, logOf(first, `t${k}`).left]).toEqual([true, null]);
+
+      const left = move(MINUTE);
+      a.ws.close(1000);
+      await inRoom(id, 1);
+      let rows = await keptOf(id);
+      expect(logOf(rows, `t${k}`)).toEqual({ first: 0, answers: [0], cut: null, left: since(left), restart: false });
+      expect(rows.visit).toBe(first.visit); // somebody is still there
+
+      move(MINUTE);
+      const b = await rejoin(id, as(k, 1, 1));
+      rows = await keptOf(id);
+      expect([logOf(rows, `t${k}`).left, rows.visit]).toEqual([null, first.visit]);
+
+      const empty = move(MINUTE);
+      await leave(id, o, b);
+      rows = await keptOf(id);
+      expect(visitOf(rows)).toEqual({ here: false, at: since(empty) });
+      expect(logOf(rows, `t${k}`)).toMatchObject({ left: since(empty), restart: false });
+
+      const back = move(MINUTE);
+      await rejoin(id, as(k, 2, 1));
+      rows = await keptOf(id);
+      expect(visitOf(rows)).toEqual({ here: true, at: since(back) });
+      expect(logOf(rows, `t${k}`)).toMatchObject({ left: null, restart: false });
+    }));
+
+  it("the last participant leaves while drawing its first stroke: what is kept says that nobody is there", async () => {
+    const id = newId();
+    const k = newTab();
+    const t = Date.now();
+    const a = await rejoin(id, k.query);
+    await draw(id, a, 1, false);
+    await leave(id, a);
+    const rows = await keptOf(id);
+    expect(visitOf(rows)).toEqual({ here: false, at: since(t) });
+    expect(logOf(rows, k.key)).toMatchObject({ answers: [0], left: since(t), restart: false });
+  });
+
+  it("a readmission that removes the tab's own earlier connection is no leaving, and a tab that only watches writes nothing", async () => {
+    const id = newId();
+    const k = newId();
+    const o = await join(id);
+    const a = await rejoin(id, as(k, 0));
+    await draw(id, a, 1);
+    const before = await keptOf(id);
+    const saves = await controlSaves(id, works);
+    const b = await rejoin(id, as(k, 1, 1));
+    const w = await rejoin(id);
+    w.ws.close(1000);
+    await inRoom(id, 2);
+    expect(saves.keys()).toEqual([]);
+    expect(await keptOf(id)).toEqual(before);
+    await leave(id, o, b);
+    expect(logOf(await keptOf(id), `t${k}`).left).not.toBe(null);
+  });
+
+  it("a visit and a return that can't be recorded: the tab is admitted, no notice shows, and tick records both within 60 s", async () =>
+    withDate(async (move) => {
+      const id = newId();
+      const k = newId();
+      const a = await rejoin(id, as(k, 0));
+      await draw(id, a, 1);
+      await leave(id, a);
+      const before = await keptOf(id);
+      const saves = await controlSaves(id);
+      const t = move(MINUTE);
+      const b = await rejoin(id, as(k, 1, 1));
+      expect([b.board, b.raw[0].unsaved]).toEqual([finished(0, 1), false]);
+      expect(saves.keys()).toEqual([["t" + k, "visit"]]);
+      expect(await keptOf(id)).toEqual(before);
+      const tried = Date.now();
+      await tickAt(id, t + RETRY_AFTER - 10_000);
+      expect(saves.tries).toHaveLength(1); // at most once every 50 s
+      await tickAt(id, tried + RETRY_AFTER);
+      expect(saves.tries).toHaveLength(2);
+      saves.fails = works;
+      await tickAt(id, tried + 2 * RETRY_AFTER);
+      expect(saves.tries).toHaveLength(3);
+      const rows = await keptOf(id);
+      expect(visitOf(rows)).toEqual({ here: true, at: since(t) });
+      expect(logOf(rows, `t${k}`)).toMatchObject({ left: null, restart: false });
+      await tickAt(id, tried + 9 * RETRY_AFTER); // nothing pending any more
+      expect(saves.tries).toHaveLength(3);
+      expect(savings(b)).toEqual([]);
+      const c = await join(id);
+      expect(c.raw[0].unsaved).toBe(false);
+    }));
+
+  it("a save that works writes what is pending too", async () => {
+    const id = newId();
+    const k = newId();
+    const a = await rejoin(id, as(k, 0));
+    await draw(id, a, 1);
+    await leave(id, a);
+    const saves = await controlSaves(id);
+    const b = await rejoin(id, as(k, 1, 1));
+    const again = await rejoin(id, as(k, 2, 1));
+    await b.closed();
+    expect(saves.tries).toHaveLength(2); // one for each join, as its last step
+    const o = await join(id);
+    saves.fails = works;
+    saves.tries.length = 0;
+    const n = await draw(id, o, 2);
+    expect(saves.keys()).toEqual([[`s${n}`, "t" + k, "visit"]]);
+    expect(visitOf(await keptOf(id)).here).toBe(true);
+    await tickAt(id, Date.now() + 9 * RETRY_AFTER);
+    expect(saves.tries).toHaveLength(1);
+    expect([savings(again), savings(o)]).toEqual([[], []]);
+  });
+
+  it("a tab's leaving that can't be recorded shows no notice, and tick records it with its own time", async () =>
+    withDate(async (move) => {
+      const id = newId();
+      const k = newId();
+      const o = await join(id);
+      const a = await rejoin(id, as(k, 0));
+      await draw(id, a, 1);
+      const saves = await controlSaves(id);
+      const left = move(MINUTE);
+      a.ws.close(1000);
+      await inRoom(id, 1);
+      const upTo = Date.now();
+      saves.fails = works;
+      move(MINUTE);
+      await tickAt(id, Date.now());
+      const log = logOf(await keptOf(id), `t${k}`);
+      expect(log.left).toEqual(since(left));
+      expect(log.left).toBeLessThanOrEqual(upTo);
+      expect(savings(o)).toEqual([]);
+    }));
+
+  it("a silent tab that tick removes left at the time of that tick", async () => {
+    const id = newId();
+    const k = newTab();
+    await join(id);
+    await draw(id, await rejoin(id, k.query), 1);
+    const now = Date.now() + 20_000;
+    await runInDurableObject(stubFor(id), (room) => {
+      for (const p of room.participants.values()) if (p.tab === null) p.lastSeenMs = now;
+      room.tick(now);
+    });
+    expect(logOf(await keptOf(id), k.key)).toMatchObject({ left: now, restart: false });
+  });
+
+  it("a return that could not be recorded before a restart: the tab counts as having left at its recorded leaving", async () =>
+    withDate(async (move) => {
+      const id = newId();
+      const k = newId();
+      const o = await join(id);
+      const a = await rejoin(id, as(k, 0));
+      await draw(id, a, 1);
+      a.ws.close(1000);
+      await inRoom(id, 1);
+      const left = logOf(await keptOf(id), `t${k}`).left;
+      await failSaves(id);
+      move(MINUTE);
+      await rejoin(id, as(k, 1, 1));
+      expect(savings(o)).toEqual([]);
+      await abortAllDurableObjects();
+      await join(id);
+      expect(logOf(await keptOf(id), `t${k}`)).toMatchObject({ left, restart: false });
+    }));
+});
+
+describe("Nothing kept, nothing recorded (spec 006 FR-9, FR-11, FR-15; plan Storage, N1, N6, Review 2)", () => {
+  it("a new board whose first save fails for the stroke only: a join, a retry and everyone leaving write no key (N1)", async () => {
+    const id = newId();
+    const a = await rejoin(id);
+    const saves = await controlSaves(id, givenStroke);
+    await draw(id, a, 1);
+    expect(await keptOf(id)).toEqual({});
+    const b = await rejoin(id);
+    expect(await keptOf(id)).toEqual({});
+    await tickAt(id, Date.now() + RETRY_AFTER);
+    expect(await keptOf(id)).toEqual({});
+    a.ws.close(1000);
+    await inRoom(id, 1);
+    expect(await keptOf(id)).toEqual({});
+    await leave(id, b);
+    expect(await keptOf(id)).toEqual({});
+    expect(saves.tries.every(givenStroke)).toBe(true); // nothing was even tried without the stroke
+    const c = await rejoin(id);
+    expect(c.board).toEqual([]);
+    expect(c.life).not.toBe(a.life);
+  });
+
+  it("once what was kept is gone from storage, a visit writes nothing and the next first save writes room and visit again", async () => {
+    const id = newId();
+    const a = await rejoin(id);
+    await draw(id, a, 1);
+    await leave(id, a);
+    await runInDurableObject(stubFor(id), (_, s) => {
+      for (const [key] of [...s.storage.kv.list()]) s.storage.kv.delete(key); // as a deletion leaves it; the room stays in memory
+    });
+    const b = await rejoin(id);
+    expect([b.board, await keptOf(id)]).toEqual([[], {}]);
+    expect(b.life).not.toBe(a.life);
+    await leave(id, b);
+    expect(await keptOf(id)).toEqual({});
+    const c = await rejoin(id);
+    const n = await draw(id, c, 2);
+    expect(Object.keys(await keptOf(id))).toEqual(expect.arrayContaining(["room", `s${n}`, "visit"]));
+    expect(visitOf(await keptOf(id)).here).toBe(true); // not what the last leave left unwritten
+    await abortAllDurableObjects();
+    expect((await rejoin(id)).board).toEqual(finished(n, 2));
+  });
+
+  it("after a new version, while saving fails only visit is written; the first save that works updates room and deletes the old records, in one transaction (N6)", async () => {
+    const id = newId();
+    const k = newTab();
+    const a = await rejoin(id, k.query);
+    await draw(id, a, 1);
+    await abortAllDurableObjects();
+    const before = await keptOf(id);
+    await atVersion(NEXT, async () => {
+      let saves = await controlSaves(id);
+      const b = await rejoin(id, newTab().query, NEXT);
+      await draw(id, b, 2);
+      saves.fails = givenStroke;
+      saves.tries.length = 0;
+      const t = Date.now() + RETRY_AFTER;
+      await tickAt(id, t);
+      expect(saves.tries.map(givenStroke)).toEqual([true, false]);
+      expect(saves.keys()[1]).toEqual(["visit"]);
+      let rows = await keptOf(id);
+      expect(rows.visit).not.toBe(before.visit);
+      expect({ ...rows, visit: "" }).toEqual({ ...before, visit: "" });
+      saves.tries.length = 0;
+      await tickAt(id, t + RETRY_AFTER);
+      expect(saves.keys()[0]).toEqual(expect.arrayContaining(["room", k.key])); // still to be done
+
+      await abortAllDurableObjects();
+      saves = await controlSaves(id);
+      const c = await rejoin(id, asOf(k.key.slice(1), 1, 0, a.wake), NEXT); // ignored again
+      expect([c.replay, c.board, c.ready]).toEqual([[], finished(0, 1), READY]);
+      const o = await rejoin(id, newTab().query, NEXT);
+      const n = await draw(id, o, 3);
+      saves.fails = works;
+      saves.tries.length = 0;
+      await tickAt(id, Date.now() + RETRY_AFTER);
+      expect(saves.tries).toHaveLength(1);
+      expect(saves.tries[0].get(k.key)).toBe(null);
+      rows = await keptOf(id);
+      expect(JSON.parse(rows.room).version).toBe(NEXT);
+      expect(strokesOf(rows)).toEqual(["s0", `s${n}`]);
+      expect(recordsIn(rows)).not.toContain(k.key.slice(1));
+    });
+  });
+
+  it("after a new version, a join's own write updates room and deletes the old records too, in one transaction (N6)", async () => {
+    const id = newId();
+    const k = newTab();
+    await draw(id, await rejoin(id, k.query), 1);
+    await abortAllDurableObjects();
+    await atVersion(NEXT, async () => {
+      const saves = await controlSaves(id, works);
+      await rejoin(id, newTab().query, NEXT);
+      expect(saves.keys()).toEqual([["room", k.key, "visit"]]);
+      const rows = await keptOf(id);
+      expect(Object.keys(rows).sort()).toEqual(["room", "s0", "visit"]);
+      expect(JSON.parse(rows.room).version).toBe(NEXT);
+    });
+  });
+
+  it("while saving fails no record is written on its own: a leaving waits for the stroke it belongs with (Review 2)", async () => {
+    const id = newId();
+    const k = newTab();
+    const o = await join(id);
+    const a = await rejoin(id, k.query);
+    await draw(id, a, 1);
+    const before = await keptOf(id);
+    const saves = await controlSaves(id, givenStroke);
+    const t = Date.now();
+    await draw(id, a, 2);
+    a.ws.close(1000);
+    await inRoom(id, 1);
+    const b = await rejoin(id);
+    expect(await keptOf(id)).toEqual(before);
+    await tickAt(id, Date.now() + RETRY_AFTER);
+    expect((await keptOf(id))[k.key]).toBe(before[k.key]);
+    saves.fails = works;
+    saves.tries.length = 0;
+    await tickAt(id, Date.now() + 2 * RETRY_AFTER);
+    expect(saves.keys()).toEqual([["s1", k.key, "visit"]]);
+    expect(logOf(await keptOf(id), k.key)).toMatchObject({ answers: [0, 1], left: since(t), restart: false });
+    await leave(id, o, b);
+  });
+
+  it("everyone leaves and the last save fails: visit alone is written, with the leaving's time (Review 2)", async () =>
+    withDate(async (move) => {
+      const id = newId();
+      const k = newTab();
+      const a = await rejoin(id, k.query);
+      await draw(id, a, 1);
+      const before = await keptOf(id);
+      await controlSaves(id, givenStroke);
+      await draw(id, a, 2);
+      const left = move(MINUTE);
+      await leave(id, a);
+      const rows = await keptOf(id);
+      expect(visitOf(rows)).toEqual({ here: false, at: since(left) });
+      expect({ ...rows, visit: "" }).toEqual({ ...before, visit: "" });
+    }));
+});
+
+describe("Tabs that were in the room at a restart (spec 006 FR-22; plan Review 3)", () => {
+  // Tab k drew and was in the room when it stopped; a join of another tab a minute later does the reading.
+  async function restarted(move: (ms: number) => number) {
+    const id = newId();
+    const k = newTab();
+    await draw(id, await rejoin(id, k.query), 1);
+    await abortAllDurableObjects();
+    expect(logOf(await keptOf(id), k.key).left).toBe(null);
+    const at = move(MINUTE);
+    return { id, k, at };
+  }
+
+  it("the join that does the reading writes that they left then, by a restart; a later reading changes nothing of it", async () =>
+    withDate(async (move) => {
+      const { id, k, at } = await restarted(move);
+      const b = await rejoin(id);
+      const marked = logOf(await keptOf(id), k.key);
+      expect(marked).toMatchObject({ answers: [0], left: since(at), restart: true });
+      await leave(id, b);
+      move(24 * 60 * MINUTE);
+      await rejoin(id);
+      expect(logOf(await keptOf(id), k.key)).toEqual(marked);
+      const left = await runInDurableObject(stubFor(id), (room) => room.tabs.get(k.key.slice(1))!.left);
+      expect(left).toBe(marked.left);
+    }));
+
+  it("one of them that returns is in the room again, and can be read back", async () =>
+    withDate(async (move) => {
+      const { id, k } = await restarted(move);
+      await rejoin(id);
+      const a = await rejoin(id, as(k.key.slice(1), 1, 1));
+      expect(logOf(await keptOf(id), k.key)).toMatchObject({ left: null, restart: false });
+      await abortAllDurableObjects();
+      const c = await rejoin(id, asOf(k.key.slice(1), 2, 1, a.wake)); // does the reading itself
+      expect(c.ready).toEqual({ type: "ready", first: 0, saved: [0] });
+      expect(logOf(await keptOf(id), k.key)).toMatchObject({ left: null, restart: false });
+    }));
+
+  it("when that write fails, tick does it within 60 s, with no notice", async () =>
+    withDate(async (move) => {
+      const { id, k, at } = await restarted(move);
+      const saves = await controlSaves(id);
+      const b = await rejoin(id);
+      expect(logOf(await keptOf(id), k.key).left).toBe(null);
+      const upTo = Date.now();
+      saves.fails = works;
+      await tickAt(id, upTo + RETRY_AFTER);
+      const log = logOf(await keptOf(id), k.key);
+      expect(log).toMatchObject({ left: since(at), restart: true });
+      expect(log.left).toBeLessThanOrEqual(upTo);
+      expect(savings(b)).toEqual([]);
+    }));
+
+  it("a tab whose leaving could not be written is marked by the next reading, once", async () =>
+    withDate(async (move) => {
+      const id = newId();
+      const k = newTab();
+      const o = await join(id);
+      const a = await rejoin(id, k.query);
+      await draw(id, a, 1);
+      await failSaves(id);
+      a.ws.close(1000);
+      await inRoom(id, 1);
+      expect(savings(o)).toEqual([]);
+      await abortAllDurableObjects();
+      const at = move(MINUTE);
+      await join(id);
+      const marked = logOf(await keptOf(id), k.key);
+      expect(marked).toMatchObject({ left: since(at), restart: true });
+      await abortAllDurableObjects();
+      move(MINUTE);
+      await join(id);
+      expect(logOf(await keptOf(id), k.key)).toEqual(marked);
+    }));
+
+  it("60 that drew leave after the restart, then everyone, and 40 more after the next reading: its record is the one dropped", async () =>
+    withDate(async (move) => {
+      const { id, k } = await restarted(move);
+      const w = await rejoin(id);
+      const drew: string[] = [];
+      for (let i = 0; i < 60; i++) drew.push(await drawsAndLeaves(id, 1));
+      await leave(id, w);
+      move(20 * MINUTE);
+      await rejoin(id);
+      for (let i = 0; i < 39; i++) drew.push(await drawsAndLeaves(id, 1));
+      expect(recordsIn(await keptOf(id))).toEqual([...drew, k.key.slice(1)].sort());
+      drew.push(await drawsAndLeaves(id, 1));
+      expect(recordsIn(await keptOf(id))).toEqual([...drew].sort());
+      expect((await tabsOf(id)).filter((t) => t === k.key.slice(1))).toEqual([]);
+    }));
+});
+
+describe("The records' order and limits (spec 006 FR-22, Q24, Q26; plan 'Server: a tab leaves')", () => {
+  it("at most 100 that left: each further leaving drops the one that left longest ago, whatever its record's age, in storage too", async () => {
+    const id = newId();
+    const k = newId();
+    const gone = goneTabs(100);
+    await keep(id, { s0: keptStroke(0), ...goneRows(gone), [`t${k}`]: keptRecord({ answers: [0], left: 1 }) }); // k's record is there, and it left first
+    const o = await rejoin(id, as(k, 0, 1)); // it is back before the limits are applied
+    const all = async () => {
+      const inMemory = (await tabsOf(id)).sort();
+      expect(recordsIn(await keptOf(id))).toEqual(inMemory);
+      return inMemory;
+    };
+    expect(await all()).toEqual([k, ...gone].sort());
+    const w = await join(id);
+    o.ws.close(1000);
+    await inRoom(id, 1);
+    expect(await all()).toEqual([k, ...gone.slice(1)].sort());
+    // One that returns and leaves again goes by the later time.
+    const back = await rejoin(id, as(gone[1], 1, 1));
+    expect(await all()).toEqual([k, ...gone.slice(1)].sort()); // in the room it counts toward nothing
+    back.ws.close(1000);
+    await inRoom(id, 1);
+    const last = await drawsAndLeaves(id, 1);
+    expect(await all()).toEqual([k, gone[1], last, ...gone.slice(3)].sort());
+    await leave(id, w);
+  });
+
+  it("the tabs of a restart are kept outside the 100 for 10 minutes; then tick drops what is over, with nobody joining or leaving", async () => {
+    const id = newId();
+    const k = newId();
+    const gone = goneTabs(100);
+    await keep(id, { s0: keptStroke(0), ...goneRows(gone), [`t${k}`]: keptRecord({ answers: [0] }) });
+    const saves = await controlSaves(id, works);
+    await join(id);
+    expect(saves.keys()).toEqual([[`t${k}`, "visit"]]); // of the records read, only the one that changed is written
+    const left = logOf(await keptOf(id), `t${k}`).left!;
+    const after = await drawsAndLeaves(id, 1);
+    expect(recordsIn(await keptOf(id))).toEqual([...gone.slice(1), k, after].sort());
+    await tickAt(id, left + 10 * MINUTE - 1);
+    expect(recordsIn(await keptOf(id))).toEqual([...gone.slice(1), k, after].sort());
+    await tickAt(id, left + 10 * MINUTE);
+    expect(recordsIn(await keptOf(id))).toEqual([...gone.slice(2), k, after].sort());
+    expect((await tabsOf(id)).sort()).toEqual([...gone.slice(2), k, after].sort());
+  });
+
+  it("never more than 210: 10 in the room, 100 that left and 100 of restarts", async () => {
+    const id = newId();
+    const gone = goneTabs(103);
+    const inside = Array.from({ length: 105 }, () => newId());
+    await keep(id, { s0: keptStroke(0), ...goneRows(gone), ...Object.fromEntries(inside.map((t) => [`t${t}`, keptRecord({ answers: [0] })])) });
+    const cs = [await rejoin(id)];
+    for (let i = 1; i < 10; i++) cs.push(await rejoin(id));
+    for (const c of cs) await draw(id, c, 1);
+    const kept = recordsIn(await keptOf(id));
+    expect(kept).toHaveLength(210);
+    expect(kept.filter((t) => gone.includes(t))).toEqual(gone.slice(3));
+    expect(kept.filter((t) => inside.includes(t))).toHaveLength(100);
+    expect((await tabsOf(id)).sort()).toEqual(kept);
+  });
+
+  it("the limits hold in a room with nothing kept, and a record dropped before it was ever written leaves nothing waiting", async () => {
+    const id = newId();
+    const gone = goneTabs(100);
+    const o = await join(id);
+    await failSaves(id);
+    const k = await drawsAndLeaves(id, 1);
+    await runInDurableObject(stubFor(id), (room) => {
+      room.tabs.get(k)!.left = 1; // it left first
+      for (const [i, t] of gone.entries()) room.tabs.set(t, { first: 0, answers: [], cut: null, left: 1000 + i, restart: false });
+      room.tick(Date.now());
+      expect([...room.tabs.keys()]).toEqual(gone);
+      expect([room.recorded.has(k), room.waiting.has(`t${k}`)]).toEqual([false, false]);
+    });
+    await leave(id, o);
+    expect(await keptOf(id)).toEqual({});
+  });
+
+  it("a tab whose record the limits dropped is replayed nothing, has no record after a restart, and what it sends is new (G4)", async () => {
+    const id = newId();
+    const gone = goneTabs(100);
+    await keep(id, { s0: keptStroke(0), s1: keptStroke(1), ...goneRows(gone) });
+    const o = await rejoin(id);
+    await drawsAndLeaves(id, 1);
+    const a = await rejoin(id, asOf(gone[0], 1, 0, o.wake));
+    expect([a.replay, a.ready]).toEqual([[], READY]);
+    expect((await rejoin(id, asOf(gone[1], 1, 0, o.wake))).replay).toEqual([{ type: "accepted", stroke: 1 }]); // not dropped
+    await abortAllDurableObjects();
+    const b = await rejoin(id, asOf(gone[0], 2, 0, o.wake));
+    expect([b.life, b.replay, b.ready]).toEqual([o.life, [], READY]);
+    const n = await draw(id, b, 5);
+    expect((await rejoin(id, asOf(gone[0], 3, 0, b.wake))).replay).toEqual([{ type: "accepted", stroke: n }]);
+    expect(logOf(await keptOf(id), `t${gone[0]}`)).toMatchObject({ first: 0, answers: [n], left: null });
+  });
+});
+
+describe("Tabs that only watched (spec 006 FR-22; P10; plan Gap 3)", () => {
+  it("300 that only watch, one after another, leave no entry and push out no record", async () => {
+    const id = newId();
+    const gone = goneTabs(100);
+    await keep(id, { s0: keptStroke(0), ...goneRows(gone) });
+    await join(id);
+    const before = await keptOf(id);
+    for (let i = 0; i < 300; i++) {
+      const w = await rejoin(id);
+      w.ws.close(1000);
+      if (i % 9 === 8) await inRoom(id, 1); // never more than the 10 a room holds
+    }
+    await inRoom(id, 1);
+    expect((await tabsOf(id)).sort()).toEqual(gone);
+    expect(await keptOf(id)).toEqual(before);
+  }, 30_000);
+
+  it("one with another live connection keeps its entry until that one goes too", async () => {
+    const id = newId();
+    const k = newId();
+    await join(id);
+    const late = await rejoin(id, as(k, 1, 3));
+    const early = await rejoin(id, as(k, 0, 3)); // arrives after conn 1, so it removes nothing
+    late.ws.close(1000);
+    await inRoom(id, 2);
+    expect(await tabsOf(id)).toEqual([k]);
+    early.ws.close(1000);
+    await inRoom(id, 1);
+    expect(await tabsOf(id)).toEqual([]);
+  });
+
+  it("a tab with a record and another live connection has not left", async () => {
+    const id = newId();
+    const k = newTab();
+    await join(id);
+    const tab = k.key.slice(1);
+    const one = await rejoin(id, as(tab, 1));
+    const two = await rejoin(id, as(tab, 0));
+    await draw(id, one, 1);
+    one.ws.close(1000);
+    await inRoom(id, 2);
+    expect(logOf(await keptOf(id), k.key).left).toBe(null);
+    two.ws.close(1000);
+    await inRoom(id, 1);
+    expect(logOf(await keptOf(id), k.key).left).not.toBe(null);
+  });
+
+  it("one that leaves, returns and draws: its first start is answered, and replayed after a loss", async () => {
+    const id = newId();
+    const k = newId();
+    const o = await join(id);
+    await draw(id, o, 1);
+    const w = await rejoin(id, as(k, 0, 2));
+    w.ws.close(1000);
+    await inRoom(id, 1);
+    const a = await rejoin(id, as(k, 1, 2));
+    expect([a.replay, a.ready]).toEqual([[], READY]);
+    const n = await draw(id, a, 2);
+    a.ws.close(1000);
+    await inRoom(id, 1);
+    expect((await rejoin(id, as(k, 2, 2))).replay).toEqual([{ type: "accepted", stroke: n }]);
+  });
+
+  it("a tab with only a refused start, or that only erased, has a record: kept when it leaves, the refusal replayed when it returns", async () => {
+    const id = newId();
+    const k = newTab();
+    const e = newTab();
+    await keep(id, Object.fromEntries(Array.from({ length: 500 }, (_, n) => [`s${n}`, keptStroke(n)])));
+    await join(id);
+    const a = await rejoin(id, k.query);
+    a.send(start(1, 1));
+    await vi.waitFor(() => expect(a.received.at(-1)).toEqual({ type: "refused" }));
+    const t = Date.now();
+    a.ws.close(1000);
+    await inRoom(id, 1);
+    expect(logOf(await keptOf(id), k.key)).toEqual({ first: 0, answers: [null], cut: null, left: since(t), restart: false });
+    expect((await rejoin(id, as(k.key.slice(1), 1, 0))).replay).toEqual([{ type: "refused" }]);
+    const b = await rejoin(id, e.query);
+    b.send(erase(0));
+    await vi.waitFor(async () => expect(strokesOf(await keptOf(id))).toHaveLength(499));
+    b.ws.close(1000);
+    await inRoom(id, 2);
+    expect(logOf(await keptOf(id), e.key)).toEqual({ first: 0, answers: [], cut: null, left: since(t), restart: false });
+    expect(await tabsOf(id)).toEqual(expect.arrayContaining([k.key.slice(1), e.key.slice(1)]));
+  });
+
+  it("a discarded start and an erase that applied nothing give no record", async () => {
+    const id = newId();
+    const o = await join(id);
+    await draw(id, o, 1);
+    const before = await keptOf(id);
+    const a = await rejoin(id);
+    for (const m of [END, pts(1, 1), start(1, 1, 99), erase(77)]) a.send(m);
+    await handled(a, o);
+    a.ws.close(1000);
+    await inRoom(id, 1);
+    expect(await tabsOf(id)).toEqual([]);
+    expect(await keptOf(id)).toEqual(before);
+  });
+});
+
+// Spec 006 (T10, second sitting): the room's alarm, and the deletion after 30 days. Only the first case waits for one:
+// the others set the date and run it. Their date starts far ahead, so that no alarm set in them ever comes due by itself.
+const START = Date.UTC(2040, 0, 10, 12);
+const THIRTY_DAYS = 30 * 24 * 60 * MINUTE;
+const inFuture = (f: (move: (ms: number) => number) => Promise<void>) =>
+  withDate((move) => {
+    vi.setSystemTime(START);
+    return f(move);
+  });
+const slotAfter = (id: string, ms: number) => nextSlot(ms, slotMinute(env.ROOMS.idFromName(id).toString()));
+const alarmOf = (id: string) => runInDurableObject(stubFor(id), (_, s) => s.storage.getAlarm());
+// Runs the room's alarm at `now`, whatever it is set for; as when the provider runs it, none is set meanwhile.
+const alarmAt = (id: string, now: number) => {
+  vi.setSystemTime(now);
+  return runInDurableObject(stubFor(id), async (room, s) => {
+    await s.storage.deleteAlarm();
+    await room.alarm();
+  });
+};
+// Runs it at the time it is set for, and gives that time.
+async function nextAlarm(id: string): Promise<number> {
+  const at = await alarmOf(id);
+  if (at === null) throw new Error("no alarm is set");
+  vi.setSystemTime(at);
+  expect(await runDurableObjectAlarm(stubFor(id))).toBe(true);
+  return at;
+}
+// Runs every alarm on time until nothing is kept for the room, and gives the time of the last one.
+async function untilDeleted(id: string): Promise<number> {
+  for (let i = 0; i < 40; i++) {
+    const at = await nextAlarm(id);
+    if (Object.keys(await keptOf(id)).length === 0) return at;
+  }
+  throw new Error("never deleted");
+}
+// Not before 30 days after `from`, and within 24 hours after that (FR-12).
+const expect30Days = (deleted: number, from: number) => {
+  expect(deleted - from).toBeGreaterThanOrEqual(THIRTY_DAYS);
+  expect(deleted - from).toBeLessThanOrEqual(THIRTY_DAYS + DAY_MS);
+};
+// Records every alarm the room asks for, and makes them fail while `fails` is true. Lost at a restart.
+async function controlAlarms(id: string, fails = false) {
+  const c = { fails, asked: [] as number[] };
+  await runInDurableObject(stubFor(id), (room) => {
+    const real = room.setAlarm.bind(room);
+    room.setAlarm = async (at) => {
+      c.asked.push(at);
+      if (c.fails) throw new Error("made to fail");
+      await real(at);
+    };
+  });
+  return c;
+}
+const failDeletion = (id: string) =>
+  runInDurableObject(stubFor(id), (room) => {
+    room.deleteAll = async () => {
+      throw new Error("made to fail");
+    };
+  });
+const mendDeletion = (id: string) => runInDurableObject(stubFor(id), (room) => void Reflect.deleteProperty(room, "deleteAll"));
+// A saved board that somebody left at `at`.
+const leftAt = (at: number, rows: Kept = {}) => ({ visit: encodeVisit(false, at), s0: keptStroke(0, 1), ...rows });
+
+describe("The room's alarm, row by row (spec 006 FR-12, FR-29, FR-30; plan 'Server: alarm')", () => {
+  it("an alarm that an earlier build left: run by the provider, it finds nothing kept and removes its trace", async () => {
+    const id = newId();
+    const size = () => runInDurableObject(stubFor(id), (_, s) => s.storage.sql.databaseSize);
+    const empty = await size();
+    await runInDurableObject(stubFor(id), (_, s) => s.storage.setAlarm(Date.now() + 200)); // as spec 005's build does
+    expect(await size()).toBeGreaterThan(empty);
+    await vi.waitFor(async () => expect(await size()).toBe(empty), 5000);
+    expect([await alarmOf(id), await keptOf(id)]).toEqual([null, {}]);
+  });
+
+  it("nothing kept and someone in the room: nothing in memory changes, and the next stroke's end is a first save", async () =>
+    inFuture(async () => {
+      const id = newId();
+      const a = await rejoin(id);
+      const b = await rejoin(id);
+      await draw(id, a, 1, false);
+      await runInDurableObject(stubFor(id), (_, s) => s.storage.setAlarm(START));
+      const memory = () =>
+        runInDurableObject(stubFor(id), (room) =>
+          JSON.stringify([room.life, room.nextStroke, [...room.strokes], [...room.tabs], [...room.recorded], [...room.participants.values()], [...room.waiting]]),
+        );
+      const before = await memory();
+      const alarms = await controlAlarms(id);
+      await alarmAt(id, START);
+      expect(await memory()).toBe(before);
+      expect([alarms.asked, await alarmOf(id), await keptOf(id)]).toEqual([[], null, {}]);
+      a.send(END);
+      await holds(id, 0);
+      expect(Object.keys(await keptOf(id))).toEqual(expect.arrayContaining(["room", "s0", "visit"]));
+      expect(await alarmOf(id)).toBe(slotAfter(id, START));
+      await abortAllDurableObjects();
+      const c = await rejoin(id);
+      expect([c.life, c.board]).toEqual([a.life, finished(0, 1)]);
+      expect(b.life).toBe(a.life);
+    }));
+
+  it("the same after a first save that failed: what is still to be saved is saved by the next one", async () =>
+    inFuture(async (move) => {
+      const id = newId();
+      const a = await rejoin(id);
+      const saves = await controlSaves(id);
+      await draw(id, a, 1);
+      await alarmAt(id, slotAfter(id, START));
+      expect([await alarmOf(id), await keptOf(id)]).toEqual([null, {}]);
+      saves.fails = works;
+      move(MINUTE);
+      await draw(id, a, 2);
+      const rows = await keptOf(id);
+      expect(strokesOf(rows)).toEqual(["s0", "s1"]);
+      expect(typeof decodeKept(Object.entries(rows))).toBe("object"); // whole, with room and visit
+      expect(await alarmOf(id)).toBe(slotAfter(id, Date.now()));
+    }));
+
+  it("what the room remembers of its storage goes with a deletion: the next save is a first one again", async () =>
+    inFuture(async () => {
+      const id = newId();
+      const a = await rejoin(id);
+      await draw(id, a, 1);
+      await leave(id, a);
+      const saves = await controlSaves(id);
+      const b = await rejoin(id); // its visit can't be recorded
+      await runInDurableObject(stubFor(id), (_, s) => {
+        for (const [key] of [...s.storage.kv.list()]) s.storage.kv.delete(key); // the room thinks something is kept
+      });
+      const remembered = () => runInDurableObject(stubFor(id), (room) => [...room.stored]);
+      const before = await remembered();
+      expect(before).toContain("s0");
+      await failDeletion(id);
+      await alarmAt(id, slotAfter(id, START));
+      expect(await remembered()).toEqual(before); // not with one that fails
+      await mendDeletion(id);
+      await alarmAt(id, slotAfter(id, START));
+      expect(await remembered()).toEqual([]);
+      saves.fails = works;
+      saves.tries.length = 0;
+      await tickAt(id, Date.now() + RETRY_AFTER);
+      expect([saves.tries.length, await alarmOf(id)]).toEqual([0, null]); // nothing kept: no visit and no alarm
+      const t = Date.now() + 1; // the first save's visit is its own, not the one left unrecorded
+      vi.setSystemTime(t);
+      const n = await draw(id, b, 2);
+      const rows = await keptOf(id);
+      expect(visitOf(rows)).toEqual({ here: true, at: since(t) });
+      expect(Object.keys(rows)).toEqual(expect.arrayContaining(["room", `s${n}`, "visit"]));
+      expect(await alarmOf(id)).toBe(slotAfter(id, t));
+    }));
+
+  it("someone in the room: nothing is deleted or written, also when what is kept says everyone left over 30 days ago", async () =>
+    inFuture(async () => {
+      const id = newId();
+      await keep(id, leftAt(START - 90 * DAY_MS));
+      const before = await keptOf(id);
+      await failSaves(id); // so that the visit can't be recorded
+      const a = await rejoin(id);
+      const b = await join(id);
+      for (let i = 0; i < 3; i++) {
+        const at = await nextAlarm(id);
+        expect(await alarmOf(id)).toBe(at + DAY_MS); // the same time a day later: the next slot
+        expect(await keptOf(id)).toEqual(before);
+      }
+      expect((await rejoin(id)).board).toEqual(a.board);
+      expect(b.isClosed).toBe(false);
+    }));
+
+  it.each([
+    ["a restart", VERSION],
+    ["a restart as a new version", NEXT],
+  ])("%s nobody returns from: the next slot records the leave, and the board goes 30 days after it, not before", async (_, v) =>
+    inFuture(async (move) => {
+      const id = newId();
+      const a = await rejoin(id);
+      await draw(id, a, 1);
+      const restart = move(8 * 60 * MINUTE);
+      await abortAllDurableObjects();
+      await atVersion(v, async () => {
+        const before = await keptOf(id);
+        const at = await nextAlarm(id);
+        expect(at).toBeGreaterThanOrEqual(restart);
+        expect(at - restart).toBeLessThanOrEqual(DAY_MS);
+        expect(await keptOf(id)).toEqual({ ...before, visit: encodeVisit(false, at) });
+        expect(await alarmOf(id)).toBe(at + THIRTY_DAYS);
+        await alarmAt(id, at + THIRTY_DAYS - 1); // early, as it should never run
+        expect(strokesOf(await keptOf(id))).toEqual(["s0"]);
+        expect(await alarmOf(id)).toBe(at + THIRTY_DAYS);
+        const deleted = await untilDeleted(id);
+        expect(deleted).toBe(at + THIRTY_DAYS);
+        expect30Days(deleted, restart);
+        expect(await alarmOf(id)).toBe(null);
+      });
+    }));
+
+  it("a leave that can't be recorded at a slot is tried at the next ones, and the 30 days count from the one that records it", async () =>
+    inFuture(async () => {
+      const id = newId();
+      await keep(id, { s0: keptStroke(0, 1), visit: encodeVisit(true, START - 60 * DAY_MS) });
+      const before = await keptOf(id);
+      const first = slotAfter(id, START);
+      await failSaves(id);
+      await alarmAt(id, first);
+      expect([await keptOf(id), await alarmOf(id)]).toEqual([before, first + DAY_MS]);
+      await nextAlarm(id);
+      expect([await keptOf(id), await alarmOf(id)]).toEqual([before, first + 2 * DAY_MS]);
+      await mendSaves(id);
+      const at = await nextAlarm(id);
+      expect(visitOf(await keptOf(id))).toEqual({ here: false, at });
+      expect(await untilDeleted(id)).toBe(at + THIRTY_DAYS);
+    }));
+
+  it.each([
+    ["a millisecond before its 30 days", THIRTY_DAYS - 1],
+    ["at once", 0],
+    ["with a clock that went back", -5 * DAY_MS],
+  ])("left less than 30 days ago (%s): nothing is deleted, and the alarm is at the first slot after the 30 days", async (_, after) =>
+    inFuture(async () => {
+      const id = newId();
+      await keep(id, leftAt(START));
+      const before = await keptOf(id);
+      await alarmAt(id, START + after);
+      expect(await keptOf(id)).toEqual(before);
+      expect(await alarmOf(id)).toBe(slotAfter(id, START + THIRTY_DAYS));
+    }));
+
+  it.each([
+    ["30 days ago exactly", THIRTY_DAYS, {}],
+    ["longer ago, its alarm being late", THIRTY_DAYS + 3 * DAY_MS, {}],
+    ["30 days ago, a damaged board", THIRTY_DAYS, { s0: "{", x: "1" }],
+    ["30 days ago, a board in a newer format", THIRTY_DAYS, { room: '{"format":2}' }],
+  ])("left %s: everything kept is deleted and no alarm is left", async (_, after, rows) =>
+    inFuture(async () => {
+      const id = newId();
+      await keep(id, leftAt(START, { ...rows, [`t${newId()}`]: keptRecord({ answers: [0], left: START }) }));
+      await alarmAt(id, START + after);
+      expect([await keptOf(id), await alarmOf(id)]).toEqual([{}, null]);
+      const a = await rejoin(id);
+      expect([a.board, a.ready, await keptOf(id), await alarmOf(id)]).toEqual([[], READY, {}, null]);
+    }));
+
+  it("a deletion that fails leaves the board whole and is tried at the next slot, until it works", async () =>
+    inFuture(async () => {
+      const id = newId();
+      await keep(id, leftAt(START));
+      const before = await keptOf(id);
+      await failDeletion(id);
+      const due = slotAfter(id, START + THIRTY_DAYS);
+      await alarmAt(id, due);
+      expect([await keptOf(id), await alarmOf(id)]).toEqual([before, due + DAY_MS]);
+      await nextAlarm(id);
+      expect([await keptOf(id), await alarmOf(id)]).toEqual([before, due + 2 * DAY_MS]);
+      await mendDeletion(id);
+      expect(await untilDeleted(id)).toBe(due + 2 * DAY_MS);
+      expect(await alarmOf(id)).toBe(null);
+    }));
+
+  it.each<[string, (id: string) => Promise<unknown>]>([
+    ["is damaged", (id) => keep(id, leftAt(START, { visit: '{"here":false,"at":-1}' }))],
+    ["has another shape", (id) => keep(id, leftAt(START, { visit: '{"here":false,"at":1,"by":2}' }))],
+    ["is not there, though something else is", async (id) => {
+      await keep(id, leftAt(START));
+      await runInDurableObject(stubFor(id), (_, s) => void s.storage.kv.delete("visit"));
+    }],
+    ["can't be reached, the reading failing", async (id) => {
+      await keep(id, leftAt(START));
+      await runInDurableObject(stubFor(id), (room) => {
+        room.keptVisit = () => {
+          throw new Error("made to fail");
+        };
+      });
+    }],
+  ])("a visit that %s: nothing is ever deleted or written, and the alarm goes on at each slot", async (_, put) =>
+    inFuture(async () => {
+      const id = newId();
+      await put(id);
+      const before = await keptOf(id);
+      const slot = slotAfter(id, START + 400 * DAY_MS);
+      await alarmAt(id, slot);
+      expect([await keptOf(id), await alarmOf(id)]).toEqual([before, slot + DAY_MS]);
+      await nextAlarm(id);
+      expect([await keptOf(id), await alarmOf(id)]).toEqual([before, slot + 2 * DAY_MS]);
+    }));
+
+  it("the handler sets one alarm after acting, and throws only when that fails", async () =>
+    inFuture(async () => {
+      const id = newId();
+      await keep(id, leftAt(START, { visit: encodeVisit(true, START) }));
+      const alarms = await controlAlarms(id);
+      const seen: unknown[] = [];
+      await runInDurableObject(stubFor(id), (room, s) => {
+        const real = room.setAlarm;
+        room.setAlarm = (at) => {
+          seen.push(JSON.parse(s.storage.kv.get<string>("visit")!));
+          return real(at);
+        };
+      });
+      const due = slotAfter(id, START);
+      alarms.fails = true;
+      await expect(alarmAt(id, due)).rejects.toThrow("made to fail");
+      expect(seen).toEqual([{ here: false, at: due }]); // recorded first
+      alarms.fails = false;
+      await alarmAt(id, due + 2000); // the provider's own retry finds it done
+      expect(alarms.asked).toEqual([due + THIRTY_DAYS, slotAfter(id, due + THIRTY_DAYS)]);
+      // The failures of each action, and of the reading, throw nothing.
+      await failDeletion(id);
+      await alarmAt(id, due + THIRTY_DAYS);
+      await keep(id, { visit: encodeVisit(true, START) });
+      await failSaves(id);
+      await alarmAt(id, due + THIRTY_DAYS);
+      expect(alarms.asked.slice(2)).toEqual([due + THIRTY_DAYS + DAY_MS, due + THIRTY_DAYS + DAY_MS]);
+      await runInDurableObject(stubFor(id), (_, s) => {
+        for (const [key] of [...s.storage.kv.list()]) s.storage.kv.delete(key);
+      });
+      await alarmAt(id, due + THIRTY_DAYS); // nothing kept, and its deletion fails: no board, so no next alarm
+      expect(alarms.asked).toHaveLength(4);
+    }));
+});
+
+describe("The 30 days of a saved board (spec 006 FR-12, FR-30)", () => {
+  it("everyone leaves: the alarm is at the first slot after the 30 days, and deletes the board then", async () =>
+    inFuture(async () => {
+      const id = newId();
+      const a = await rejoin(id);
+      await draw(id, a, 1);
+      await leave(id, a);
+      const { at } = visitOf(await keptOf(id));
+      expect(await alarmOf(id)).toBe(slotAfter(id, at + THIRTY_DAYS));
+      await abortAllDurableObjects(); // the room leaves memory: nothing of this depends on it
+      const deleted = await untilDeleted(id);
+      expect(deleted).toBe(slotAfter(id, at + THIRTY_DAYS));
+      expect30Days(deleted, at);
+    }));
+
+  it("the last participant leaves while drawing the first stroke: that one write has both, and the alarm is the one of its leaving", async () =>
+    inFuture(async () => {
+      const id = newId();
+      const a = await rejoin(id);
+      await draw(id, a, 1, false);
+      const alarms = await controlAlarms(id);
+      await leave(id, a);
+      const { here, at } = visitOf(await keptOf(id));
+      expect(here).toBe(false);
+      expect(alarms.asked).toEqual([slotAfter(id, at), slotAfter(id, at + THIRTY_DAYS)]);
+      expect(await alarmOf(id)).toBe(slotAfter(id, at + THIRTY_DAYS));
+    }));
+
+  it.each(ENDS.slice(0, 2))("a brief visit on day 29 that ends by %s: 30 days more, counted from its end", async (_, __, stop) =>
+    inFuture(async (move) => {
+      const id = newId();
+      const a = await rejoin(id);
+      await draw(id, a, 1);
+      await leave(id, a);
+      move(29 * DAY_MS);
+      const b = await rejoin(id);
+      expect(await alarmOf(id)).toBe(slotAfter(id, Date.now()));
+      const end = Date.now();
+      await stop(id, b);
+      const deleted = await untilDeleted(id);
+      expect30Days(deleted, end);
+      expect((await rejoin(id)).board).toEqual([]);
+    }));
+
+  it("a recorded visit whose leave can't be recorded, and is at a later slot: the 30 days count from there", async () =>
+    inFuture(async (move) => {
+      const id = newId();
+      await keep(id, leftAt(START));
+      move(29 * DAY_MS);
+      const b = await rejoin(id);
+      expect(visitOf(await keptOf(id)).here).toBe(true);
+      const slot = slotAfter(id, Date.now());
+      await failSaves(id);
+      await leave(id, b);
+      expect(visitOf(await keptOf(id)).here).toBe(true);
+      expect(await alarmOf(id)).toBe(slot);
+      await nextAlarm(id); // still can't
+      await mendSaves(id);
+      expect(await nextAlarm(id)).toBe(slot + DAY_MS);
+      expect(visitOf(await keptOf(id))).toEqual({ here: false, at: slot + DAY_MS });
+      expect(await untilDeleted(id)).toBe(slot + DAY_MS + THIRTY_DAYS);
+    }));
+
+  it("a room in use for 40 days is never deleted, and then goes 30 days after everyone left", async () =>
+    inFuture(async () => {
+      const id = newId();
+      const a = await rejoin(id);
+      await draw(id, a, 1);
+      for (let i = 0; i < 40; i++) await nextAlarm(id);
+      expect((await rejoin(id)).board).toEqual(finished(0, 1));
+      await runInDurableObject(stubFor(id), (room) => expect(room.participants.size).toBe(2));
+      const cs = Date.now();
+      await abortAllDurableObjects();
+      expect30Days(await untilDeleted(id), cs);
+    }));
+
+  it("a join before the deletion gets the whole board, which is kept; one after it, an empty board in a new room life", async () =>
+    inFuture(async () => {
+      const id = newId();
+      await keep(id, leftAt(START));
+      const due = slotAfter(id, START + THIRTY_DAYS);
+      vi.setSystemTime(due);
+      const a = await rejoin(id);
+      expect(a.board).toEqual(finished(0, 1));
+      await alarmAt(id, due);
+      expect(strokesOf(await keptOf(id))).toEqual(["s0"]);
+      const b = await rejoin(id);
+      expect([b.board, b.life]).toEqual([finished(0, 1), a.life]);
+      await leave(id, a, b);
+      await alarmAt(id, due + 1000);
+      expect(strokesOf(await keptOf(id))).toEqual(["s0"]);
+      await untilDeleted(id);
+      const c = await rejoin(id);
+      expect(c.board).toEqual([]);
+      expect(c.life).not.toBe(a.life);
+    }));
+
+  it("joins that arrive while the alarm deletes the board: an empty board in a new room life, none of the old one in memory or in storage", async () =>
+    inFuture(async () => {
+      const id = newId();
+      await keep(id, leftAt(START, { s1: keptStroke(1, 2) }));
+      vi.setSystemTime(START + THIRTY_DAYS);
+      const [, b, c] = await Promise.all([runInDurableObject(stubFor(id), (room) => room.alarm()), rejoin(id), rejoin(id)]);
+      expect([b.board, c.board, c.life, await keptOf(id)]).toEqual([[], [], b.life, {}]);
+      expect(b.life).not.toBe(7);
+      await draw(id, b, 3);
+      expect(strokesOf(await keptOf(id))).toEqual(["s0"]);
+      await abortAllDurableObjects();
+      expect((await rejoin(id)).board).toEqual(finished(0, 3));
+    }));
+
+  // Closer than any two events can be: the second starts before the first has ended.
+  it.each([["a join and then the alarm", true], ["the alarm and then a join", false]])("%s, in the room at the same instant: all of the board or none of it", async (_, joinsFirst) =>
+    inFuture(async () => {
+      const id = newId();
+      await keep(id, leftAt(START, { s1: keptStroke(1, 2) }));
+      const before = await keptOf(id);
+      const now = START + THIRTY_DAYS;
+      vi.setSystemTime(now);
+      await runInDurableObject(stubFor(id), async (room) => {
+        const joins = () => room.fetch(new Request(`http://example.com/ws/${id}${withV(newTab().query)}`, { headers: { Upgrade: "websocket" } }));
+        const both = joinsFirst ? [joins(), room.alarm()] : [room.alarm(), joins()];
+        await Promise.all<unknown>(both);
+        expect(room.participants.size).toBe(1);
+        expect([...room.strokes.keys()]).toEqual(joinsFirst ? [0, 1] : []);
+        expect(room.life === 7).toBe(joinsFirst);
+      });
+      expect(await keptOf(id)).toEqual(joinsFirst ? { ...before, visit: encodeVisit(true, now) } : {});
+      expect(await alarmOf(id)).toBe(joinsFirst ? slotAfter(id, now + 1) : null);
+    }));
+
+  it("after a deletion a tab that returns is in a new room life with no record; what it sends whole is saved there, and its erased parts again", async () =>
+    inFuture(async () => {
+      const id = newId();
+      const k = newId();
+      const a = await rejoin(id, as(k, 0));
+      await draw(id, a, 1);
+      await leave(id, a);
+      await untilDeleted(id);
+      const b = await rejoin(id, asOf(k, 1, 1, a.wake));
+      expect([b.replay, b.board, b.ready]).toEqual([[], [], READY]); // no record (spec 004 FR-17)
+      expect(b.life).not.toBe(a.life); // so the tab drops its removals (spec 004 FR-18)
+      b.send(erase(0)); // one that came all the same would find nothing
+      b.send(start(0, 0));
+      b.send(pts(...LINE.slice(2)));
+      b.send(END);
+      b.send(cut([0], [runs(0, 250)])); // spec 005 FR-17: under its new identity
+      await vi.waitFor(async () => expect((await keptOf(id)).s0).toContain(runs(0, 250)));
+      await abortAllDurableObjects();
+      const c = await rejoin(id);
+      expect([c.life, c.board]).toEqual([b.life, [lineStroke(0), { type: "end", stroke: 0 }, cut([0], [runs(0, 250)])]]);
+      expect(await alarmOf(id)).toBe(slotAfter(id, Date.now()));
+    }));
+
+  it("a tab readmitted on day 29 whose visit can't be recorded: deleted after day 30, and on day 31 it finds a new room life with no record (G10)", async () =>
+    inFuture(async (move) => {
+      const id = newId();
+      const k = newId();
+      const a = await rejoin(id, as(k, 0));
+      await draw(id, a, 1);
+      await leave(id, a);
+      const left = visitOf(await keptOf(id)).at;
+      const before = await keptOf(id);
+      await failSaves(id);
+      move(29 * DAY_MS);
+      const b = await rejoin(id, asOf(k, 1, 1, a.wake));
+      expect([b.board, b.ready]).toEqual([finished(0, 1), { type: "ready", first: 0, saved: [0] }]);
+      await leave(id, b);
+      expect(await keptOf(id)).toEqual(before);
+      await mendSaves(id);
+      const deleted = await untilDeleted(id);
+      expect30Days(deleted, left);
+      vi.setSystemTime(left + 31 * DAY_MS);
+      const c = await rejoin(id, asOf(k, 2, 1, b.wake));
+      expect([c.replay, c.board, c.ready]).toEqual([[], [], READY]);
+      expect(c.life).not.toBe(a.life);
+    }));
+});
+
+describe("The alarm is set (spec 006 FR-12, FR-30; plan Review 4, D14)", () => {
+  it("just before a room's first save, at each try of it and at no later save; a visit and a stroke in progress ask for none", async () =>
+    inFuture(async (move) => {
+      const id = newId();
+      const a = await rejoin(id);
+      const did: [string, number][] = [];
+      let fails = true;
+      await runInDurableObject(stubFor(id), (room) => {
+        const { commit, setAlarm } = { commit: room.commit.bind(room), setAlarm: room.setAlarm.bind(room) };
+        room.commit = (rows) => {
+          did.push(["commit", rows.size]);
+          if (fails) throw new Error("made to fail");
+          commit(rows);
+        };
+        room.setAlarm = (at) => {
+          did.push(["alarm", at]);
+          return setAlarm(at);
+        };
+      });
+      await draw(id, a, 1, false);
+      await tickAt(id, Date.now() + 10 * RETRY_AFTER);
+      expect([did, await alarmOf(id)]).toEqual([[], null]);
+      a.send(END);
+      await holds(id, 0);
+      const first = slotAfter(id, Date.now());
+      expect(did).toEqual([["alarm", first], ["commit", 4]]);
+      expect(await alarmOf(id)).toBe(first);
+      const later = move(DAY_MS);
+      fails = false;
+      await tickAt(id, later);
+      expect(did.slice(2)).toEqual([["alarm", slotAfter(id, later)], ["commit", 4]]);
+      await draw(id, a, 2);
+      expect(did.slice(4)).toEqual([["commit", 2]]);
+      expect(await alarmOf(id)).toBe(slotAfter(id, later));
+    }));
+
+  it("a restart right after the first save and nobody returns: the board still goes after 30 days", async () =>
+    inFuture(async () => {
+      const id = newId();
+      const a = await rejoin(id);
+      await draw(id, a, 1);
+      const restart = Date.now();
+      await abortAllDurableObjects();
+      const at = await nextAlarm(id);
+      expect(visitOf(await keptOf(id))).toEqual({ here: false, at });
+      expect30Days(await untilDeleted(id), restart);
+    }));
+
+  it("everyone leaves right after the first save and that can't be written: the same", async () =>
+    inFuture(async () => {
+      const id = newId();
+      const a = await rejoin(id);
+      await draw(id, a, 1);
+      await failSaves(id);
+      await leave(id, a);
+      const left = Date.now();
+      expect(visitOf(await keptOf(id)).here).toBe(true);
+      await mendSaves(id);
+      const at = await nextAlarm(id);
+      expect(visitOf(await keptOf(id))).toEqual({ here: false, at });
+      expect30Days(await untilDeleted(id), left);
+    }));
+
+  it("the first save fails and everyone leaves: no key is kept, and the alarm removes its own trace", async () =>
+    inFuture(async () => {
+      const id = newId();
+      const a = await rejoin(id);
+      await failSaves(id);
+      await draw(id, a, 1);
+      await leave(id, a);
+      expect(await keptOf(id)).toEqual({});
+      const alarms = await controlAlarms(id);
+      await nextAlarm(id);
+      expect([await keptOf(id), await alarmOf(id), alarms.asked]).toEqual([{}, null, []]);
+    }));
+
+  it("when it fails at a first save that works, the save counts and nobody is told; tick asks again, at most every 50 s", async () =>
+    inFuture(async () => {
+      const id = newId();
+      const a = await rejoin(id);
+      const alarms = await controlAlarms(id, true);
+      await draw(id, a, 1);
+      expect(strokesOf(await keptOf(id))).toEqual(["s0"]);
+      expect([alarms.asked.length, await alarmOf(id)]).toEqual([1, null]);
+      const t = Date.now() + 10_000;
+      await tickAt(id, t); // the timer's next run
+      expect(alarms.asked).toEqual([slotAfter(id, t), slotAfter(id, t)]);
+      await tickAt(id, t + RETRY_AFTER - 10_000);
+      expect(alarms.asked).toHaveLength(2);
+      alarms.fails = false;
+      await tickAt(id, t + RETRY_AFTER);
+      expect(alarms.asked).toHaveLength(3);
+      expect(await alarmOf(id)).toBe(slotAfter(id, t));
+      await tickAt(id, t + 9 * RETRY_AFTER);
+      expect(alarms.asked).toHaveLength(3);
+      expect(savings(a)).toEqual([]);
+      expect((await join(id)).raw[0].unsaved).toBe(false);
+    }));
+
+  it("while nothing is kept only a first save asks for it: no join, tick or last leave does, also when it failed", async () =>
+    inFuture(async () => {
+      const id = newId();
+      const a = await rejoin(id);
+      const saves = await controlSaves(id);
+      const alarms = await controlAlarms(id, true);
+      await draw(id, a, 1);
+      const t = Date.now();
+      const b = await rejoin(id);
+      await tickAt(id, t + 20_000);
+      expect([saves.tries.length, alarms.asked.length]).toEqual([1, 1]);
+      saves.fails = works;
+      await tickAt(id, t + RETRY_AFTER + 1000);
+      expect([saves.tries.length, alarms.asked.length]).toEqual([2, 2]);
+      await tickAt(id, t + RETRY_AFTER + 11_000); // now something is kept: the timer's next run
+      expect([saves.tries.length, alarms.asked.length]).toEqual([2, 3]);
+      await leave(id, a, b);
+
+      const other = newId();
+      const c = await rejoin(other);
+      const tries = await controlSaves(other);
+      const asked = (await controlAlarms(other, true)).asked;
+      await draw(other, c, 1);
+      await leave(other, c);
+      expect([tries.tries.length, asked.length, await keptOf(other)]).toEqual([2, 2, {}]); // the last leave's save asks, nothing else
+    }));
+
+  it.each([
+    ["is recorded: for 30 days after it", false],
+    ["can't be recorded either: for the next slot, which records it", true],
+  ])("when it fails at a first save that works, the last leave asks for it again, before any tick; that leave %s", async (_, failing) =>
+    inFuture(async () => {
+      const id = newId();
+      const a = await rejoin(id);
+      const alarms = await controlAlarms(id, true);
+      await draw(id, a, 1);
+      alarms.fails = false;
+      if (failing) await failSaves(id);
+      await leave(id, a);
+      const left = Date.now();
+      expect(alarms.asked).toHaveLength(2);
+      expect(await alarmOf(id)).toBe(slotAfter(id, failing ? left : visitOf(await keptOf(id)).at + THIRTY_DAYS));
+      await mendSaves(id);
+      expect30Days(await untilDeleted(id), left);
+    }));
+
+  it("while saving fails in a room with something kept, tick still asks for it", async () =>
+    inFuture(async () => {
+      const id = newId();
+      const a = await rejoin(id);
+      const alarms = await controlAlarms(id, true);
+      await draw(id, a, 1);
+      await failSaves(id);
+      await draw(id, a, 2);
+      alarms.fails = false;
+      const t = Date.now() + 10_000;
+      await tickAt(id, t);
+      expect(await alarmOf(id)).toBe(slotAfter(id, t));
+      expect(savings(a)).toEqual([true]);
+    }));
+
+  it("it fails at a first save that works and the room restarts before tick: the board is kept until a tab is next admitted, whose join sets it (N2)", async () =>
+    inFuture(async (move) => {
+      const id = newId();
+      const a = await rejoin(id);
+      await controlAlarms(id, true);
+      await draw(id, a, 1);
+      await abortAllDurableObjects();
+      const before = await keptOf(id);
+      move(75 * DAY_MS);
+      expect([await alarmOf(id), await keptOf(id)]).toEqual([null, before]);
+      const b = await rejoin(id);
+      expect([b.life, b.board]).toEqual([a.life, finished(0, 1)]);
+      expect(await alarmOf(id)).toBe(slotAfter(id, Date.now()));
+    }));
+
+  it("the join that reads the room sets it again after it was lost at a slot; one into a room in use asks for none", async () =>
+    inFuture(async () => {
+      const id = newId();
+      await keep(id, leftAt(START));
+      const alarms = await controlAlarms(id, true);
+      await expect(alarmAt(id, START + DAY_MS)).rejects.toThrow("made to fail"); // and so do all the provider's retries
+      expect(await alarmOf(id)).toBe(null);
+      alarms.fails = false;
+      alarms.asked.length = 0;
+      vi.setSystemTime(START + 50 * DAY_MS); // kept longer, never deleted sooner
+      const a = await rejoin(id);
+      expect(a.board).toEqual(finished(0, 1));
+      const slot = slotAfter(id, Date.now());
+      expect([alarms.asked, await alarmOf(id)]).toEqual([[slot], slot]);
+      await rejoin(id);
+      await join(id);
+      await tickAt(id, Date.now() + 10_000);
+      expect(alarms.asked).toEqual([slot]);
+    }));
+
+  it("also when that join's visit can't be recorded; if the alarm fails too, the tab is admitted all the same and tick asks again", async () =>
+    inFuture(async () => {
+      const id = newId();
+      await keep(id, leftAt(START));
+      await failSaves(id);
+      const alarms = await controlAlarms(id, true);
+      const a = await rejoin(id);
+      expect([a.board, a.raw[0].unsaved, alarms.asked.length]).toEqual([finished(0, 1), false, 1]);
+      alarms.fails = false;
+      const t = Date.now() + 10_000;
+      await tickAt(id, t);
+      expect([alarms.asked.length, await alarmOf(id)]).toEqual([2, slotAfter(id, t)]);
+      expect(savings(a)).toEqual([]);
+    }));
+
+  it("lost at a slot while the room is in use: tick asks again", async () =>
+    inFuture(async () => {
+      const id = newId();
+      const a = await rejoin(id);
+      await draw(id, a, 1);
+      const alarms = await controlAlarms(id, true);
+      const slot = (await alarmOf(id))!;
+      await expect(alarmAt(id, slot)).rejects.toThrow("made to fail");
+      alarms.fails = false;
+      await tickAt(id, slot + 10_000);
+      expect(await alarmOf(id)).toBe(slot + DAY_MS);
+    }));
+
+  it("a room that was only visited never has one, whoever comes and goes", async () =>
+    inFuture(async () => {
+      const id = newId();
+      const alarms = await controlAlarms(id);
+      const a = await rejoin(id);
+      const b = await join(id);
+      await tickAt(id, Date.now() + 9 * RETRY_AFTER);
+      await leave(id, a, b);
+      await leave(id, await rejoin(id));
+      expect([alarms.asked, await alarmOf(id), await keptOf(id)]).toEqual([[], null, {}]);
+    }));
 });

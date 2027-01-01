@@ -7,7 +7,6 @@ import {
   isValidRoomId,
   logAnswer,
   MAX_MARKS,
-  MAX_DEPARTED_TABS,
   padAnswers,
   parseClientMessage,
   parseJoin,
@@ -22,7 +21,23 @@ import {
   unionRuns,
 } from "./logic";
 import type { Message } from "./protocol";
-import { decodeKept, encodeRecord, encodeRoom, encodeStroke, encodeVisit, firstIdentity, RETRY_MS } from "./saved";
+import {
+  alarmStep,
+  atRestart,
+  BOARD_KEPT_MS,
+  decodeKept,
+  encodeRecord,
+  encodeRoom,
+  encodeStroke,
+  encodeVisit,
+  firstIdentity,
+  nextSlot,
+  readVisit,
+  RETRY_MS,
+  slotMinute,
+  toDrop,
+  type Visit,
+} from "./saved";
 
 export type Participant = {
   color: number;
@@ -52,7 +67,8 @@ const randomNumber = () => {
 // One instance per room ID (idFromName). Each finished stroke and each removal is saved in the object's storage before
 // it is forwarded (spec 006 FR-3, plan D3); a room where nothing was drawn stores nothing, not even an alarm (FR-11).
 // While that fails the room goes on, and tries again at each later change and from tick (spec 006 FR-15, FR-25).
-// The first join to a room that is not in memory reads all of it back (spec 006 FR-1, FR-20). Participants use the
+// The first join to a room that is not in memory reads all of it back (spec 006 FR-1, FR-20), and an alarm deletes all
+// of it once nobody has been in the room for 30 days (spec 006 FR-12). Participants use the
 // standard WebSocket API, so the object stays in memory while any is connected (002 D2, reversing 001-D6).
 export class Room extends DurableObject<Env> {
   // Current participants only: remove() deletes, so a socket's hide goes out once (D3).
@@ -63,22 +79,31 @@ export class Room extends DurableObject<Env> {
   readonly strokes = new Map<number, Stroke>();
   nextStroke = 0; // after a reading, from firstIdentity (spec 006 D6)
   // Spec 004 (plan D3, D4): the room life's random name, and per tab key its answers and cut. Both kept with the
-  // board, so they last as long as the room life (spec 006 FR-8, FR-22). life is null while nothing is loaded.
+  // board, so they last as long as the room life (spec 006 FR-8, FR-22), within the limits that drop() applies. life is
+  // null while nothing is loaded.
   life: number | null = null;
   readonly tabs = new Map<string, TabLog>();
-  // Spec 006 FR-31: the tabs in `tabs` with a record: a start answered or a removal applied in this room life. The
-  // others only watched, which their log doesn't tell.
+  // Spec 006 FR-22, FR-31: the tabs in `tabs` with a record: a start answered or a removal applied in this room life.
+  // The others only watched, which their log doesn't tell; they are in `tabs` only while they are in the room.
   readonly recorded = new Set<string>();
   // Spec 006 D8: a random number, new each time the room is loaded; never 0, which in a join means none.
   private wake = 0;
   // Spec 006, plan Storage, by storage key (s<identity>, t<tab key>): waiting, what is to be written or deleted at the
-  // next save; stored, what has a row in storage now. kept: the version the kept `room` names, null when nothing is
+  // next write; stored, what has a row in storage now. kept: the version the kept `room` names, null when nothing is
   // kept for the room.
   readonly waiting = new Set<string>();
   readonly stored = new Set<string>();
   private kept: string | null = null;
   // Spec 006 D5: when the last try to save was made while saving fails in the room; null while it doesn't.
   private failedAt: number | null = null;
+  // Spec 006 FR-12, FR-30: the visit still to be recorded, or null; and when presence() last failed. What else is
+  // pending of who is in the room (the records' left and restart, and dropped records) is in `waiting`.
+  private visit: Visit | null = null;
+  private presenceFailedAt = -Infinity;
+  // Spec 006 D14: the room's daily slot; whether its alarm is still to be set; and when tick last asked for it.
+  private readonly minute = slotMinute(this.ctx.id.toString());
+  private alarmPending = false;
+  private alarmAskedAt = -Infinity;
   // Spec 006 D4: runs tick while anyone is in the room, null otherwise.
   private timer: ReturnType<typeof setInterval> | null = null;
 
@@ -90,7 +115,8 @@ export class Room extends DurableObject<Env> {
   async fetch(request: Request): Promise<Response> {
     // One synchronous step, from the reading to the answer: no message or other join comes in between (FR-20).
     const j = parseJoin(new URL(request.url).search)!; // checked by the entry
-    if (this.life === null) this.load();
+    const now = Date.now();
+    if (this.life === null) this.load(now);
     const [client, server] = Object.values(new WebSocketPair());
     server.accept();
     // Spec 004 FR-22, P10: only this tab's connections started before this one (D2).
@@ -104,7 +130,7 @@ export class Room extends DurableObject<Env> {
     }
     for (const ws of earlier) this.remove(ws, true); // before registering: their hide and end skip the new socket
     const tab = j.tab;
-    this.participants.set(server, { color, lastSeenMs: Date.now(), cursorWindow: [], strokeWindow: [], drawing: null, tab, conn: tab === null ? 0 : j.conn }); // FR-24
+    this.participants.set(server, { color, lastSeenMs: now, cursorWindow: [], strokeWindow: [], drawing: null, tab, conn: tab === null ? 0 : j.conn }); // FR-24
     this.timer ??= setInterval(() => this.tick(Date.now()), PING_INTERVAL_MS);
     server.addEventListener("message", (e) => this.onMessage(server, e.data));
     server.addEventListener("close", () => this.remove(server)); // FR-14, FR-25
@@ -118,15 +144,6 @@ export class Room extends DurableObject<Env> {
       if (!log) {
         log = { first: j.seen, answers: [], cut: null, left: null, restart: false };
         this.tabs.set(tab, log);
-        const live = new Set([...this.participants.values()].map((p) => p.tab));
-        const departed = [...this.tabs.keys()].filter((t) => !live.has(t));
-        // ponytail: keeps the logs of only MAX_DEPARTED_TABS tabs with no live connection (plan 004 Q1, a known
-        // limit); a tab whose log is dropped resends its unanswered starts. Upgrade path: trim by ping/pong and drop
-        // a log when its tab leaves the page (MEMORY.md, Known challenges).
-        for (const t of departed.slice(0, Math.max(0, departed.length - MAX_DEPARTED_TABS))) {
-          this.tabs.delete(t);
-          this.recorded.delete(t);
-        }
       }
       ready = { type: "ready" }; // D5
       if (j.wake === 0 || j.wake === this.wake) {
@@ -151,28 +168,41 @@ export class Room extends DurableObject<Env> {
       }
     }
     if (ready) send(server, ready);
+    // The last step, which never fails the join (spec 006 D18): the tab is in the room again (FR-22).
+    const log = tab === null ? undefined : this.tabs.get(tab);
+    if (log && log.left !== null) {
+      this.tabs.set(tab!, { ...log, left: null, restart: false }); // both, or the record could not be read back
+      this.waiting.add(`t${tab}`);
+    }
+    this.drop(now);
+    this.presence(now);
+    this.askAgain(now);
     return new Response(null, { status: 101, webSocket: client });
   }
 
   // Spec 006, plan "Server: join": everything kept for the room, or a new room life when nothing is. Throws, with
   // nothing loaded, when it can't be read (FR-20, FR-29).
-  private load() {
+  private load(now: number) {
     const kept = decodeKept(this.readAll());
     if (kept === "unreadable") throw new Error("What is kept for this room can't be read");
     if (kept === "nothing") this.life = randomNumber(); // a room life starts
     else {
-      this.nextStroke = firstIdentity(kept, Date.now());
+      this.nextStroke = firstIdentity(kept, now);
       for (const [id, s] of kept.strokes) {
         this.strokes.set(id, s);
         this.stored.add(`s${id}`);
       }
-      for (const [tab, log] of kept.records) {
+      for (const [tab, log] of atRestart(kept.records, now)) {
         this.stored.add(`t${tab}`);
         if (kept.version === this.env.VERSION) {
           this.tabs.set(tab, log);
           this.recorded.add(tab);
-        } else this.waiting.add(`t${tab}`); // a deploy ended its room life: ignored now, deleted by the next save (FR-9)
+          // Kept once, or each reading would give it a new time and new 10 minutes (FR-22, review 3).
+          if (log !== kept.records.get(tab)) this.waiting.add(`t${tab}`);
+        } else this.waiting.add(`t${tab}`); // a deploy ended its room life: ignored now, deleted by the next write (FR-9)
       }
+      this.visit = { here: true, at: now }; // FR-12: written by this join's last step
+      this.alarmPending = true; // set by it too: finds a restart within 24 hours, and replaces a lost one (FR-30)
       this.kept = kept.version;
       this.life = kept.life; // with the version, the room life's name: no tab crosses a deploy
     }
@@ -258,17 +288,82 @@ export class Room extends DurableObject<Env> {
     this.broadcast(ws, m.type === "cursor" ? { type: "cursor", color: p.color, x: m.x, y: m.y } : { type: "hide", color: p.color });
   }
 
-  // Nothing sets an alarm yet, but one an earlier build left may still run (spec 006 T10 gives it its work).
-  async alarm() {}
+  // Spec 006 FR-12, FR-29, FR-30 (plan "Server: alarm"): runs at the room's daily slot, whether or not it is in memory;
+  // also one that a build before spec 006 left. Acts first, then sets the one next alarm. Only a failure of that is
+  // thrown, so that the provider runs it again; when the visit can't be read nothing is deleted.
+  async alarm() {
+    const now = Date.now();
+    let visit: ReturnType<Room["keptVisit"]> = null;
+    try {
+      visit = this.keptVisit();
+    } catch {
+      // as one that can't be read
+    }
+    const step = alarmStep(visit, this.participants.size > 0, now, this.minute);
+    let next = step.nextMs;
+    try {
+      if (step.do === "recordLeft") this.commit(new Map([["visit", encodeVisit(false, now)]]));
+      else if (step.do !== "nothing") {
+        await this.deleteAll(); // no join comes in before it ends (FR-30)
+        // Nothing is kept any more. Someone can be in the room only if nothing was: the rest of its memory stays,
+        // with what is waiting for a first save.
+        this.stored.clear();
+        this.kept = null;
+        this.visit = null;
+      }
+    } catch {
+      next = step.onFailureMs;
+    }
+    if (next !== null) await this.arm(next);
+  }
+
+  // What is kept of who was last in the room: null when it can't be read, "nothing" when nothing at all is kept. This
+  // and the two below are their own methods so that tests can make them fail.
+  keptVisit(): Visit | null | "nothing" {
+    const { kv } = this.ctx.storage;
+    return [...kv.list({ limit: 1 })].length === 0 ? "nothing" : readVisit(kv.get("visit"));
+  }
+
+  async deleteAll() {
+    await this.ctx.storage.deleteAll();
+  }
+
+  async setAlarm(at: number) {
+    await this.ctx.storage.setAlarm(at);
+  }
+
+  // Pending until it is known to be set.
+  private async arm(at: number) {
+    this.alarmPending = true;
+    await this.setAlarm(at);
+    this.alarmPending = false;
+  }
+
+  // Without waiting for it or telling anyone: when it fails it stays pending, for tick or the last leave (FR-30).
+  private ask(at: number) {
+    this.arm(at).catch(() => {});
+  }
+
+  // At the next slot, if it is pending. With nothing kept only a first save asks for one (N1, FR-11).
+  private askAgain(now: number) {
+    if (this.alarmPending && this.kept !== null) this.ask(nextSlot(now, this.minute));
+  }
 
   // FR-15, FR-25; spec 006 D4: every PING_INTERVAL_MS while anyone is in the room.
   tick(now: number) {
     for (const [ws, p] of this.participants) {
-      if (isStale(p.lastSeenMs, now)) this.remove(ws);
+      if (isStale(p.lastSeenMs, now)) this.remove(ws, false, now);
       else send(ws, { type: "ping" });
     }
-    // Spec 006 FR-25: one run early, so that the tries are never more than RETRY_MS apart.
-    if (this.failedAt !== null && now - this.failedAt >= RETRY_MS - PING_INTERVAL_MS) this.save(now);
+    this.drop(now); // the 10 minutes after a restart may have ended (spec 006 FR-22)
+    // Spec 006 FR-22, FR-25, FR-30: one run early, so that the tries are never more than RETRY_MS apart.
+    const due = (failedAt: number) => now - failedAt >= RETRY_MS - PING_INTERVAL_MS;
+    if (this.alarmPending && this.kept !== null && due(this.alarmAskedAt)) {
+      this.alarmAskedAt = now;
+      this.askAgain(now);
+    }
+    if (this.failedAt !== null && due(this.failedAt)) this.save(now); // asks for the alarm itself if nothing is kept yet
+    if (due(this.presenceFailedAt)) this.presence(now);
   }
 
   // Spec 004 FR-13 (D4): answers to a keyed participant's starts, in order.
@@ -284,32 +379,77 @@ export class Room extends DurableObject<Env> {
   // the room is told when saving starts to fail and when the board is saved again (FR-19), so before the change (D9).
   private save(now = Date.now()) {
     const failing = this.failedAt !== null;
+    const rows = this.rowsWaiting();
+    if (rows.size === 0 && !failing) return;
+    // `visit` with the first save (FR-30), and while saving fails in any case: a try that writes nothing would not show
+    // that saving works (FR-25).
+    const visit = this.visit ?? (this.kept === null || failing ? { here: true, at: now } : null);
+    // Before a room's first save, and never in its transaction: a board is never without an alarm because the room
+    // stopped in between (FR-12, FR-30; D14, D16). If the save fails, the alarm finds nothing kept and removes its trace.
+    if (this.kept === null) this.ask(nextSlot(now, this.minute));
+    if (!this.write(rows, visit)) {
+      this.failedAt = now; // all of it is still waiting
+      if (!failing) this.broadcast(null, { type: "saving", unsaved: true });
+      return;
+    }
+    this.failedAt = null;
+    if (failing) this.broadcast(null, { type: "saving", unsaved: false });
+  }
+
+  // Spec 006, plan Storage (Presence): writes what is pending of who is in the room. Not a save: when it fails nobody
+  // is told, and tick tries again (FR-22, FR-30). With nothing kept there is no visit to record, and `visit` alone would
+  // make the room unreadable (N1). While saving fails it writes `visit` only, since a record could name a stroke that
+  // isn't saved yet (review 2): the records wait for save().
+  private presence(now: number) {
+    if (this.kept === null) return;
+    const failing = this.failedAt !== null;
+    const rows = failing ? new Map<string, null>() : this.rowsWaiting();
+    if (rows.size === 0 && this.visit === null) return;
+    if (!this.write(rows, this.visit, failing)) this.presenceFailedAt = now;
+  }
+
+  // What is waiting, by key, with the value to write; null to delete it.
+  private rowsWaiting() {
     const rows = new Map<string, string | null>();
     for (const key of this.waiting) {
       const row = this.rowOf(key);
       if (row !== null || this.stored.has(key)) rows.set(key, row);
       else this.waiting.delete(key); // gone before it was ever written: nothing to delete (P10)
     }
-    if (rows.size === 0 && !failing) return;
+    return rows;
+  }
+
+  // Writes these rows, `visit` if given, and `room` if what is kept doesn't name this version (also after a deploy,
+  // FR-9), unless visitOnly (N6). All of it or nothing: false when it failed, and then nothing has changed.
+  private write(rows: ReadonlyMap<string, string | null>, visit: Visit | null, visitOnly = false): boolean {
     const first: [string, string][] = [];
-    if (this.kept !== this.env.VERSION) first.push(["room", encodeRoom(this.life!, this.env.VERSION)]); // also after a deploy (FR-9)
-    // While saving fails, `visit` in any case: a try that writes nothing would not show that saving works (FR-25).
-    if (this.kept === null || failing) first.push(["visit", encodeVisit(true, now)]);
+    if (!visitOnly && this.kept !== this.env.VERSION) first.push(["room", encodeRoom(this.life!, this.env.VERSION)]);
+    if (visit !== null) first.push(["visit", encodeVisit(visit.here, visit.at)]);
     try {
       this.commit(new Map([...first, ...rows]));
     } catch {
-      this.failedAt = now; // all of it is still waiting
-      if (!failing) this.broadcast(null, { type: "saving", unsaved: true });
-      return;
+      return false;
     }
-    this.kept = this.env.VERSION;
-    this.waiting.clear();
+    if (!visitOnly) this.kept = this.env.VERSION;
     for (const [key, row] of rows) {
+      this.waiting.delete(key);
       if (row === null) this.stored.delete(key);
       else this.stored.add(key);
     }
-    this.failedAt = null;
-    if (failing) this.broadcast(null, { type: "saving", unsaved: false });
+    this.visit = null;
+    return true;
+  }
+
+  // Spec 006 FR-22: drops the records over the limits, longest gone first, whether or not anything is kept. A tab that
+  // returns after that is new to the room: one of its strokes could show twice (Q15, Q24).
+  private drop(now: number) {
+    const here = new Set([...this.participants.values()].flatMap((p) => p.tab ?? []));
+    for (const tab of toDrop(this.tabs, here, now)) {
+      this.tabs.delete(tab);
+      this.recorded.delete(tab);
+      if (this.stored.has(`t${tab}`)) this.waiting.add(`t${tab}`);
+      else this.waiting.delete(`t${tab}`);
+    }
   }
 
   // The value to keep under a waiting key, null when the room no longer has it (or, for a record, never had one: FR-22).
@@ -337,7 +477,7 @@ export class Room extends DurableObject<Env> {
 
   // Idempotent: the hide goes out once, so a later reuse of the color is never hidden (D3).
   // rejoining: an earlier connection removed by its tab's join, which never empties the room (spec 004 D2).
-  private remove(ws: WebSocket, rejoining = false) {
+  private remove(ws: WebSocket, rejoining = false, now = Date.now()) {
     const p = this.participants.get(ws);
     if (!p) return;
     this.participants.delete(ws);
@@ -346,23 +486,43 @@ export class Room extends DurableObject<Env> {
     } catch {
       // already closed (the runtime replies to a close frame itself at this compatibility_date)
     }
+    const tab = p.tab;
+    const log = tab === null ? undefined : this.tabs.get(tab);
+    // Spec 006 FR-22, plan "Server: a tab leaves": its last connection. Before its stroke is ended, so that one write
+    // has both. A tab that only watched leaves nothing behind (P10); one that is rejoining has not left.
+    if (log && ![...this.participants.values()].some((q) => q.tab === tab)) {
+      if (!this.recorded.has(tab!)) this.tabs.delete(tab!);
+      else if (!rejoining) {
+        log.left = now;
+        this.waiting.add(`t${tab}`);
+      }
+    }
+    const empty = this.participants.size === 0 && !rejoining;
+    if (empty) this.visit = { here: false, at: now }; // spec 006 FR-12
     if (p.drawing !== null) {
       // 002 FR-20: at its last accepted point; spec 004 FR-14: the cut, for the tab's ready.
-      const log = p.tab === null ? undefined : this.tabs.get(p.tab);
       if (log) log.cut = { stroke: p.drawing, count: this.strokes.get(p.drawing)!.points!.length / 2 };
       this.finish(ws, p);
     }
     this.broadcast(ws, { type: "hide", color: p.color });
-    if (this.participants.size === 0 && !rejoining) {
+    if (rejoining) return; // the join's last step does the rest
+    this.drop(now);
+    if (empty && this.failedAt !== null) this.save(now); // spec 006 FR-2, FR-25: a last try at what is still waiting
+    this.presence(now);
+    if (empty) {
       if (this.timer !== null) clearInterval(this.timer);
       this.timer = null;
-      this.save(); // spec 006 FR-2, FR-25: a last try at what is still waiting
+      // Spec 006 FR-12: once the leaving is recorded, the alarm is at the first slot after its 30 days. If it could not
+      // be, the alarm already set records it at the next slot (FR-30); one still pending gets its last try.
+      if (this.visit === null) this.ask(nextSlot(now + BOARD_KEPT_MS, this.minute));
+      else this.askAgain(now);
       // From memory only (spec 006 D7): the next join reads back what is kept. If nothing is, the room life ends here,
       // and identities can start at 0 again (spec 004; FR-11).
       this.waiting.clear();
       this.stored.clear();
       this.kept = null;
       this.failedAt = null; // a room brought back shows no notice until a save fails in it (FR-15)
+      this.visit = null;
       this.strokes.clear();
       this.nextStroke = 0;
       this.tabs.clear();
