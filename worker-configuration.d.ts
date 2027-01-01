@@ -3,6 +3,7 @@
 // Runtime types generated with workerd@1.20261123.1 2026-06-01
 interface __BaseEnv_Env {
 	VERSION: "dev";
+	MEASURE_SECRET?: string; // added by hand (spec 006 FR-18): put it back after `wrangler types`
 	ROOMS: DurableObjectNamespace<import("./server/src/index").Room>;
 }
 declare namespace Cloudflare {

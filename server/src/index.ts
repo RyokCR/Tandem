@@ -76,6 +76,15 @@ function refuse(why: Message): Response {
   return new Response(null, { status: 101, webSocket: client });
 }
 
+// Spec 006 FR-18, D12: whether a join carries the maintainer's secret, as the cookie `measure`, compared in constant time
+// (only its length can show). Never when the server has none.
+function carriesSecret(join: Request, secret: string | undefined): boolean {
+  const given = join.headers.get("Cookie")?.match(/(?:^|; *)measure=([^;]*)/)?.[1];
+  if (!secret || given === undefined) return false;
+  const [a, b] = [given, secret].map((s) => new TextEncoder().encode(s));
+  return a.length === b.length && crypto.subtle.timingSafeEqual(a, b);
+}
+
 // Spec 004 D3, for a room life and (spec 006 D8) a wake: 0..2^53-1, from 21 + 32 random bits.
 const randomNumber = () => {
   const [hi, lo] = crypto.getRandomValues(new Uint32Array(2));
@@ -83,7 +92,8 @@ const randomNumber = () => {
 };
 
 // One instance per room ID (idFromName). Each finished stroke and each removal is saved in the object's storage before
-// it is forwarded (spec 006 FR-3, plan D3); a room where nothing was drawn stores nothing, not even an alarm (FR-11).
+// it is forwarded (spec 006 FR-3, plan D3); a room where nothing was drawn stores nothing, not even an alarm (FR-11),
+// and neither does a measurement room, whatever is drawn there (FR-18).
 // While that fails the room goes on, and tries again at each later change and from tick (spec 006 FR-15, FR-25).
 // The first join to a room that is not in memory reads all of it back (spec 006 FR-1); while that can't be read nobody
 // is admitted (spec 006 FR-20, FR-29). An alarm deletes all of it once nobody has been in the room for 30 days (spec
@@ -127,6 +137,9 @@ export class Room extends DurableObject<Env> {
   private alarmAskedAt = -Infinity;
   // Spec 006 D4: runs tick while anyone is in the room, null otherwise.
   private timer: ReturnType<typeof setInterval> | null = null;
+  // Spec 006 FR-18, D12: a measurement room, which a join with the maintainer's secret started with nothing kept. Never
+  // saved: no write and no alarm, so its room life ends with the last participant or a restart (spec 004).
+  private measure = false;
 
   // from: who doesn't get it, null when everyone does.
   private broadcast(from: WebSocket | null, m: Message) {
@@ -143,7 +156,7 @@ export class Room extends DurableObject<Env> {
     let before: TabLog | undefined;
     let answer: Response;
     try {
-      if (this.life === null && !this.load(now)) return refuse({ type: "unreadable" });
+      if (this.life === null && !this.load(now, request)) return refuse({ type: "unreadable" });
       // Spec 004 FR-22, P10: only this tab's connections started before this one (D2).
       earlier = [...this.participants].filter(([, p]) => tab !== null && p.tab === tab && p.conn < j.conn).map(([ws]) => ws);
       const color = pickColor([...this.participants].filter(([ws]) => !earlier.includes(ws)).map(([, p]) => p.color));
@@ -160,7 +173,8 @@ export class Room extends DurableObject<Env> {
       ws.addEventListener("error", () => this.remove(ws));
       const version = this.env.VERSION; // spec 005 FR-36
       const unsaved = this.failedAt !== null; // spec 006 FR-19
-      send(ws, tab === null ? { type: "welcome", color, unsaved, version } : { type: "welcome", color, life: this.life!, wake: this.wake, unsaved, version });
+      const measure = this.measure ? { measure: true } : {}; // spec 006 FR-18
+      send(ws, tab === null ? { type: "welcome", color, unsaved, version, ...measure } : { type: "welcome", color, life: this.life!, wake: this.wake, unsaved, version, ...measure });
       let ready: Message | undefined;
       if (tab !== null) {
         let log = before;
@@ -232,7 +246,7 @@ export class Room extends DurableObject<Env> {
 
   // Spec 006, plan "Server: join": everything kept for the room, or a new room life when nothing is. False, with nothing
   // loaded, when it can't be read (FR-20, FR-29); a reading that failed is tried again by the next join, damage isn't.
-  private load(now: number): boolean {
+  private load(now: number, join: Request): boolean {
     if (this.damaged) return false;
     let entries: [string, unknown][];
     try {
@@ -245,8 +259,10 @@ export class Room extends DurableObject<Env> {
       this.damaged = true;
       return false;
     }
-    if (kept === "nothing") this.life = randomNumber(); // a room life starts
-    else {
+    if (kept === "nothing") {
+      this.life = randomNumber(); // a room life starts
+      this.measure = carriesSecret(join, this.env.MEASURE_SECRET); // only here: a saved board is never hidden (FR-18)
+    } else {
       this.nextStroke = firstIdentity(kept, now);
       for (const [id, s] of kept.strokes) {
         this.strokes.set(id, s);
@@ -440,6 +456,7 @@ export class Room extends DurableObject<Env> {
   // change, before it is forwarded (D3). Never throws: what could not be written waits for the next save (FR-15), and
   // the room is told when saving starts to fail and when the board is saved again (FR-19), so before the change (D9).
   private save(now = Date.now()) {
+    if (this.measure) return this.waiting.clear(); // FR-18: never saved, and nothing piles up waiting for it
     const failing = this.failedAt !== null;
     const rows = this.rowsWaiting();
     if (rows.size === 0 && !failing) return;
@@ -599,6 +616,7 @@ export class Room extends DurableObject<Env> {
     this.tabs.clear();
     this.recorded.clear();
     this.life = null;
+    this.measure = false;
   }
 
   private finish(ws: WebSocket, p: Participant) {

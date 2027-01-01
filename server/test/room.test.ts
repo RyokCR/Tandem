@@ -21,10 +21,10 @@ const withV = (query: string, v = VERSION) => (query === "" ? `?v=${v}` : `${que
 // to which v is added. `raw`: every message as received; `received`: the same with the welcome's
 // version (spec 005, checked in "Versions"), wake and unsaved (spec 006, checked there, in "A
 // returning tab" and in "The notice while saving fails") left out, so spec 001-004 assertions
-// stay as they were.
-async function connect(roomId: string, query = "", v = VERSION) {
+// stay as they were. `cookie`: the join's, if any (spec 006 FR-18).
+async function connect(roomId: string, query = "", v = VERSION, cookie?: string) {
   const res = await exports.default.fetch(`http://example.com/ws/${roomId}${withV(query, v)}`, {
-    headers: { Upgrade: "websocket" },
+    headers: { Upgrade: "websocket", ...(cookie !== undefined && { Cookie: cookie }) },
   });
   expect(res.status).toBe(101);
   const ws = res.webSocket!;
@@ -1830,8 +1830,8 @@ const asOf = (tab: string, conn: number, seen: number, wake: number) => `${as(ta
 const EARLIER = 1; // a wake no reading gave: an earlier one
 
 // A keyed join (a new tab's by default) up to its ready: its welcome, the replayed answers, the board and ready.
-async function rejoin(id: string, query = newTab().query, v = VERSION) {
-  const c = await connect(id, query, v);
+async function rejoin(id: string, query = newTab().query, v = VERSION, cookie?: string) {
+  const c = await connect(id, query, v, cookie);
   await c.until(() => c.raw.some((m) => m.type === "ready"));
   const at = c.raw.findIndex((m) => m.type === "ready");
   const between = c.raw.slice(1, at);
@@ -4168,8 +4168,8 @@ describe("The alarm is set (spec 006 FR-12, FR-30; plan Review 4, D14)", () => {
 // Spec 006 (T11): joins that can't be answered.
 const UNREADABLE = { type: "unreadable" };
 // A join attempt answered with unreadable and nothing else, and then closed.
-async function refused(id: string, query = newTab().query) {
-  const c = await connect(id, query);
+async function refused(id: string, query = newTab().query, cookie?: string) {
+  const c = await connect(id, query, VERSION, cookie);
   await c.closed();
   expect(c.raw).toEqual([UNREADABLE]);
 }
@@ -4177,13 +4177,13 @@ async function refused(id: string, query = newTab().query) {
 const memoryOf = (id: string) =>
   runInDurableObject(stubFor(id), (room) => {
     const r = room as unknown as Record<string, unknown>;
-    const names = ["strokes", "nextStroke", "life", "tabs", "recorded", "waiting", "stored", "kept", "failedAt", "visit", "alarmPending"];
+    const names = ["strokes", "nextStroke", "life", "tabs", "recorded", "waiting", "stored", "kept", "failedAt", "visit", "alarmPending", "measure"];
     const memory: Record<string, unknown> = Object.fromEntries(names.map((n) => [n, r[n]]));
     return structuredClone<Record<string, unknown>>({ ...memory, participants: [...room.participants.values()], timer: r.timer !== null });
   });
 const NOTHING_LOADED = {
   strokes: new Map(), nextStroke: 0, life: null, tabs: new Map(), recorded: new Set(), waiting: new Set(), stored: new Set(),
-  kept: null, failedAt: null, visit: null, alarmPending: false, participants: [], timer: false,
+  kept: null, failedAt: null, visit: null, alarmPending: false, measure: false, participants: [], timer: false,
 };
 // Counts the room's readings, and makes them fail while `fails` is true. Lost at a restart.
 async function controlReads(id: string, fails = false) {
@@ -4696,4 +4696,230 @@ describe("A join that fails after removing its tab's earlier connection (spec 00
       const b = await rejoin(id, asOf(k, 2, 2, a.wake));
       expect([b.board, b.raw[0].unsaved]).toEqual([finished(0, 1), false]);
     }));
+});
+
+// Spec 006 (T12): measurement rooms. The secret here is made up, in vitest.config.ts.
+const SECRET = env.MEASURE_SECRET!;
+const WITH_SECRET = `measure=${SECRET}`;
+// Runs `f` with this secret on the server, or with none.
+async function withServerSecret(secret: string | undefined, f: () => Promise<void>) {
+  const vars = env as { MEASURE_SECRET?: string };
+  const real = vars.MEASURE_SECRET;
+  if (secret === undefined) delete vars.MEASURE_SECRET;
+  else vars.MEASURE_SECRET = secret;
+  try {
+    await f();
+  } finally {
+    vars.MEASURE_SECRET = real;
+  }
+}
+// Everything the room asks of its storage from now on. Lost at a restart.
+async function watchStorage(id: string) {
+  const reads = await controlReads(id);
+  const saves = await controlSaves(id, works);
+  const alarms = await controlAlarms(id);
+  return () => ({ readings: reads.readings, writes: saves.tries.length, alarms: alarms.asked.length });
+}
+const nothingIn = async (id: string) => expect([await keptOf(id), await alarmOf(id)]).toEqual([{}, null]);
+
+describe("Measurement rooms (spec 006 FR-18; plan D12)", () => {
+  it("started with the secret: everyone in it is told, and nothing of its board, its records, its visits or an alarm is ever written", async () =>
+    inFuture(async (move) => {
+      const id = newId();
+      const used = await watchStorage(id);
+      const k = newId();
+      const a = await rejoin(id, as(k, 0), VERSION, WITH_SECRET);
+      const o = await rejoin(id); // as someone who opens its link: no cookie
+      const w = await join(id);
+      for (const c of [a, o, w]) expect(c.raw[0]).toMatchObject({ measure: true, unsaved: false });
+
+      for (const x of [1, 2, 3]) await draw(id, a, x);
+      o.send(cut([1], [""]));
+      await drawLine(o, [w], 3);
+      a.send(cut([3], ["0:g"]));
+      await o.until(() => o.raw.at(-1)!.type === "erase");
+      await draw(id, a, 5, false);
+      a.ws.close(1000); // mid-stroke
+      await inRoom(id, 2);
+      const again = await rejoin(id, asOf(k, 1, 4, a.wake), VERSION, WITH_SECRET);
+      expect([again.life, again.wake, again.raw[0].measure]).toEqual([a.life, a.wake, true]);
+      expect(again.ready).toEqual({ type: "ready", stroke: 4, count: 1 });
+      await tickAt(id, move(MINUTE));
+      await runInDurableObject(stubFor(id), (room) => room.alarm()); // one that an earlier build left
+      await draw(id, o, 6);
+      // What waits to be written does not pile up either (P10).
+      expect((await memoryOf(id)).waiting).toEqual(new Set());
+      await draw(id, o, 7, false);
+      await leave(id, again, w, o); // the last one while drawing
+      expect(await memoryOf(id)).toEqual(NOTHING_LOADED);
+      expect(used()).toEqual({ readings: 1, writes: 0, alarms: 0 });
+      await nothingIn(id);
+      for (const c of [a, o, w, again]) expect(savings(c)).toEqual([]);
+    }));
+
+  it.each(ENDS)("its room life ends with %s, as before spec 006: a new one, an empty board, nothing replayed or said to be saved, identities from 0", async (_, v, stop) => {
+    const id = newId();
+    const k = newId();
+    const a = await rejoin(id, as(k, 0), VERSION, WITH_SECRET);
+    await drawLine(a, [], 0);
+    a.send(cut([0], ["0:g"]));
+    const same = await rejoin(id, asOf(k, 1, 0, a.wake), VERSION, WITH_SECRET);
+    expect([same.life, same.replay]).toEqual([a.life, [{ type: "accepted", stroke: 0 }]]);
+    expect(same.board).toEqual([lineStroke(0), { type: "end", stroke: 0 }, cut([0], ["0:g"])]);
+    await stop(id, same);
+    await nothingIn(id);
+
+    await atVersion(v, async () => {
+      const b = await rejoin(id, asOf(k, 2, 0, a.wake), v, WITH_SECRET);
+      expect([b.board, b.replay, b.ready, b.raw[0].measure, b.raw[0].unsaved]).toEqual([[], [], READY, true, false]);
+      expect(b.life).not.toBe(a.life);
+      expect(b.wake).not.toBe(a.wake);
+      // Spec 005 FR-17: what the tab sends whole is a new stroke there, and its parts are erased again.
+      await drawLine(b, [], 0);
+      b.send(cut([0], ["0:g"]));
+      const c = await rejoin(id, newTab().query, v);
+      expect(c.board).toEqual([lineStroke(0), { type: "end", stroke: 0 }, cut([0], ["0:g"])]);
+      await leave(id, b, c);
+      await nothingIn(id);
+    });
+  });
+
+  // An ordinary room: the join is told nothing of measuring, and what it draws is saved, with an alarm.
+  const ordinary = async (id: string, cookie?: string) => {
+    const a = await rejoin(id, newTab().query, VERSION, cookie);
+    expect(a.raw[0]).not.toHaveProperty("measure");
+    const stroke = await draw(id, a, 9);
+    expect(Object.keys(await keptOf(id))).toEqual(expect.arrayContaining(["room", "visit", `s${stroke}`]));
+    expect(await alarmOf(id)).not.toBeNull();
+    await leave(id, a);
+    const b = await rejoin(id);
+    expect(b.board.slice(-2)).toEqual(finished(stroke, 9));
+    expect(b.life).toBe(a.life);
+    await leave(id, b);
+  };
+
+  it("once it has ended, the same link starts an ordinary room", async () => {
+    const id = newId();
+    const a = await rejoin(id, newTab().query, VERSION, WITH_SECRET);
+    await draw(id, a, 1);
+    await leave(id, a);
+    await ordinary(id);
+  });
+
+  it("the secret is found among other cookies", async () => {
+    const a = await rejoin(newId(), newTab().query, VERSION, `a=1; ${WITH_SECRET}; b=${SECRET}x`);
+    expect(a.raw[0].measure).toBe(true);
+  });
+
+  it.each<[string, string | undefined]>([
+    ["no cookie", undefined],
+    ["an empty value", "measure="],
+    ["a cookie with no value", "measure"],
+    ["a wrong value as long as the secret", `measure=${SECRET.slice(0, -1)}X`],
+    ["the secret cut short", `measure=${SECRET.slice(0, -1)}`],
+    ["the secret and more", `measure=${SECRET}X`],
+    ["the secret in another cookie", `measured=${SECRET}; xmeasure=${SECRET}`],
+    ["the secret alone", SECRET],
+  ])("%s starts an ordinary room, saved as any other", async (_, cookie) => ordinary(newId(), cookie));
+
+  it.each<[string, string | undefined, (string | undefined)[]]>([
+    ["no secret", undefined, [undefined, "measure=", "measure", "measure=undefined", "measure=null", WITH_SECRET]],
+    ["an empty secret", "", [undefined, "measure=", "measure", WITH_SECRET]],
+  ])("with %s on the server no join starts one", async (_, secret, cookies) =>
+    withServerSecret(secret, async () => {
+      for (const cookie of cookies) await ordinary(newId(), cookie);
+    }));
+
+  it("a room with something kept never becomes one, a board whose every stroke was erased included", async () => {
+    const id = newId();
+    await keep(id, { s0: keptStroke(0, 1) });
+    const a = await rejoin(id, newTab().query, VERSION, WITH_SECRET);
+    expect([a.board, a.life]).toEqual([finished(0, 1), 7]);
+    await leave(id, a);
+    await ordinary(id, WITH_SECRET);
+
+    const empty = newId();
+    await keep(empty, {});
+    await ordinary(empty, WITH_SECRET);
+  });
+
+  it("nor does one that can't be read: nobody is admitted, and what is kept stays", async () => {
+    const id = newId();
+    await keep(id, { s0: "{" });
+    const before = await keptOf(id);
+    await refused(id, newTab().query, WITH_SECRET);
+    expect(await keptOf(id)).toEqual(before);
+  });
+
+  it("nor does a room in use in which nothing is kept yet", async () => {
+    const id = newId();
+    const o = await rejoin(id);
+    const a = await rejoin(id, newTab().query, VERSION, WITH_SECRET);
+    expect(a.raw[0]).not.toHaveProperty("measure");
+    await draw(id, o, 1);
+    expect(Object.keys(await keptOf(id))).toEqual(expect.arrayContaining(["room", "s0", "visit"]));
+  });
+
+  // D18 (T11): a join that fails partway.
+  for (const kind of ["a first join", "a rejoin"]) {
+    it.each(WHENS)(`${kind} that would start one and fails %s leaves nothing: the next one starts the room its own cookie says`, async (when) => {
+      const id = newId();
+      const k = newId();
+      const a = await rejoin(id, as(k, 0), VERSION, WITH_SECRET);
+      await draw(id, a, 1);
+      await leave(id, a);
+      const used = await watchStorage(id);
+      await failBoard(id, when);
+      const query = (conn: number) => (kind === "a rejoin" ? asOf(k, conn, 1, a.wake) : as(NEW_TAB, conn));
+      const log = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        for (const conn of [1, 2]) {
+          await refused(id, query(conn), WITH_SECRET);
+          expect(await memoryOf(id)).toEqual(NOTHING_LOADED);
+        }
+        expect(log).toHaveBeenCalledTimes(2);
+        expect(log.mock.calls.flat().map((x) => (x instanceof Error ? `${x.stack}` : String(x))).join()).not.toContain(SECRET);
+      } finally {
+        log.mockRestore();
+      }
+      await mendBoard(id);
+      expect(used()).toEqual({ readings: 2, writes: 0, alarms: 0 });
+      await nothingIn(id);
+      const b = await rejoin(id, query(3), VERSION, WITH_SECRET);
+      expect([b.board, b.ready, b.raw[0].measure]).toEqual([[], READY, true]);
+      await leave(id, b);
+      await ordinary(id);
+    });
+  }
+
+  it.each(WHENS)("a join that fails %s in one in use changes nothing for the others, and it stays one", async (when) => {
+    const id = newId();
+    const k = newId();
+    const used = await watchStorage(id);
+    const o = await rejoin(id, newTab().query, VERSION, WITH_SECRET);
+    const a = await rejoin(id, as(k, 0), VERSION, WITH_SECRET);
+    await draw(id, a, 1);
+    a.ws.close(1000);
+    await inRoom(id, 1);
+    const before = await memoryOf(id);
+    const from = o.raw.length;
+    await failBoard(id, when);
+    for (const q of [asOf(k, 1, 1, a.wake), as(NEW_TAB, 0)]) for (const cookie of [WITH_SECRET, undefined]) await refused(id, q, cookie);
+    expect([await memoryOf(id), newsOf(o, from)]).toEqual([before, []]);
+    await mendBoard(id);
+
+    // Over the tab's own earlier connection: its stroke stays ended, it has left, and nothing of that is written.
+    const b = await rejoin(id, asOf(k, 2, 1, a.wake), VERSION, WITH_SECRET);
+    await draw(id, b, 2, false);
+    await failBoard(id, when);
+    await refused(id, asOf(k, 3, 2, a.wake), WITH_SECRET);
+    await vi.waitFor(() => expect(newsOf(o, from).slice(-2)).toEqual([{ type: "end", stroke: 1 }, { type: "hide", color: 1 }]));
+    await mendBoard(id);
+    const c = await rejoin(id, asOf(k, 4, 2, a.wake), VERSION, WITH_SECRET);
+    expect([c.board, c.raw[0].measure]).toEqual([[...finished(0, 1), ...finished(1, 2)], true]);
+    await tickAt(id, Date.now() + RETRY_AFTER);
+    await leave(id, o, c);
+    expect(used()).toEqual({ readings: 1, writes: 0, alarms: 0 });
+    await nothingIn(id);
+  });
 });

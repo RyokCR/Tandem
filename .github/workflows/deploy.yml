@@ -5,6 +5,9 @@
 # compiled into the web build and set on the Worker. Before the upload the run probes the previous
 # deploy and loads the live page in a kept Chrome profile; neither step can stop the upload (plan Q1
 # (a)): what they could not learn makes the checks after the upload FAIL, so the run ends red.
+# Spec 006 (plan Tools): just before the upload a board is drawn on the previous deploy, and the checks
+# look for it afterwards; that can't stop the upload either (tasks 006, Open question 2). The repository
+# secret MEASURE_SECRET goes to the Worker with the upload; without it the run stops before anything else.
 name: deploy
 
 on: workflow_dispatch
@@ -28,6 +31,16 @@ jobs:
   deploy:
     runs-on: ubuntu-latest
     steps:
+      # Spec 006 (tasks, Open question 1): nothing is deployed without it. Only whether it is there is looked at.
+      - name: The measurement secret exists
+        env:
+          MEASURE_SECRET: ${{ secrets.MEASURE_SECRET }}
+        run: |
+          if [ -z "$MEASURE_SECRET" ]; then
+            echo '::error::GitHub has no MEASURE_SECRET (Settings, Secrets and variables, Actions). Nothing was deployed.'
+            exit 1
+          fi
+
       - uses: actions/checkout@v5
       - uses: subosito/flutter-action@v2
         with:
@@ -84,12 +97,25 @@ jobs:
             exit 1
           fi
 
+      # Spec 006 FR-3, FR-9: last before the upload, so that little can fail in between and leave the room
+      # unemptied. Never stops the upload: what happened is in the file, and a failure, or no file, FAILs
+      # the 006 FR-3 line of the checks; a previous deploy that saves nothing skips it.
+      - name: Draw a board before the upload
+        continue-on-error: true
+        run: node tools/check-deployed.mjs --draw-before "$RUNNER_TEMP/board-before.json" "$ADDR" || true
+
+      # Spec 006 D12: MEASURE_SECRET reaches wrangler in a file outside the repository folder, readable by
+      # this user only and removed however the step ends; it is in no command line and nothing prints it.
       - name: Deploy
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          MEASURE_SECRET: ${{ secrets.MEASURE_SECRET }}
         run: |
-          npx wrangler deploy --var "VERSION:$VERSION" | tee deploy.log
+          secrets=$(mktemp "$RUNNER_TEMP/secrets-XXXXXXXX.json")
+          trap 'rm -f "$secrets"' EXIT
+          node -e 'fs.writeFileSync(process.argv[1], JSON.stringify({ MEASURE_SECRET: process.env.MEASURE_SECRET }))' "$secrets"
+          npx wrangler deploy --var "VERSION:$VERSION" --secrets-file "$secrets" | tee deploy.log
           if ! grep -q 'Current Version ID' deploy.log; then
             echo '::error::wrangler printed no version ID'
             exit 1
@@ -119,12 +145,14 @@ jobs:
 
       # Spec 005: the joins state $VERSION (waiting up to 60 s for the rollout); FR-35 from the probe
       # (a version: checked; none: skipped, saying why; unknown: FAIL); FR-34 with the warm profile
-      # and a fresh one (headed Chrome, as measure.yml). Every line runs; any FAIL ends the run red.
+      # and a fresh one (headed Chrome, as measure.yml). Spec 006: the board drawn before the upload, and
+      # every room the run made emptied at the end. Every line runs; any FAIL ends the run red.
       - name: Deployed checks
         run: |
           set +e
           xvfb-run node tools/check-deployed.mjs "$ADDR" --version "$VERSION" \
-            --previous "${PREVIOUS:-unknown (the probe step recorded nothing)}" --profile "$RUNNER_TEMP/profile" 2>&1 | tee check.log
+            --previous "${PREVIOUS:-unknown (the probe step recorded nothing)}" --profile "$RUNNER_TEMP/profile" \
+            --board-before "$RUNNER_TEMP/board-before.json" 2>&1 | tee check.log
           status=$?
           set -e
           printf '### check-deployed\n```\n%s\n```\n' "$(cat check.log)" >> "$GITHUB_STEP_SUMMARY"

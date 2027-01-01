@@ -2,9 +2,9 @@
 // one PASS/FAIL line per FR, exit code 1 if any FAIL.
 //   node tools/check-deployed.mjs http://localhost:8787
 // Uses fresh random room IDs, so it never meets real participants.
-// Not checked here: FR-25's 30 s after a dropped connection (needs a real drop: T10, and
-// room.test.ts for the alarm), and FR-16's "room the sender has not joined", which can't
-// happen by design (a socket only reaches the room it joined, plan "Removal timing").
+// FR-25's 30 s are checked with a socket that stops answering pings, which also shows that the server's timer
+// runs in memory (spec 006 D4); a real network drop is not staged. Not checked here: FR-16's "room the sender has
+// not joined", which can't happen by design (a socket only reaches the room it joined, plan "Removal timing").
 // Spec 002 (002 plan D12): the server's stroke FRs in a second fresh room, printed `002 FR-x`.
 // FR-17 (showing received points) is the client's: measured by measure.mjs (002 NFR-1).
 // Spec 003 (003 plan D10): the server's erase FRs in fresh rooms, printed `003 FR-x`.
@@ -24,6 +24,14 @@
 //   node tools/check-deployed.mjs --browser-before <profile dir> <base URL>
 //     Loads a board link in Chrome with that profile before the upload (D9); a failed load is
 //     recorded in the profile folder and reported by the checks after the upload. Always exits 0.
+// Spec 006 (006 plan Tools): a room drawn on, partly erased, left by everyone and joined again shows the same board
+// (`006 FR-1`); so does one drawn before the upload (`006 FR-3`); and at the end, whatever failed, every room this
+// run made is emptied and joined again (`006 FR-17`; otherwise their boards would stay saved for 30 days).
+//   node tools/check-deployed.mjs --draw-before <file> <base URL>
+//     Draws that room on the previous deploy and records it in <file>. Nothing is drawn, and the check is skipped,
+//     when that build saves nothing (its welcome has no wake). A failure is recorded and reported after the upload
+//     (tasks 006, Open question 2). Always exits 0.
+//   ... <base URL> --board-before <file>: checks it after the upload, and empties it.
 import { randomBytes } from "node:crypto";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join as joinPath } from "node:path";
@@ -37,6 +45,8 @@ const SHOWN = 5; // a timeout names this many of the last messages received, cut
 const SHOWN_CHARS = 120;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const newRoomId = () => randomBytes(16).toString("base64url"); // 22 well-formed characters
+const made = new Set(); // spec 006 FR-17: the ID of every room this run asks for
+const sockets = new Set(); // what connect() gave and is not closed yet
 
 // Spec 005: the version every join states (main sets it before the first check).
 let VERSION = null;
@@ -45,11 +55,12 @@ const withV = (url, v = VERSION) => `${url}${url.includes("?") ? "&" : "?"}v=${v
 const erase = (...strokes) => ({ type: "erase", strokes, parts: strokes.map(() => "") });
 
 // A socket that records every message except `ping`, which it answers with `pong`.
-// The join states VERSION (spec 005), or `v` when given.
-async function connect(url, v = VERSION) {
+// The join states VERSION (spec 005), or `v` when given. silent: its pings are only counted.
+async function connect(url, v = VERSION, silent = false) {
   const ws = new WebSocket(withV(url, v));
   ws.binaryType = "arraybuffer";
-  const c = { ws, got: [], closed: false, count: 0, last: [] }; // count, last: not emptied with `got`
+  const c = { ws, got: [], closed: false, count: 0, last: [], pings: 0 }; // count, last: not emptied with `got`
+  sockets.add(c);
   ws.onmessage = (e) => {
     let m;
     try {
@@ -57,16 +68,21 @@ async function connect(url, v = VERSION) {
     } catch {
       m = { unparsable: String(e.data) };
     }
-    if (m.type === "ping") ws.send('{"type":"pong"}');
-    else {
+    if (m.type === "ping") {
+      c.pings++;
+      if (!silent) ws.send('{"type":"pong"}');
+    } else {
       c.got.push(m);
       c.count++;
       c.last = [...c.last, e.data].slice(-SHOWN);
     }
   };
-  ws.onclose = () => (c.closed = true);
-  c.until = async (done, what) => {
-    for (const end = Date.now() + TIMEOUT_MS; !done(); await sleep(10))
+  ws.onclose = () => {
+    c.closed = true;
+    sockets.delete(c);
+  };
+  c.until = async (done, what, ms = TIMEOUT_MS) => {
+    for (const end = Date.now() + ms; !done(); await sleep(10))
       if (Date.now() > end) throw new Error(`timed out waiting for ${what}; this connection (${c.closed ? "closed" : "open"}) received ${c.count} messages, the last ${c.last.length}: ${c.last.map((m) => String(m).slice(0, SHOWN_CHARS)).join(" ")}`);
   };
   c.send = (m) => ws.send(typeof m === "string" ? m : JSON.stringify(m));
@@ -90,7 +106,25 @@ async function join(url) {
   c.color = welcome.color;
   c.life = welcome.life; // spec 004: keyed joins only
   c.version = welcome.version; // spec 005 FR-36
+  c.wake = welcome.wake; // spec 006 FR-31: new each time the room's board is read from storage; keyed joins only
   return c;
+}
+
+// Closes these, and waits until the room has seen it: spec 006, if they were all it had, the next join reads its storage.
+async function leave(...ps) {
+  for (const p of ps) p.ws.close(1000);
+  await Promise.all(ps.map((p) => p.until(() => p.closed, "close")));
+  await sleep(QUIET_MS);
+}
+
+// Spec 006: a new tab joins, gets the room's board, as sent between welcome and ready, and leaves.
+async function boardOf(url) {
+  const c = await join(`${url}?tab=${newRoomId()}&conn=0&seen=0`);
+  const ready = () => c.got.findIndex((m) => m.type === "ready");
+  await c.until(() => ready() >= 0, "ready");
+  const board = c.got.slice(0, ready());
+  await leave(c);
+  return { board, color: c.color, life: c.life, wake: c.wake };
 }
 
 let failed = false;
@@ -124,14 +158,25 @@ async function learnVersion(roomUrl) {
 const wsRoomUrl = (base) => {
   const ws = new URL(base);
   ws.protocol = ws.protocol === "https:" ? "wss:" : "ws:";
-  return (id) => new URL(`/ws/${id}`, ws).href;
+  return (id) => {
+    if (id) made.add(id);
+    return new URL(`/ws/${id}`, ws).href;
+  };
 };
 
 const ROLLOUT_MS = 60_000; // 005 plan Algorithm: Deploy run
 const ROLLOUT_IN_A_ROW = 3;
 
-async function main(base, { version, previous, profile }) {
+async function main(base, options) {
   const roomUrl = wsRoomUrl(base);
+  try {
+    await checks(base, roomUrl, options);
+  } finally {
+    await emptyRooms(roomUrl);
+  }
+}
+
+async function checks(base, roomUrl, { version, previous, profile, "board-before": boardBefore }) {
   VERSION = version ?? (await learnVersion(roomUrl));
   console.log(`version ${VERSION}${version ? "" : " (learned from the server)"}`);
 
@@ -159,6 +204,8 @@ async function main(base, { version, previous, profile }) {
     }
     return `${ROLLOUT_IN_A_ROW} joins in a row stating ${VERSION} were admitted, each welcome stating it, ${((performance.now() - t0) / 1000).toFixed(1)} s after the first`;
   });
+
+  await acrossDeploy(roomUrl, boardBefore);
 
   const id = newRoomId();
   const url = roomUrl(id);
@@ -268,7 +315,7 @@ async function main(base, { version, previous, profile }) {
     ps.push(late);
     assert(late.color === leaver.color, `new join got color ${late.color}, expected the freed ${leaver.color}`);
     assert(ms <= 2000, `new join admitted ${ms.toFixed(0)} ms after the leave`);
-    return `full room: a new join was admitted (freed color ${late.color}) ${ms.toFixed(0)} ms after a clean leave (<= 2000); 30 s after a drop not checked here`;
+    return `full room: a new join was admitted (freed color ${late.color}) ${ms.toFixed(0)} ms after a clean leave (<= 2000); the 30 s of a dropped one: "FR-25 silent tab"`;
   });
 
   await check("FR-24", async () => {
@@ -294,10 +341,32 @@ async function main(base, { version, previous, profile }) {
     return "a never-used ID started an empty room (color 0, nothing else received); after everyone left, a rejoin got the same";
   });
 
+  // Spec 006 D4, F10: the server's timer runs in memory while sockets are open, and nothing in storage wakes the room.
+  await check("FR-25 silent tab", async () => {
+    const url = roomUrl(newRoomId());
+    const b = await join(url);
+    const s = await connect(url, VERSION, true);
+    await s.until(() => s.got.length > 0, "welcome");
+    const t0 = performance.now();
+    await b.until(() => b.got.length > 0, "the silent tab's hide", 40_000);
+    const ms = performance.now() - t0;
+    await s.until(() => s.closed, "the silent socket to be closed");
+    assert(isDeepStrictEqual(b.got, [{ type: "hide", color: s.got[0].color }]), `the other got ${show(b.got)}`);
+    assert(s.pings > 0, "the silent socket was removed without a ping");
+    assert(ms <= 30_000, `it was removed ${ms.toFixed(0)} ms after its welcome`);
+    assert(!b.closed && b.ws.readyState === WebSocket.OPEN, "the tab that answers its pings was closed");
+    b.ws.close(1000);
+    return `a socket that answered none of its ${s.pings} pings was closed and its hide reached the other ${(ms / 1000).toFixed(1)} s after its welcome (<= 30), while the one that answers stayed`;
+  });
+
   await strokes(roomUrl(newRoomId()));
   await erases(roomUrl);
   await reconnects(roomUrl);
   await partial(roomUrl);
+  await check("006 FR-1", async () => {
+    const { board } = await drawSaved(roomUrl(newRoomId()));
+    return `a room drawn on and partly erased, left by everyone and joined again showed the same board in the same room life, read back from storage: ${summary(board)}`;
+  });
   await versions(roomUrl, previous);
   await page(base, profile);
 }
@@ -501,15 +570,20 @@ async function strokes(url) {
     return `room filled to 500 strokes; a start got exactly refused, nothing reached the other ${ps.length - 1}, sender open`;
   });
 
+  // As spec 006 FR-1 and FR-2 replace it: what was drawn stays when everyone leaves.
   await check("002 FR-21", async () => {
-    for (const p of ps) p.ws.close(1000);
-    await Promise.all(ps.map((p) => p.until(() => p.closed, "close")));
-    await sleep(QUIET_MS); // let the room process the closes
-    const again = await join(url);
-    await sleep(QUIET_MS);
-    again.ws.close(1000);
-    assert(again.color === 0 && again.got.length === 0, `rejoin got color ${again.color} and ${show(again.got)}`);
-    return "strokes stayed while the room existed (FR-19, FR-20 joiners); after everyone left the 500-stroke room, a rejoin got only welcome";
+    await leave(ps.pop()); // the room is full
+    const before = await boardOf(url);
+    await leave(...ps);
+    const again = await boardOf(url);
+    const strokes = Array.from({ length: 500 }, (_, i) => i);
+    for (const type of ["start", "end"]) {
+      const got = again.board.filter((m) => m.type === type).map((m) => m.stroke);
+      assert(isDeepStrictEqual(got, strokes), `the rejoin got ${got.length} ${type} messages, not strokes 0 to 499 in order`);
+    }
+    assert(isDeepStrictEqual(again.board, before.board), "the rejoin's board is not the one from before everyone left");
+    assert(again.color === 0 && again.wake !== before.wake, `rejoin got color ${again.color}, wake ${again.wake} (${before.wake} before everyone left)`);
+    return "after everyone left the 500-stroke room, a rejoin got its 500 strokes, the same and in the same order, read back from storage (color 0)";
   });
 }
 
@@ -855,13 +929,14 @@ async function reconnects(roomUrl) {
     await a0.until(() => a0.got.some((m) => m.type === "accepted"), "accepted");
     const a1 = await join(keyed(url, tab, 1, 0));
     assert(isLife(a0.life) && a1.life === a0.life && b.life === a0.life, `lives ${show([a0.life, b.life, a1.life])} across a readmission`);
-    await closeAll([a1, b]);
-    await sleep(QUIET_MS); // let the room process the closes
-    const a2 = await join(keyed(url, tab, 2, 0));
-    await expectGot([[a2, [{ type: "ready" }]]]);
-    assert(isLife(a2.life) && a2.life !== a0.life, `the next life ${show(a2.life)}, the ended one ${show(a0.life)}`);
+    assert(a1.wake === a0.wake, `wakes ${show([a0.wake, a1.wake])} across a readmission`);
+    // As spec 006 FR-8 and FR-22 replace the rest: everyone leaving does not end the room life.
+    await leave(a1, b);
+    const a2 = await join(`${keyed(url, tab, 2, 0)}&wake=${a1.wake}`);
+    await expectGot([[a2, [{ type: "start", stroke: 0, color: 4, width: 4, points: [50, 50] }, { type: "end", stroke: 0 }, { type: "ready", first: 0, saved: [0] }]]]);
+    assert(a2.life === a0.life && a2.wake !== a1.wake, `life ${show(a2.life)} (${show(a0.life)} before), wake ${show(a2.wake)} (${show(a1.wake)} before)`);
     await closeAll([a2]);
-    return `the same life (${a0.life}) across a readmission; after everyone left, the tab's next join got a new life (${a2.life}), no replay and an empty board`;
+    return `the same life (${a0.life}) across a readmission and, with its wake, after everyone left: the board read back from storage had the tab's stroke, and ready gave the answer it had missed (first 0, saved [0])`;
   });
 
   await check("004 FR-22", async () => {
@@ -1100,6 +1175,110 @@ async function partial(roomUrl) {
   });
 }
 
+const summary = (board) => `${board.filter((m) => m.type === "start").length} strokes, ${board.filter((m) => m.type === "erase").length} of them with parts erased`;
+
+// Spec 006 FR-1, FR-2, FR-4: in a new room, one tab draws and another erases parts of two strokes and the whole of a
+// third; everyone leaves, and a tab that joins then gets the same board, read from storage. Gives that board.
+async function drawSaved(url) {
+  const a = await join(url);
+  const b = await join(url);
+  const drawn = [[1, 4], [6, 8], [3, 2], [9, 2]].map(([color, width], n) => {
+    const y = 100 + 5 * n; // close enough to touch, so that their order shows
+    for (const m of [start(color, width, 100, y), points(200.5, y, 300, y + 20), { type: "end" }]) a.send(m);
+    return [{ type: "start", stroke: n, color, width, points: [100, y, 200.5, y, 300, y + 20] }, { type: "end", stroke: n }];
+  });
+  await b.until(() => b.got.some((m) => m.type === "end" && m.stroke === 3), "the 4 strokes");
+  const removals = [cut([0, 1], [entry([400, 600]), entry([0, 100, 850, 1000])]), erase(2)];
+  for (const m of removals) b.send(m);
+  await a.until(() => a.got.filter((m) => m.type === "erase").length === 2, "the 2 removals");
+  const want = [...drawn[0], cut([0], [removals[0].parts[0]]), ...drawn[1], cut([1], [removals[0].parts[1]]), ...drawn[3]];
+  const before = await boardOf(url);
+  assert(isDeepStrictEqual(before.board, want), `with both tabs in the room a joiner got ${show(before.board)}`);
+  await leave(a, b);
+  const after = await boardOf(url);
+  assert(isDeepStrictEqual(after.board, want), `after everyone left, a joiner got ${show(after.board)} instead of ${show(want)}`);
+  assert(after.wake !== before.wake, "the board was not read from storage: the same wake as before everyone left");
+  assert(after.life === before.life, `another room life: ${after.life}, ${before.life} before`);
+  return after;
+}
+
+// --draw-before (spec 006 FR-3, FR-9; tasks 006, Open question 2 (a)): a saved board on the previous deploy. What came
+// of it goes to [file]: { room, version, board }, { skipped }, or { reason } with the room if one may hold strokes.
+async function drawBefore(file, base) {
+  const write = (record) => writeFile(file, JSON.stringify(record));
+  let record = {};
+  try {
+    const previous = classifyPrevious(await probe(base));
+    if (previous !== "none" && !isVersion(previous)) throw new Error(`the previous deploy's version is ${previous}`);
+    VERSION = previous;
+    const room = newRoomId();
+    const url = wsRoomUrl(base)(room);
+    if (previous === "none") record = { skipped: "the previous deploy saves nothing: it has no version check (spec 004's build)" };
+    else if ((await boardOf(url)).wake === undefined) record = { skipped: `the previous deploy (${previous}) saves nothing: its welcome has no wake` };
+    else {
+      record = { room };
+      await write({ room, reason: "the drawing did not finish" });
+      const { board } = await drawSaved(url);
+      record = { room, version: previous, board };
+    }
+    console.log(record.skipped ?? `drew ${summary(record.board)} in ${url} before the upload, on ${previous}`);
+  } catch (e) {
+    record = { ...record, reason: oneLine(e.message) };
+    console.log(`could not draw a room before the upload (${record.reason}); reported by the checks after it`);
+  }
+  await write(record);
+}
+
+// --board-before (spec 006 FR-3, FR-9): the board drawn before the upload, after it.
+async function acrossDeploy(roomUrl, file) {
+  const fr = "006 FR-3";
+  if (file === undefined) return skip(fr, "no --board-before given (a local run)");
+  let before;
+  try {
+    before = JSON.parse(await readFile(file, "utf8"));
+  } catch (e) {
+    before = { reason: `no record of it in ${file}: ${e.code ?? e.message}` };
+  }
+  if (before.skipped) return skip(fr, before.skipped);
+  const url = before.room && roomUrl(before.room); // from here on one of the rooms emptied at the end (FR-17)
+  await check(fr, async () => {
+    assert(!before.reason, `no room was drawn before the upload (${before.reason}), so a board across the deploy was not checked`);
+    assert(before.version !== VERSION, `it was drawn on ${VERSION}, the version running now: no deploy in between`);
+    const { board } = await boardOf(url);
+    assert(isDeepStrictEqual(board, before.board), `a joiner got ${show(board)} instead of ${show(before.board)}`);
+    return `a room drawn on and partly erased on ${before.version}, before the upload, shows the same board on ${VERSION}: ${summary(board)}`;
+  });
+}
+
+// Spec 006 FR-17: erases everything in every room this run made, and checks that each shows an empty board once read
+// from storage again. After every other check, whatever failed.
+async function emptyRooms(roomUrl) {
+  await check("006 FR-17", async () => {
+    await Promise.allSettled([...sockets].map((c) => leave(c))); // what a failed check left open, perhaps drawing
+    let strokes = 0;
+    const failures = [];
+    const empty = async (id) => {
+      let wake = null; // the last reading's: a board still in memory does not tell what is saved
+      for (let round = 0; ; round++) {
+        const c = await join(`${roomUrl(id)}?tab=${newRoomId()}&conn=0&seen=0`);
+        await c.until(() => c.got.some((m) => m.type === "ready"), "ready");
+        const on = c.got.filter((m) => m.type === "start").map((m) => m.stroke);
+        const read = c.wake !== wake;
+        wake = c.wake;
+        if (round === 0) strokes += on.length;
+        for (let i = 0; round < 3 && i < on.length; i += 10, await sleep(50)) c.send(erase(...on.slice(i, i + 10))); // under 30 a second
+        if (on.length === 0 && read) return c.ws.close(1000);
+        await leave(c);
+        if (round === 3) throw new Error(on.length > 0 ? `${on.length} strokes came back after 3 tries` : "never read from storage again");
+      }
+    };
+    const rooms = [...made];
+    await Promise.all(rooms.map((id) => empty(id).catch((e) => failures.push(`${id} (${oneLine(e.message)})`))));
+    assert(failures.length === 0, `${failures.length} of the ${rooms.length} rooms this run made could not be emptied; a saved board goes after 30 days: ${failures.join(", ")}`);
+    return `each of the ${rooms.length} rooms this run made shows an empty board to a new join (${strokes} strokes erased)`;
+  });
+}
+
 // Spec 005 FR-32 and FR-35 (plan D7, D8, Q1 (a)).
 async function versions(roomUrl, previous) {
   const earlier = "check-deployed-earlier"; // a version no deploy has (run ids are digits)
@@ -1179,6 +1358,7 @@ async function page(base, profile) {
     } catch (e) {
       throw new Error(`no record of a load before the upload in ${profile} (${e.code ?? e.message})`);
     }
+    made.add(new URL(before.url).pathname.slice(1)); // spec 006 FR-17
     assert(before.ok, `the live page could not be loaded before the upload (${before.reason}), so a reload across the deploy was not checked`);
     const r = await loadAdmitted(profile, before.url);
     return `the Chrome profile that loaded ${before.url} before the upload loaded it again and was admitted (Connected ${r.ms} ms after the navigation)`;
@@ -1188,7 +1368,11 @@ async function page(base, profile) {
 // Cache-Control that makes a browser revalidate before reusing a cached copy.
 const revalidates = (cc) => /\bno-(cache|store)\b/i.test(cc) || (/\bmax-age=0\b/i.test(cc) && /\bmust-revalidate\b/i.test(cc));
 
-const roomLink = (base) => `${base.replace(/\/$/, "")}/${newRoomId()}?measure`;
+const roomLink = (base) => {
+  const id = newRoomId();
+  made.add(id);
+  return `${base.replace(/\/$/, "")}/${id}?measure`;
+};
 const BEFORE_RECORD = "check-deployed-before.json";
 const PAGE_MS = 30_000;
 
@@ -1350,9 +1534,10 @@ function upgradeStatus(wsUrl) {
 const args = process.argv.slice(2);
 const usage = () => {
   console.error(
-    "usage: node tools/check-deployed.mjs <base URL> [--version <v>] [--previous <answer>] [--profile <dir>]\n" +
+    "usage: node tools/check-deployed.mjs <base URL> [--version <v>] [--previous <answer>] [--profile <dir>] [--board-before <file>]\n" +
       "       node tools/check-deployed.mjs --previous-of <base URL>\n" +
-      "       node tools/check-deployed.mjs --browser-before <profile dir> <base URL>",
+      "       node tools/check-deployed.mjs --browser-before <profile dir> <base URL>\n" +
+      "       node tools/check-deployed.mjs --draw-before <file> <base URL>",
   );
   process.exit(2);
 };
@@ -1378,8 +1563,18 @@ if (args[0] === "--browser-before") {
   }
   process.exit(0);
 }
+if (args[0] === "--draw-before") {
+  // Spec 006: always exits 0; the outcome is in the file.
+  if (args.length !== 3) usage();
+  try {
+    await drawBefore(args[1], args[2]);
+  } catch (e) {
+    console.log(`--draw-before: ${oneLine(e.message)}`);
+  }
+  process.exit(0);
+}
 const options = {};
-for (const name of ["version", "previous", "profile"]) {
+for (const name of ["version", "previous", "profile", "board-before"]) {
   const at = args.indexOf(`--${name}`);
   if (at < 0) continue;
   if (at + 1 >= args.length) usage();
