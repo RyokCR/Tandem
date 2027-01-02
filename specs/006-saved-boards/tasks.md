@@ -1,12 +1,12 @@
 # Tasks 006 — Saved boards
-From spec.md (approved 2026-12-30, amended per Q28 to Q36) and plan.md (approved 2026-12-30, user's words: "Approve the plan" / "Accepts late deletion; writes tasks.md, updates MEMORY.md and AGENTS.md; no code or commit"). Status: approved by the user 2026-12-30 ("approve the tasks and start task 1"), in progress
+From spec.md (approved 2026-12-30, amended per Q28 to Q36) and plan.md (approved 2026-12-30, user's words: "Approve the plan" / "Accepts late deletion; writes tasks.md, updates MEMORY.md and AGENTS.md; no code or commit"). Status: approved by the user 2026-12-30 ("approve the tasks and start task 1"), in progress: T1 to T13 done 2027-01-01; T14, steps 1 to 15 done 2027-01-02, step 16 (commit and push the documents) and the user's acceptance still to come
 Common check after every task: `flutter analyze`, `flutter test` and `npm test` must all pass, run from the repo root (on this Windows machine: `npm.cmd test`; set `$env:NODE_OPTIONS = "--network-family-autoselection-attempt-timeout=2000"` before any npm/npx command that uses the network, see `MEMORY.md`).
 
 **14 tasks.** The `sdd` skill asks for a split above ten; the user made an exception for this spec on 2026-12-30 ("One spec, 14 tasks"). There is no 15th: a task that turns out too big for one session stops where it is and goes back to the user. T10 is done in two sittings, by the user's decision of 2026-12-30.
 
 Work happens on the branch `spec/006-saved-boards`. Steps marked **[USER]** need the user (secret, commits, pushes, workflow runs, browser checks, dashboard readings). The implementer prepares everything else, then stops and asks. Never `git commit` or `git push`, and never start the "deploy" or "measure" workflow, without the user's explicit yes for that specific action; an earlier yes, an approved plan or approved tasks are not one. New files only those listed in plan.md (Needs approval, item 5); no new dependency.
 
-**Nothing is deployed before T14.** The live build, spec 005's `50577049748-1`, stays in place until T14's first deploy, which needs it for the check spec 005 left open. T1 to T13 use the local server only.
+**Nothing is deployed before T14.** The live build, spec 005's `50577049748-1`, stays in place until T14's first deploy, which needs it for the check spec 005 left open. T1 to T13 use the local server only. (T14's first deploy replaced it on 2027-01-01; the live build since 2027-01-02 is `53318572751-1`.)
 
 **The secret.** `MEASURE_SECRET`'s real value is created by the user and lives only in GitHub's repository secrets and Cloudflare's secret store (P11). It is never in a file of this repository, a log or a chat. Tests and local runs use a made-up value: in `vitest.config.ts` for the tests, and on the command line for a local server (`npx wrangler dev --var MEASURE_SECRET:<made up>`). Don't use a `.dev.vars` file: `.gitignore` doesn't cover it.
 
@@ -232,6 +232,84 @@ Every logic task: tests written first and shown red, then green; each new rule s
     | Chrome, Edge and Firefox | Step 13 |
     | Common checks locally and in CI | Steps 1 and 3 |
   - Done when: every row above has its evidence in the Done line (run links, versions, figures, what each browser showed, what was missed); every deployed check that ran passed in both deploys; `MEMORY.md` and `AGENTS.md` are updated; the common check passes; the user accepts.
+  - Results, 2027-01-01 and 2027-01-02 (steps 2 to 13 done and reported by the user; steps 14 and 15 by the implementer, 2027-01-02). Figures are from what the user pasted or told the coordinator; words in quotes are the user's. Dates are local; the first deploy and "measure" were on the evening of January 1, which is already January 2 in UTC. The run sheet, filled in, is `run-sheet.md`. Board links are left out on purpose.
+    - **Steps 2 and 3**: "steps 2 and 3 are done": `MEASURE_SECRET` is in GitHub, and CI is green on `d25a8ba`. Per the user; nobody else looked. The commit shown on each run's page was not recorded, but `d25a8ba` was pushed on 2027-01-01 at 20:00, before the first deploy, and the local push log shows no later push, so both deploys almost certainly ran on it.
+    - **First deploy** (steps 4 and 5): run https://github.com/RyokCR/Tandem/actions/runs/53231624200, attempt 1, without `full_rooms`. Version `53231624200-1`, previous deploy `50577049748-1` (Cloudflare's page showed its version `3bea18e9` live just before); wrangler version `2416a53f-75ab-4ed0-a913-b9f0e2a6dd1e`, deployment created 2027-01-02 01:49:09 UTC (20:49 on January 1). 47 PASS, 1 SKIP, 0 FAIL. The SKIP is the one expected: `006 FR-3: the previous deploy (50577049748-1) saves nothing: its welcome has no wake`. 30 rooms emptied (1520 strokes). **This is the first build with saved format 1.**
+    - **Browser A** (step 6, one try): with "Deploy" green, the tab went on showing `Connected`, its stroke and the controls. The updated message came later than the 2 minutes the run sheet gave; the times were not recorded. "stroke kept, controls gone, after reloading the board is empty", as expected. Whether pressing drew nothing was not reported. Probable reason for the delay, not confirmed: Cloudflare doesn't restart every running room at once, and a tab stays on the old version until its room restarts.
+    - **"measure"** (step 8), on `53231624200-1`, green. Its link is not recorded, by the user's choice: "forget about the link, i will give you the cloudflare data now". Network: round trip 13.0 ms; download 66.1, 198.6, 269.7 Mbit/s. All 14 results PASS:
+
+      | Result | Figures | Target | Spec 005's live run |
+      |---|---|---|---|
+      | 001 NFR-1 | p95 53.8 ms (402 matched; sent 601, shown 402) | p95 ≤ 250 ms | 68.9 |
+      | 001 NFR-2 | 747, 894, 818, 833, 672 ms; median 818 | median ≤ 10 s | 760 |
+      | 002 NFR-1 | p95 69.1 ms (300 points, sent 301) | p95 ≤ 250 ms | 93.5 |
+      | 002 NFR-2 | 1944, 2175, 2107, 2043, 2108 ms; median 2107 | median ≤ 10 s | 2421 |
+      | 002 NFR-4 | p95 70.0 ms | p95 ≤ 250 ms | 69.6 |
+      | 003 NFR-1 (005 NFR-5, Stroke eraser) | p95 72.5 ms | p95 ≤ 250 ms | 75.0 |
+      | 003 NFR-4 (005 NFR-5, Stroke eraser) | p95 13.8 ms | p95 ≤ 100 ms | 17.3 |
+      | 005 NFR-1 | p95 76.6 ms | p95 ≤ 250 ms | 86.1 |
+      | 005 NFR-2 | p95 22.9 ms | p95 ≤ 100 ms | 30.6 |
+      | 004 NFR-1 | 895, 844, 916, 956, 945 ms | each ≤ 15 s | 865 to 892 |
+      | 004 NFR-2 (Stroke eraser, 005 NFR-4) | 680, 691, 677, 668, 709 ms | each ≤ 3 s | 707 to 720 |
+      | 005 NFR-6 | 116, 112, 134, 125, 143 ms (reconnect, record only: 840, 856, 932, 836, 804) | each ≤ 3 s | 125 to 158 |
+      | **006 NFR-1 (a)**, after everyone left | 2180, 2070, 2181, 2177, 2164 ms; **median 2177** | median ≤ 10 s | new |
+      | 006 FR-17 | 21 rooms emptied (1391 strokes) | all | new |
+
+      Each join of 006 NFR-1 (a) had another `wake`, so each was read from storage. No unexpected losses in the 004 and 005 NFR-6 trials, and 0 real pointer events blocked in every measurement. The measurement rooms reported `measure` and one room life in all their welcomes (3; 2 for each of 5 loads; 19, then 22). These are single runs on GitHub's runners: they show no sign that saving slowed drawing together, and they don't show that it got faster.
+    - **Worst case saved and brought back** (step 8, record only): first tab 3299 ms, read from storage; 100 erase messages of up to 5 removals, largest 918 bytes; a raw join, read from storage again, got 3,046,405 bytes in 1,502 messages (500 strokes, 500 erase), `welcome` after 229 ms and `ready` after 418 ms.
+    - **A board survives everyone leaving** (step 9): A and B were Chrome and Firefox. A screenshot before closing shows blue, green, red in two pieces and black, no orange, both tabs `Connected` and no notice. On opening the link again after everyone had left: "it worked". The third browser and the times were not stated.
+    - **Second deploy** (steps 10 to 12): run https://github.com/RyokCR/Tandem/actions/runs/53318572751, attempt 1, with `full_rooms`. Version `53318572751-1`, **the live build**, previous deploy `53231624200-1`; wrangler version `c9903cad-bf64-4a1f-a881-7d7236adc6bf`, deployment created 2027-01-02 15:55:10 UTC (10:55). 48 PASS, 0 SKIP, 0 FAIL. `006 FR-3`: a room drawn on and partly erased on `53231624200-1` shows the same board on `53318572751-1`, 3 strokes, 2 with parts erased. `005 FR-35` PASS. 31 rooms emptied (1523 strokes). **006 NFR-1 (b)**, after a deploy: 2366, 2097, 2320, 2564, 2538 ms, **median 2366** (target ≤ 10 s), all read from storage: PASS; its 5 rooms emptied (2500 strokes).
+    - **Browsers A and B after it** (step 12), Chrome and Firefox: both showed the updated message, with the board kept and the controls gone ("point 2 happened as expected"); both asked to confirm before reloading; "both boards came back the same after reloading". **Nobody was drawing as the deploy landed**, so no person has tried a stroke in progress, or anything else unsent, across a real deploy: that part of FR-14 rests on the automated tests.
+    - **Why both browsers asked** (checked in the code; by design, nothing was lost): the run sheet said that a browser asks "when a stroke had not been sent", which is too narrow. While the updated message shows, it asks if the board still has, not erased completely, an own stroke the tab can't know was applied in full (`hasUnsent` in `lib/room_client.dart`, `unsentWhole` in `lib/stroke_outbox.dart`; spec 005 Definitions). The server answers only a stroke's start, never its points or its end, and a tab learns that they were applied only from the answer to a later start of its own, so the last stroke it drew normally counts. The saved board has that stroke all the same. Noted in `MEMORY.md`'s backlog as an observation.
+    - **Chrome, Edge and Firefox** (step 13, 2027-01-02): "step 13 passed in all three browsers". Their versions were not noted.
+    - **Cloudflare's figures** (steps 7, 8 and 11), read by the user: Durable Objects, namespace `Room` of Worker `tandem`, Metrics tab, "Last 24 hours". The page rounds; the storage operations were worked out from its percentages; ~ marks a value read off a chart. The times of readings 0, 2, 3 and 4 were not recorded. The user's own tabs are included.
+
+      | | 0, before the first deploy | 1, ~13 min after it | 2, after "measure" | 3, Jan 2, before the second deploy | 4, after it |
+      |---|---|---|---|---|---|
+      | Requests shown (connections) | 47 | 287 | 426 | 429 | 682 |
+      | Errors shown | 0 | 104 | 196 | 198 | 322 |
+      | of them, client disconnected / exceptions | 0 / 0 | 7 / 1 | 53 / 1 | 55 / 1 | 68 / 2 |
+      | Storage operations (rows read + written) | 0 | 6,931 | 17,814 | 17,866 | 37,466 |
+      | Rows written | 0 | ~3,280 | ~7k | ~7k | ~16k |
+      | Rows read | 0 | ~3,650 | ~11k | ~11k | ~22k |
+      | Incoming WebSocket messages | not read | not read | 112k | 113k | 248k |
+      | Billable duration, GB-s | 53.5 | 158.1 | 369.8 | 425.6 | 815.6 |
+      | Total storage | 3.35 MB | 3.37 MB | 3.37 MB | 3.69 MB (line ends ~3.95) | 4.63 MB (dashed end ~25) |
+
+      The "errors" are probably connections that ended, not failures: spec 005's build showed the same pattern on December 19 and 20 (about 196 errors in about 713 requests, 56 of them "Client disconnected", no exception), and closing two ordinary tabs on January 2 added two. Many, about 96 in the first deploy, are in no category the page lists: cause not established. The 2 exceptions are each in a chart bar before the deploy that followed, which fits a connection cut by that deploy: inferred, since no logs are stored.
+    - **Step 14, the figures against the plan. Nothing is over or at risk.** One run may use up to 25% of each daily limit: 25,000 rows written, 1,250,000 read, 25,000 requests, 3,250 GB-s.
+
+      | | First deploy (1 − 0) | "measure" (2 − 1) | Second deploy, full rooms included (4 − 3) |
+      |---|---|---|---|
+      | Rows written | ~3,280 (3.3%); plan about 3,300 | ~3,700 (3.7%); plan about 4,800, at most 10,000; counted locally 3,951 | ~9,000 (9%); plan about 8,350 |
+      | Rows read | ~3,650 (0.1%); plan under 5,000 | ~7,400 (0.1%); plan under 10,000; counted locally 5,531 | ~11,000 (0.2%); **plan under 8,600** |
+      | Written + read, exact | 6,931 | 10,883 | 19,600 |
+      | Requests (connections + messages ÷ 20) | Messages not read apart. With "measure", at most about 6,000 (6.0%); plan under 2,000 | About 5,500 (5.5%), worked out; plan about 13,000; counted locally 5,525 | About 7,000 (7.0%): 253 + 135k ÷ 20; plan under 9,000 |
+      | Time in memory | 104.6 GB-s (0.8%); plan under 455 | 211.7 (1.6%); plan about 325; counted locally 225 | 390.0 (3.0%); plan under 715 |
+
+      - Even if every storage operation had been a row written, the largest run would be at 19.6%. All three runs fell on the same UTC day, January 2, and together stayed under 25% of every limit too.
+      - The 5,500 requests of "measure" assume that the first deploy sent about as many messages as the second deploy's checks without the full rooms, about 5,000. The bound of about 6,000 needs no assumption.
+      - Rows read came out above the local count in "measure", and above the plan's estimate in the second deploy. Cause not looked for: it is 0.2% of the limit.
+      - NFR-1: (a) 2.2 s and (b) 2.4 s against 10 s. Worst case, first tab: 3.3 s against 10 s and the server's 15 s limit. The plan expected one reading more than the 3.6 s measured in spec 005, when the board was in memory.
+      - The plan's 1,422 rows for a full room saved again after a failure is still an estimate: no run makes saving fail.
+      - **Open: total storage.** At reading 4 the line ended at about 25 MB in an hour that was not finished, probably the five full boards before they were emptied (the plan expected about 18 MB meanwhile). The page had not moved on when the user last looked. To be read again; no conclusion.
+    - Completion criteria:
+
+      | Criterion | Evidence | State |
+      |---|---|---|
+      | Every FR and NFR checked | FR coverage, the Done lines, these results | Checked by the tasks; the FR-by-FR validation is still to come |
+      | Automated tests | T1 to T13; common check below | Met |
+      | Deployed checks | Both deploys: every line that ran PASS; across a deploy, the second | Met |
+      | NFR-1 (a) and (b), NFR-3 | "measure" and the second deploy, above | Met |
+      | NFR-2 | The plan's estimates; step 14, above | Met for the runs; the ordinary day is an estimate, as planned. Total storage to be read again |
+      | Browsers A, B and C | "it worked"; screenshot of A and B | Met, per the user; the third browser and the 2 minutes were not stated |
+      | First deploy and the check spec 005 left open | Browser A, above | Met, per the user; "pressing draws nothing" not reported (automated tests) |
+      | Second deploy | Run, `006 FR-3`, `005 FR-35`, A and B, above | Met, except what was unsent (FR-14): nobody had a stroke in progress; automated tests only |
+      | Worst case saved and brought back | 3299 ms, read from storage | Met |
+      | What can only be tested automatically | T3 to T11 | Met |
+      | Chrome, Edge and Firefox | "step 13 passed in all three browsers" | Met, per the user; versions not noted |
+      | Common checks locally and in CI | Below; CI green on `d25a8ba` per the user | Met; CI on the documents' commit comes with step 16 |
+  - Steps 1 to 15 done 2027-01-02: first deploy `53231624200-1` (47 PASS, 1 SKIP as expected) and second deploy `53318572751-1`, the live build (48 PASS, no SKIP); "measure" all 14 results PASS; NFR-1 (a) median 2177 ms and (b) 2366 ms, the worst case 3299 ms; no run near 25% of a daily limit; the checks by hand passed per the user, except a stroke in progress across a deploy, which nobody tried; `MEMORY.md`, `AGENTS.md`, `run-sheet.md` and this file updated. Common check, with no code changed: `flutter analyze` no issues, `flutter test` 645, `npm test` 1024, `tsc` clean. **The box stays empty, as it did between T10's two sittings:** step 16 and the user's acceptance, which "Done when" asks for, are still to come.
 
 ## FR coverage
 T14 checks every one of them again against the completion criteria; it is listed where it adds evidence of its own.
