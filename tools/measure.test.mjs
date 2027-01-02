@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   CUT_MS,
   ERASER_CONTROL,
@@ -7,16 +7,22 @@ import {
   RECONNECT_TRIALS,
   STROKE_ERASER_CONTROL,
   SYNCED_MAX_MS,
+  blockStrayEvents,
   formatBreakdown,
+  fullRoomsProblem,
   gridCenter,
   gridStrokeMessages,
   joinBreakdown,
   lineLengthOf,
   matchByStroke,
   matchLatencies,
+  measureCookie,
+  measurementRoomProblem,
   median,
   parseLine,
   percentile,
+  readFromStorage,
+  savedJoinsVerdict,
   serpentineStrokeMessages,
   strokeMessages,
   trialVerdict,
@@ -578,5 +584,165 @@ describe("worstCaseRemovals (005 FR-23, worst case)", () => {
     }
     expect(ms.flatMap((m) => JSON.parse(m).strokes)).toEqual(ids);
     expect(worstCaseRemovals([7, 3, 9]).map((m) => JSON.parse(m).strokes)).toEqual([[7, 3, 9]]);
+  });
+});
+
+describe("measureCookie (006 FR-18, D12)", () => {
+  it("is the cookie the server looks for, and null without a secret", () => {
+    expect(measureCookie("Made-up_1")).toBe("measure=Made-up_1");
+    expect(measureCookie(undefined)).toBeNull();
+    expect(measureCookie("")).toBeNull();
+  });
+  it("refuses a value a cookie can't carry as it is, without showing it", () => {
+    for (const bad of ["made up", "made;up", "made-up\n", "made\u00fcp", '"made-up"', "a".repeat(1025)]) {
+      let message = null;
+      try {
+        measureCookie(bad);
+      } catch (e) {
+        message = e.message;
+      }
+      expect(message, JSON.stringify(bad)).toMatch(/^MEASURE_SECRET /);
+      expect(message).not.toContain(bad.trim());
+    }
+  });
+});
+
+// Spec 006 G7: the tool's reaction to a room that is not a measurement room, or that ended during the measurement.
+describe("measurementRoomProblem (006 FR-18, G7)", () => {
+  const join = (life = 7, measure = true) => ({ type: "welcome", color: 0, life, measure });
+  it("is null while every join found the measurement room the first one started", () => {
+    expect(measurementRoomProblem([join()])).toBeNull();
+    expect(measurementRoomProblem([join(0), join(0), join(0)])).toBeNull();
+  });
+  it("names the join whose welcome lacks measure: the first one, or a later one", () => {
+    const { measure, ...ordinary } = join();
+    expect(measurementRoomProblem([ordinary])).toMatch(/join 1 .*not a measurement room/);
+    expect(measurementRoomProblem([join(), ordinary, join()])).toMatch(/join 2 .*not a measurement room/);
+    expect(measurementRoomProblem([join(7, false)])).toMatch(/join 1 .*not a measurement room/);
+  });
+  it("names the later join that shows another life, even when the last one shows the first life again", () => {
+    expect(measurementRoomProblem([join(), join(), join(8)])).toMatch(/join 3 .*another room life/);
+    expect(measurementRoomProblem([join(0), join(8), join(0)])).toMatch(/join 2 .*another room life/);
+  });
+  it("names the rejoin that found the room gone", () => {
+    expect(measurementRoomProblem([join(), null])).toMatch(/join 2 .*no welcome/);
+    expect(measurementRoomProblem([join(), null, join()])).toMatch(/join 2 .*no welcome/);
+  });
+  it("is a problem when nobody joined", () => {
+    expect(measurementRoomProblem([])).toMatch(/no join/);
+  });
+});
+
+describe("readFromStorage (006 NFR-1, the evidence for each join)", () => {
+  it("holds when the join's wake is not the one before the room emptied or the deploy", () => {
+    expect(readFromStorage(5, 6)).toBe(true);
+    expect(readFromStorage(6, 5)).toBe(true);
+  });
+  it("does not hold when the wake is the same: the board was still in memory", () => {
+    expect(readFromStorage(5, 5)).toBe(false);
+  });
+  it("does not hold when either wake is missing", () => {
+    expect(readFromStorage(undefined, 5)).toBe(false);
+    expect(readFromStorage(5, undefined)).toBe(false);
+    expect(readFromStorage(null, 5)).toBe(false);
+    expect(readFromStorage(undefined, undefined)).toBe(false);
+  });
+});
+
+describe("savedJoinsVerdict (006 NFR-1)", () => {
+  // Five joins, each after the one before: wakes 1, 2, 3...
+  const joins = (...ms) => ms.map((t, i) => ({ ms: t, before: i, wake: i + 1 }));
+  it("is the median of 5 joins, within 10 s, the limit included", () => {
+    expect(savedJoinsVerdict(joins(9000, 1000, 10_000, 20_000, 30_000))).toEqual({ counted: 5, median: 10_000, ok: true });
+    expect(savedJoinsVerdict(joins(9000, 1000, 10_001, 20_000, 30_000))).toEqual({ counted: 5, median: 10_001, ok: false });
+  });
+  it("leaves out a join without its evidence, and fails with fewer than 5 that count", () => {
+    const five = joins(1000, 2000, 3000, 4000, 5000);
+    five[0] = { ...five[0], wake: five[0].before };
+    expect(savedJoinsVerdict(five)).toEqual({ counted: 4, median: 3500, ok: false });
+    expect(savedJoinsVerdict(joins(1000, 2000, 3000, 4000))).toEqual({ counted: 4, median: 2500, ok: false });
+    expect(savedJoinsVerdict([])).toEqual({ counted: 0, median: Infinity, ok: false });
+  });
+  it("counts a join that read the board but never showed it as Infinity", () => {
+    expect(savedJoinsVerdict(joins(1000, Infinity, 2000, Infinity, 3000))).toEqual({ counted: 5, median: 3000, ok: true });
+    expect(savedJoinsVerdict(joins(1000, Infinity, 2000, Infinity, Infinity))).toEqual({ counted: 5, median: Infinity, ok: false });
+  });
+});
+
+// Spec 006 D13: what --full-before recorded, read after the upload; a skip is not asked about here.
+describe("fullRoomsProblem (006 NFR-1 (b); tasks, Open question 2 (a))", () => {
+  const rooms = [1, 2, 3, 4, 5].map((wake) => ({ id: `room-${wake}`, wake }));
+  it("is null for five full rooms drawn on another version", () => {
+    expect(fullRoomsProblem({ version: "100-1", rooms }, "200-1")).toBeNull();
+  });
+  it("gives the reason of a drawing that failed or did not finish, whatever else was recorded", () => {
+    expect(fullRoomsProblem({ version: "100-1", rooms, reason: "the drawing did not finish" }, "200-1")).toContain("the drawing did not finish");
+  });
+  it("is a problem when the version is the one running now: no deploy in between", () => {
+    expect(fullRoomsProblem({ version: "200-1", rooms }, "200-1")).toContain("no deploy in between");
+  });
+  it("is a problem with fewer than 5 rooms, or a record that says nothing", () => {
+    expect(fullRoomsProblem({ version: "100-1", rooms: rooms.slice(1) }, "200-1")).toContain("4 rooms");
+    expect(fullRoomsProblem({}, "200-1")).toBeTruthy();
+  });
+});
+
+// The real pointer's events in the tool's windows (002 plan D11, 2027-01-01).
+describe("blockStrayEvents (002 D11)", () => {
+  // The filter goes in first, then the app's listeners, as in a page; what the app gets.
+  const page = () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const target = new EventTarget();
+    blockStrayEvents("stray!", target);
+    const app = [];
+    for (const type of ["pointerdown", "pointermove", "pointerleave", "pointerup", "pointercancel"]) {
+      target.addEventListener(type, (e) => app.push(`${type.slice(7)} ${e.buttons}`), true);
+    }
+    const send = (...events) => {
+      app.length = 0;
+      for (const e of events) {
+        const [type, buttons] = e.split(" ");
+        target.dispatchEvent(Object.assign(new Event(`pointer${type}`), { buttons: Number(buttons) }));
+      }
+      return [...app];
+    };
+    return { send, target, blocked: () => log.mock.calls };
+  };
+  afterEach(() => vi.restoreAllMocks());
+
+  it("stops and counts a move or a leave without the primary button between the press and the release", () => {
+    const { send, blocked } = page();
+    expect(send("down 1", "move 0", "move 1", "leave 0", "move 2", "up 0")).toEqual(["down 1", "move 1", "up 0"]);
+    expect(blocked()).toEqual([["stray!"], ["stray!"], ["stray!"]]);
+  });
+  it("lets everything else through, uncounted: with the button held, and before the press and after the release", () => {
+    const { send, blocked } = page();
+    const all = ["move 0", "leave 0", "down 1", "move 1", "move 3", "leave 1", "up 0", "move 0", "leave 0"];
+    expect(send(...all)).toEqual(all);
+    expect(blocked()).toEqual([]);
+  });
+  it("works the same way in a second press", () => {
+    const { send, blocked } = page();
+    send("down 1", "move 0", "up 0");
+    expect(send("move 0", "down 1", "move 0", "move 1", "up 0", "move 0")).toEqual(["move 0", "down 1", "move 1", "up 0", "move 0"]);
+    expect(blocked().length).toBe(2);
+  });
+  it("does not stay on: a cancel ends the press, and after a release never seen the next one does", () => {
+    const { send, blocked } = page();
+    expect(send("down 1", "cancel 0", "move 0")).toEqual(["down 1", "cancel 0", "move 0"]);
+    expect(send("down 1", "down 1", "up 0", "move 0")).toEqual(["down 1", "down 1", "up 0", "move 0"]);
+    expect(blocked()).toEqual([]);
+  });
+  it("is only for the primary button: a press of another one stops nothing", () => {
+    const { send, blocked } = page();
+    expect(send("down 2", "move 0", "move 2")).toEqual(["down 2", "move 0", "move 2"]);
+    expect(blocked()).toEqual([]);
+  });
+  it("listens in the capture phase, so that it comes before the app's own elements", () => {
+    const target = new EventTarget();
+    const add = vi.spyOn(target, "addEventListener");
+    blockStrayEvents("stray!", target);
+    expect(add.mock.calls.length).toBeGreaterThan(0);
+    for (const [type, , capture] of add.mock.calls) expect(capture, type).toBe(true);
   });
 });

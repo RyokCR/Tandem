@@ -8,9 +8,17 @@
 # Spec 006 (plan Tools): just before the upload a board is drawn on the previous deploy, and the checks
 # look for it afterwards; that can't stop the upload either (tasks 006, Open question 2). The repository
 # secret MEASURE_SECRET goes to the Worker with the upload; without it the run stops before anything else.
+# With the input full_rooms it also measures spec 006 NFR-1 (b) (plan D13): five full rooms drawn before the upload, joined
+# first after it and then emptied. Drawing them can't stop the upload either.
 name: deploy
 
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      full_rooms:
+        description: Also measure spec 006 NFR-1 (b), five full rooms drawn before the upload (about 20 minutes more)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -97,6 +105,16 @@ jobs:
             exit 1
           fi
 
+      # Spec 006 NFR-1 (b), D13, only when the run asks for it. Never stops the upload, as the next step: what happened is in
+      # the file, and a failure, or no file, FAILs the 006 NFR-1 (b) line after the upload; a previous deploy that saves
+      # nothing skips it. The time limit is for a drawing that hangs.
+      - name: Draw five full rooms before the upload
+        id: full_rooms
+        if: ${{ inputs.full_rooms }}
+        continue-on-error: true
+        timeout-minutes: 30
+        run: node tools/measure.mjs --full-before "$RUNNER_TEMP/full-before.json" "$ADDR" || true
+
       # Spec 006 FR-3, FR-9: last before the upload, so that little can fail in between and leave the room
       # unemptied. Never stops the upload: what happened is in the file, and a failure, or no file, FAILs
       # the 006 FR-3 line of the checks; a previous deploy that saves nothing skips it.
@@ -156,4 +174,17 @@ jobs:
           status=$?
           set -e
           printf '### check-deployed\n```\n%s\n```\n' "$(cat check.log)" >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+      # Spec 006 NFR-1 (b), D13: the first join of each of those rooms since the deploy, in Chrome as measure.yml, then every
+      # one emptied (FR-17). After the checks, which wait for the rollout and join other rooms. Whenever the drawing step
+      # ran, also after a failed step or a cancelled run: otherwise the rooms would stay saved for 30 days.
+      - name: NFR-1 (b), the full rooms after the upload
+        if: ${{ always() && steps.full_rooms.outcome != 'skipped' }}
+        run: |
+          set +e
+          xvfb-run node tools/measure.mjs --full-after "$RUNNER_TEMP/full-before.json" "$ADDR" 2>&1 | tee full.log
+          status=$?
+          set -e
+          printf '### Spec 006 NFR-1 (b)\n```\n%s\n```\n' "$(cat full.log)" >> "$GITHUB_STEP_SUMMARY"
           exit "$status"

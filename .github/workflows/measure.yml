@@ -1,6 +1,9 @@
 # Manual NFR-1/NFR-2 measurement on the public address from a GitHub-hosted runner (spec 001 plan, D20).
 # Started only by hand from the Actions tab after a green "deploy" run: "measure" → Run workflow,
 # "Use workflow from" the same branch as that deploy (the spec's branch, spec/NNN-..., before it is merged).
+# Spec 006 (plan Tools): the repository secret MEASURE_SECRET, the same one the deploy gave the Worker, makes the rooms of
+# spec 001 NFR-1 and NFR-2 and spec 002 NFR-2 and NFR-4 measurement rooms, never saved; without it those FAIL. Every other
+# room is saved, and emptied at the end.
 name: measure
 
 on:
@@ -62,7 +65,10 @@ jobs:
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
+      # The tool reads the secret from its environment: it is in no command line and nothing prints it.
       - name: NFR-1 and NFR-2
+        env:
+          MEASURE_SECRET: ${{ secrets.MEASURE_SECRET }}
         run: |
           set +e
           xvfb-run node tools/measure.mjs "$ADDR" 2>&1 | tee measure.log

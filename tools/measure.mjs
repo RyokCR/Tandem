@@ -11,8 +11,20 @@
 // its answer to a join stating another. Spec 005 plan D14: NFR-1 and NFR-2 on a serpentine grid
 // pressed with the Eraser; spec 003's run (NFR-5) and spec 004's trials (NFR-4) with the Stroke
 // eraser; 5 more trials with the Eraser (NFR-6); the worst case of FR-23, recorded only.
+// Spec 006 (006 plan Tools): spec 001 NFR-1 and NFR-2 and spec 002 NFR-2 and NFR-4 run in measurement rooms, which are
+// never saved (FR-18): every join carries the secret of the environment's MEASURE_SECRET as a cookie, and a measurement
+// whose room is not one, or ended meanwhile, FAILs and counts for nothing. Every other run uses saved rooms. Spec 006
+// NFR-1 (a): a full saved room, joined 5 times after everyone left, then cut into the worst case, brought back and timed
+// (that one recorded only). At the end, whatever failed, every room the run made is emptied (FR-17).
 //   node tools/measure.mjs http://localhost:8787 [--runs 003,005] [--trials 2]   (local runs)
+//   node tools/measure.mjs --full-before <file> <base URL>
+//     NFR-1 (b), before a deploy's upload: draws 5 full rooms on the previous deploy and records them in <file>. Skipped
+//     when that build saves nothing (its welcome has no wake). A failure is recorded and reported after the upload
+//     (tasks 006, Open question 2). Always exits 0.
+//   node tools/measure.mjs --full-after <file> <base URL>
+//     NFR-1 (b), after it: times the first join of each, and empties them, whatever failed.
 import { randomBytes } from "node:crypto";
+import { readFile, writeFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 
 // `tandem:sent <t> <x> <y>`, `tandem:shown <t> <x> <y>`, `tandem:status <t> <name>`;
@@ -230,6 +242,67 @@ export function median(values) {
   return v.length % 2 ? v[m] : (v[m - 1] + v[m]) / 2;
 }
 
+/** The cookie that makes a new room a measurement room (006 FR-18, D12), or null without a [secret]. Throws for a value
+ *  that a cookie can't carry as it is, never showing it (P11). */
+export function measureCookie(secret) {
+  if (!secret) return null;
+  if (!/^[A-Za-z0-9_-]{1,1024}$/.test(secret)) throw new Error("MEASURE_SECRET can only have letters, digits, - and _, at most 1024");
+  return `measure=${secret}`;
+}
+
+/** Why a measurement in a measurement room fails, or null (006 FR-18, G7). [joins]: what each join of the run to that
+ *  room found, in order: its welcome, or null when it got none. */
+export function measurementRoomProblem(joins) {
+  if (joins.length === 0) return "no join of the run reached the room";
+  for (const [i, j] of joins.entries()) {
+    if (j === null) return `join ${i + 1} of the run got no welcome: the room is gone`;
+    if (j.measure !== true) return `join ${i + 1} of the run got a welcome without measure: it is not a measurement room`;
+    if (j.life !== joins[0].life) return `join ${i + 1} of the run found another room life: the room had ended`;
+  }
+  return null;
+}
+
+/** 006 NFR-1: whether a join's board was read from storage. Its welcome's [wake] is another than the one [before]
+ *  everyone left, or before the deploy: the server makes a new one only when it reads what is kept. */
+export function readFromStorage(before, wake) {
+  return Number.isFinite(before) && Number.isFinite(wake) && wake !== before;
+}
+
+/** 006 NFR-1: the median of 5 joins that count, those with evidence (`readFromStorage`). [joins]: { ms, before, wake };
+ *  ms is Infinity when the board was never shown. */
+export function savedJoinsVerdict(joins) {
+  const ms = joins.filter((j) => readFromStorage(j.before, j.wake)).map((j) => j.ms);
+  const m = ms.length === 0 ? Infinity : median(ms);
+  return { counted: ms.length, median: m, ok: ms.length === JOINS && m <= JOIN_MAX_MS };
+}
+
+/** 006 NFR-1 (b): why the rooms that --full-before recorded can't be measured on [version], or null. */
+export function fullRoomsProblem(before, version) {
+  if (before.reason) return `the full rooms were not drawn before the upload (${before.reason})`;
+  if (before.version === version) return `they were drawn on ${version}, the version running now: no deploy in between`;
+  const rooms = before.rooms?.length ?? 0;
+  return rooms === JOINS ? null : `${rooms} rooms were drawn before the upload, not ${JOINS}`;
+}
+
+/** Runs in every page before the app (002 D11, 2027-01-01). Chrome also gives a window the computer's real pointer, with no
+ *  button held: between the tool's press and its release the app would take such a move, or the pointer leaving the
+ *  window, as the release, and end the stroke there. Those don't reach the app; each logs [blocked]. Anything else passes,
+ *  a real click in the window included. A new press or a reload starts again, if a release was never seen. */
+export function blockStrayEvents(blocked, target = window) {
+  let held = false;
+  const on = (type, listener) => target.addEventListener(type, listener, true);
+  on("pointerdown", (e) => (held = (e.buttons & 1) === 1));
+  for (const type of ["pointerup", "pointercancel"]) on(type, () => (held = false));
+  for (const type of ["pointermove", "pointerleave"]) {
+    on(type, (e) => {
+      if (!held || e.buttons & 1) return;
+      e.stopImmediatePropagation();
+      console.log(blocked);
+    });
+  }
+}
+const BLOCKED = "measure:blocked"; // counted here, not in the page, so a reload doesn't lose it
+
 const MOVES = 600; // ~2 updates per 50 ms throttle slot, so about 300 shown
 const MOVE_GAP_MS = 30;
 const LOADS = 5;
@@ -239,11 +312,150 @@ export const JOIN_MAX_MS = 10_000; // 002 NFR-2: median join target (5 s until Q
 const STROKE_POINTS = 500;
 const SEEDERS = 8;
 const SEED_GAP_MS = 1000 / 16; // per seeder, under FR-27's 30 a second (002 D10)
-const JOINS = 5;
+const JOINS = 5; // 002 NFR-2, 006 NFR-1
+const LEFT_MS = 3000; // after the last one's close: the room has seen it (001 FR-14: within 2 s), so the next join reads storage
 
 // Spec 005 D11: the version raw joins state (main learns it before the first run).
 let VERSION = null;
 const withV = (wsUrl, v = VERSION) => `${wsUrl}${wsUrl.includes("?") ? "&" : "?"}v=${v}`;
+
+// Spec 006: every room the run makes, with what each of its joins found (G7). measure: it is to be a measurement room, so
+// every join to it carries the secret; any other is a saved one.
+const rooms = [];
+const sockets = new Set(); // the raw ones still open
+let COOKIE = null; // the secret's, or null without one
+function newRoom(base, measure = false, id = roomId()) {
+  const ws = new URL(`/ws/${id}`, base);
+  ws.protocol = ws.protocol === "https:" ? "wss:" : "ws:";
+  const room = { id, page: `${base.replace(/\/$/, "")}/${id}?measure`, ws: ws.href, measure, joins: [] };
+  rooms.push(room);
+  return room;
+}
+
+// A join over Node's WebSocket (no browser), which answers its pings. Keyed (spec 004), its welcome has the room life and
+// the wake; the seeders of saved rooms are keyless, so a filled stroke writes one row (006 plan, Estimates).
+// onMessage gets each message but the pings, as sent. Waits for the welcome.
+async function rawJoin(room, { keyed = true, onMessage = () => {} } = {}) {
+  const ws = new WebSocket(
+    withV(keyed ? `${room.ws}?tab=${roomId()}&conn=0&seen=0` : room.ws),
+    room.measure && COOKIE !== null ? { headers: { Cookie: COOKIE } } : undefined,
+  );
+  const t0 = performance.now();
+  const c = { ws, welcome: null, closed: false, since: () => performance.now() - t0 };
+  sockets.add(ws);
+  let last = "nothing";
+  ws.onmessage = (e) => {
+    const data = String(e.data);
+    if (data.startsWith('{"type":"ping"')) return ws.send('{"type":"pong"}');
+    last = data.slice(0, 200);
+    if (data.startsWith('{"type":"welcome"')) room.joins.push((c.welcome = JSON.parse(data)));
+    onMessage(data, c);
+  };
+  ws.onclose = () => {
+    c.closed = true;
+    sockets.delete(ws);
+  };
+  for (const end = Date.now() + 10_000; c.welcome === null; await sleep(10)) {
+    if (!c.closed && Date.now() < end) continue;
+    ws.close();
+    room.joins.push(null);
+    throw new Error(`no welcome on ${room.ws} (${c.closed ? "closed" : "10 s"}; received ${last})`);
+  }
+  return c;
+}
+
+// A keyed raw join that has received the whole board, from welcome to ready, and is still in the room: how much came and
+// when, in ms from the request.
+async function rawBoard(room) {
+  const b = { starts: [], msgs: 0, erases: 0, messages: 0, bytes: 0, welcomed: null, last: null, gap: 0, ready: null };
+  const c = await rawJoin(room, {
+    onMessage: (data, c) => {
+      if (b.ready !== null) return;
+      const t = c.since();
+      b.messages++;
+      b.bytes += Buffer.byteLength(data);
+      if (data.startsWith('{"type":"start"') || data.startsWith('{"type":"end"')) {
+        if (b.msgs++) b.gap = Math.max(b.gap, t - b.last);
+        b.last = t;
+        if (data.startsWith('{"type":"start"')) b.starts.push(data);
+      } else if (data.startsWith('{"type":"erase"')) b.erases++;
+      else if (data.startsWith('{"type":"welcome"')) b.welcomed = t;
+      else if (data.startsWith('{"type":"ready"')) b.ready = t;
+    },
+  });
+  for (const end = Date.now() + 60_000; b.ready === null; await sleep(10)) {
+    if (!c.closed && Date.now() < end) continue;
+    c.ws.close(1000);
+    throw new Error(`${c.closed ? "closed" : "timeout"} after ${b.messages} messages of the board of ${room.ws}`);
+  }
+  return Object.assign(c, b, { ids: b.starts.map((m) => JSON.parse(m).stroke) });
+}
+
+// 006 FR-18: throws unless [room], if it is to be a measurement room, is one and has not ended; nothing measured in it
+// counts otherwise. again: first joins it once more, since a room that ended shows only to a later join. Gives the
+// evidence, for the results.
+async function checkRoom(room, again = false) {
+  if (!room.measure) return;
+  if (again) await rawJoin(room).then((c) => c.ws.close(1000), () => {}); // no welcome is in room.joins too
+  const problem = measurementRoomProblem(room.joins);
+  if (problem === null) return `measurement room: measure and the same room life in all ${room.joins.length} welcomes of the run`;
+  const ordinary = room.joins.some((j) => j !== null && j.measure !== true);
+  const why = COOKIE === null ? "MEASURE_SECRET is not in the environment" : "the server has another MEASURE_SECRET or none, or someone else was there first";
+  throw new Error(`${room.page}: ${problem}${ordinary ? ` (${why})` : ""}. None of its results count`);
+}
+
+// One measurement: what stops it is its FAIL, and the next ones still run.
+async function attempt(browser, label, run) {
+  try {
+    await run();
+  } catch (e) {
+    report(label, e.message);
+  } finally {
+    closeRaw();
+    for (const context of browser.contexts()) await quiet(context.close());
+  }
+}
+const closeRaw = () => sockets.forEach((ws) => ws.close(1000));
+function report(label, why) {
+  console.log(`FAIL ${label}: ${String(why).split("\n")[0]}`);
+  process.exitCode = 1;
+}
+
+// Spec 006 FR-17: erases everything in every room the run made, and checks that each shows an empty board once read from
+// storage again (as check-deployed.mjs). After everything else, whatever failed.
+async function emptyRooms() {
+  if (rooms.length === 0) return;
+  closeRaw();
+  await sleep(LEFT_MS);
+  let strokes = 0;
+  const failures = [];
+  const empty = async (room) => {
+    let wake = null; // the last reading's: a board still in memory does not tell what is saved
+    let found = null;
+    for (let round = 0; ; round++) {
+      const c = await rawBoard(room).catch((e) => e);
+      if (c instanceof Error) {
+        if (round === 3) throw c;
+        await sleep(LEFT_MS); // one failed join doesn't leave a board behind
+        continue;
+      }
+      const read = c.welcome.wake !== wake;
+      wake = c.welcome.wake;
+      found ??= c.ids.length;
+      for (let i = 0; round < 3 && !c.closed && i < c.ids.length; i += 10, await sleep(SEED_GAP_MS)) {
+        const some = c.ids.slice(i, i + 10); // 10 a message, under 30 messages a second
+        c.ws.send(JSON.stringify({ type: "erase", strokes: some, parts: some.map(() => "") }));
+      }
+      c.ws.close(1000);
+      if (c.welcome.measure === true || (c.ids.length === 0 && read)) return (strokes += found); // a measurement room is never saved
+      if (round === 3) throw new Error(c.ids.length > 0 ? `${c.ids.length} strokes came back after 3 tries` : "never read from storage again");
+      await sleep(LEFT_MS);
+    }
+  };
+  await Promise.all(rooms.map((room) => empty(room).catch((e) => failures.push(`${room.id} (${e.message})`))));
+  if (failures.length > 0) return report("006 FR-17", `${failures.length} of the ${rooms.length} rooms this run made could not be emptied; a saved board goes after 30 days: ${failures.join(", ")}`);
+  console.log(`PASS 006 FR-17: each of the ${rooms.length} rooms this run made shows an empty board to a new join (${strokes} strokes erased)`);
+}
 
 // The server's version, from its answer to a join in a fresh room stating a version no deploy
 // has (run ids are digits): outdated names it (a welcome would too).
@@ -264,33 +476,48 @@ async function learnVersion(base) {
   }
 }
 
-// The runs, in order; `--runs` picks some of them (local runs, 005 T9).
-export const RUNS = ["001", "002", "003", "005", "004", "005-trials", "worst"];
+// The runs, in order; `--runs` picks some of them (local runs, 005 T9). 006: NFR-1 (a) and the worst case, in one room.
+export const RUNS = ["001", "002", "003", "005", "004", "005-trials", "006"];
 
 async function main(base, { runs = RUNS, trials = RECONNECT_TRIALS } = {}) {
+  COOKIE = measureCookie(process.env.MEASURE_SECRET);
   VERSION = await learnVersion(base);
   console.log(`version ${VERSION} (learned from the server)`);
+  try {
+    await withBrowser(async (browser) => {
+      const run = (label, measure) => attempt(browser, label, measure);
+      if (runs.includes("001")) {
+        await run("001 NFR-1", async () => {
+          const room = newRoom(base, true);
+          const { close, a, b } = await pair(browser, room);
+          await checkRoom(room);
+          await cursorLatency("001 NFR-1", room, a, b);
+          await close();
+        });
+        await run("001 NFR-2", () => loads(browser, base));
+      }
+      if (runs.includes("002")) {
+        await run("002 NFR-1", () => strokeLatency(browser, base));
+        await run("002 NFR-2, NFR-4", () => fullRoom(browser, base));
+      }
+      if (runs.includes("003")) await run("003", () => eraseRun(browser, base, STROKE_ERASE_RUN));
+      if (runs.includes("005")) await run("005", () => eraseRun(browser, base, CUT_RUN));
+      if (runs.includes("004")) await run("004", () => reconnectRun(browser, base, "stroke", trials));
+      if (runs.includes("005-trials")) await run("005 NFR-6", () => reconnectRun(browser, base, "eraser", trials));
+      if (runs.includes("006")) await run("006 NFR-1 (a)", () => savedRoom(browser, base));
+    });
+  } finally {
+    await emptyRooms(); // 006 FR-17
+  }
+}
+
+// Runs [measure] in the installed desktop Chrome; fails if it isn't installed (never downloads one).
+async function withBrowser(measure) {
   const { chromium } = await import("playwright-core");
-  // The installed desktop Chrome; fails if it isn't installed (never downloads one).
   const args = process.env.MEASURE_CHROME_ARGS?.split(" ").filter(Boolean) ?? [];
   const browser = await chromium.launch({ channel: "chrome", headless: false, args });
   try {
-    if (runs.includes("001")) {
-      const url = roomLink(base);
-      const { close, a, b } = await pair(browser, url);
-      await cursorLatency("001 NFR-1", url, a, b);
-      await close();
-      await loads(browser, base);
-    }
-    if (runs.includes("002")) {
-      await strokeLatency(browser, base);
-      await fullRoom(browser, base);
-    }
-    if (runs.includes("003")) await eraseRun(browser, base, STROKE_ERASE_RUN);
-    if (runs.includes("005")) await eraseRun(browser, base, CUT_RUN);
-    if (runs.includes("004")) await reconnectRun(browser, base, "stroke", trials);
-    if (runs.includes("005-trials")) await reconnectRun(browser, base, "eraser", trials);
-    if (runs.includes("worst")) await worstCase(browser, base);
+    await measure(browser);
   } finally {
     await browser.close();
   }
@@ -306,18 +533,37 @@ function webglRenderer() {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const roomId = () => randomBytes(16).toString("base64url");
-const roomLink = (base, id = roomId()) => `${base.replace(/\/$/, "")}/${id}?measure`;
 
-async function open(context, url) {
+// A tab of [room] in [context]: with the secret's cookie in a measurement room, and what its joins found in room.joins.
+async function open(context, room) {
+  if (room.measure && COOKIE !== null) {
+    const [name, value] = COOKIE.split("=");
+    await context.addCookies([{ name, value, url: new URL(room.page).origin }]);
+  }
   const page = await context.newPage();
+  await page.addInitScript(blockStrayEvents, BLOCKED);
   const lines = [];
+  const welcomes = []; // this tab's; more than one after a loss
+  const tab = { page, lines, welcomes, blocked: 0 };
+  page.on("websocket", (ws) =>
+    ws.on("framereceived", ({ payload }) => {
+      if (!String(payload).startsWith('{"type":"welcome"')) return;
+      const welcome = JSON.parse(String(payload));
+      welcomes.push(welcome);
+      room.joins.push(welcome);
+    }),
+  );
   page.on("console", (m) => {
+    if (m.text() === BLOCKED) tab.blocked++;
     const l = parseLine(m.text());
     if (l) lines.push(l);
   });
-  await page.goto(url);
-  return { page, lines };
+  await page.goto(room.page);
+  return tab;
 }
+
+// How much the real pointer interfered while the tool drew or erased in [tabs]; only for information, never a verdict.
+const printBlocked = (tabs) => console.log(`  real pointer events blocked while the button was held: ${tabs.reduce((n, t) => n + t.blocked, 0)}`);
 
 async function waitFor(lines, pred, timeoutMs) {
   for (const end = Date.now() + timeoutMs; ; await sleep(50)) {
@@ -337,13 +583,24 @@ async function connected(tab) {
 const full = (lines, timeoutMs) =>
   waitFor(lines, (l) => l.kind === "board" && l.strokes === STROKES && l.points === STROKES * STROKE_POINTS, timeoutMs);
 
+// Spec 006: the welcome of a Connected tab's first join, which may reach this tool a little after its line; null in the
+// room's joins if it never does.
+async function welcomed(tab, room) {
+  const welcome = await waitFor(tab.welcomes, () => true, 2000);
+  if (!welcome) room.joins.push(null);
+  return welcome;
+}
+
 // Two Connected tabs on one link, each in its own context (window): with both in one
 // window, bringing the sender to the front starves the receiver's frames (T9 probe).
-async function pair(browser, url) {
+async function pair(browser, room) {
   const contexts = [await browser.newContext(), await browser.newContext()];
-  const a = await open(contexts[0], url);
-  const b = await open(contexts[1], url);
-  for (const tab of [a, b]) await connected(tab);
+  const a = await open(contexts[0], room);
+  const b = await open(contexts[1], room);
+  for (const tab of [a, b]) {
+    await connected(tab);
+    await welcomed(tab, room);
+  }
   return { close: () => Promise.all(contexts.map((c) => c.close())), a, b };
 }
 
@@ -361,7 +618,7 @@ function latencyResult(label, url, what, sent, shown, movesMs) {
 // Spec 001 NFR-1 (and 002 NFR-4 in the full room): the sender's mouse moved
 // along a line of distinct positions. The sender in front avoids the slow
 // `mouse.move` seen in spec 001 T9 (002 D11).
-async function cursorLatency(label, url, a, b) {
+async function cursorLatency(label, room, a, b) {
   await a.page.bringToFront();
   const t0 = performance.now();
   for (let i = 0; i < MOVES; i++) {
@@ -370,8 +627,10 @@ async function cursorLatency(label, url, a, b) {
   }
   const movesMs = performance.now() - t0;
   await a.page.waitForTimeout(1000); // trailing update and its display
+  const evidence = await checkRoom(room, true);
   const of = (tab, kind) => tab.lines.filter((l) => l.kind === kind);
-  latencyResult(label, url, "updates", of(a, "sent"), of(b, "shown"), movesMs);
+  latencyResult(label, room.page, "updates", of(a, "sent"), of(b, "shown"), movesMs);
+  console.log(`  ${evidence}`);
 }
 
 // Spec 001 NFR-2: each load in a new browser context (empty cache), timed from the
@@ -381,12 +640,18 @@ async function loads(browser, base) {
   console.log(`001 NFR-2 ${base}`);
   for (let i = 0; i < LOADS; i++) {
     const context = await browser.newContext();
-    const tab = await open(context, roomLink(base));
+    const room = newRoom(base, true);
+    const tab = await open(context, room);
     const s = await status(tab.lines, 30_000);
+    let evidence;
+    if (s?.status === "connected") {
+      await welcomed(tab, room);
+      evidence = await checkRoom(room, true);
+    }
     const origin = await tab.page.evaluate(() => performance.timeOrigin);
     const ms = s?.status === "connected" ? s.t - origin : Infinity;
     times.push(ms);
-    console.log(`  load ${i + 1}: ${s?.status === "connected" ? `${ms.toFixed(0)} ms` : `not Connected (${s?.status ?? "timeout"})`}`);
+    console.log(`  load ${i + 1}: ${s?.status === "connected" ? `${ms.toFixed(0)} ms; ${evidence}` : `not Connected (${s?.status ?? "timeout"})`}`);
     await context.close();
   }
   const m = median(times);
@@ -397,8 +662,8 @@ async function loads(browser, base) {
 // Spec 002 NFR-1: two tabs in a new room; one stroke drawn in the front tab,
 // each recorded point matched by position to its display in the other (002 D11).
 async function strokeLatency(browser, base) {
-  const url = roomLink(base);
-  const { close, a, b } = await pair(browser, url);
+  const room = newRoom(base);
+  const { close, a, b } = await pair(browser, room);
   await a.page.bringToFront();
   const t0 = performance.now();
   await a.page.mouse.move(50, 300);
@@ -411,42 +676,34 @@ async function strokeLatency(browser, base) {
   const movesMs = performance.now() - t0;
   await a.page.waitForTimeout(1000); // trailing sends and their display
   const of = (tab, kind) => tab.lines.filter((l) => l.kind === kind);
-  latencyResult("002 NFR-1", url, "points", of(a, "point"), of(b, "point-shown"), movesMs);
+  latencyResult("002 NFR-1", room.page, "points", of(a, "point"), of(b, "point-shown"), movesMs);
+  printBlocked([a, b]);
   await close();
 }
 
-// A raw participant (Node's WebSocket, as check-deployed.mjs) that answers pings
-// and counts the answers to its own starts.
-async function seeder(wsUrl) {
-  const ws = new WebSocket(withV(wsUrl));
-  const s = { ws, accepted: 0, refused: 0, closed: false, welcome: false, sent: 0, ids: [] };
-  ws.onmessage = (e) => {
-    const m = JSON.parse(e.data);
-    if (m.type === "ping") ws.send('{"type":"pong"}');
-    else if (m.type === "welcome") s.welcome = true;
-    else if (m.type === "accepted") {
-      s.accepted++;
-      s.ids.push(m.stroke);
-    }
-    else if (m.type === "refused") s.refused++;
-  };
-  ws.onclose = () => (s.closed = true);
-  for (const end = Date.now() + 10_000; !s.welcome; await sleep(10)) {
-    if (s.closed || Date.now() > end) throw new Error(`002 seeding: no welcome on ${wsUrl}`);
-  }
-  return s;
+// A raw participant that counts the answers to its own starts. Keyless in a saved room (a row less for each stroke), keyed
+// in a measurement room, where nothing is written and its welcome's room life is checked (006 FR-18).
+async function seeder(room) {
+  const s = await rawJoin(room, {
+    keyed: room.measure,
+    onMessage: (data) => {
+      if (data.startsWith('{"type":"accepted"')) {
+        s.accepted++;
+        s.ids.push(JSON.parse(data).stroke);
+      } else if (data.startsWith('{"type":"refused"')) s.refused++;
+    },
+  });
+  return Object.assign(s, { accepted: 0, refused: 0, sent: 0, ids: [] });
 }
 
 // Fills a new room with STROKES strokes over SEEDERS sockets, each stroke's
 // messages from [generator] (002's `strokeMessages` or 003's `gridStrokeMessages`),
 // each socket sending at most one message every SEED_GAP_MS (never bunched: the
-// gap follows each send). [label] is 002 or 003 in the log line.
-async function seed(base, id, label, generator) {
-  const ws = new URL(base);
-  ws.protocol = ws.protocol === "https:" ? "wss:" : "ws:";
-  const wsUrl = new URL(`/ws/${id}`, ws).href;
+// gap follows each send). [label] starts the log line.
+async function seed(room, label, generator) {
   const seeders = [];
-  for (let k = 0; k < SEEDERS; k++) seeders.push(await seeder(wsUrl));
+  for (let k = 0; k < SEEDERS; k++) seeders.push(await seeder(room));
+  await checkRoom(room); // before anything is drawn
   const t0 = performance.now();
   await Promise.all(
     seeders.map(async (s, k) => {
@@ -465,90 +722,163 @@ async function seed(base, id, label, generator) {
     const bad = seeders.findIndex((s) => s.closed || s.refused);
     if (bad >= 0) {
       const s = seeders[bad];
-      throw new Error(`002 seeding: seeder ${bad} ${s.closed ? "was closed by the server (FR-27?)" : "got refused"} after ${s.sent} messages`);
+      throw new Error(`${label} seeding: seeder ${bad} ${s.closed ? "was closed by the server (FR-27?)" : "got refused"} after ${s.sent} messages`);
     }
     if (seeders.every((s) => s.accepted === s.strokes)) break;
-    if (Date.now() > end) throw new Error(`002 seeding: accepted ${seeders.map((s) => `${s.accepted}/${s.strokes}`).join(" ")}`);
+    if (Date.now() > end) throw new Error(`${label} seeding: accepted ${seeders.map((s) => `${s.accepted}/${s.strokes}`).join(" ")}`);
   }
   const messages = seeders.reduce((n, s) => n + s.sent, 0);
-  console.log(`${label} seeding ${wsUrl}: ${STROKES} strokes of ${STROKE_POINTS} points, ${messages} messages over ${SEEDERS} sockets in ${((performance.now() - t0) / 1000).toFixed(1)} s`);
+  console.log(`${label} seeding ${room.ws}: ${STROKES} strokes of ${STROKE_POINTS} points, ${messages} messages over ${SEEDERS} sockets in ${((performance.now() - t0) / 1000).toFixed(1)} s`);
   return seeders;
 }
 
-// NFR-2 diagnosis: the same join over Node's WebSocket (no browser, nothing drawn), so
-// the server and network alone: ms from open to welcome and to the last board message
-// (a `start` and an `end` per stroke), and the longest gap between two board messages.
-async function rawJoin(wsUrl) {
-  const t0 = performance.now();
-  const ws = new WebSocket(withV(wsUrl));
-  let open = null, welcome = null, last = null, msgs = 0, gap = 0;
-  const done = new Promise((resolve, reject) => {
-    ws.onopen = () => (open = performance.now() - t0);
-    ws.onmessage = (e) => {
-      const t = performance.now() - t0;
-      if (e.data.startsWith('{"type":"ping"')) ws.send('{"type":"pong"}');
-      else if (e.data.startsWith('{"type":"welcome"')) welcome = t;
-      else if (e.data.startsWith('{"type":"start"') || e.data.startsWith('{"type":"end"')) {
-        if (msgs++) gap = Math.max(gap, t - last);
-        last = t;
-        if (msgs === 2 * STROKES) resolve();
-      }
-    };
-    ws.onclose = () => reject(new Error(`closed after ${msgs} board messages`));
-  });
-  try {
-    await Promise.race([done, sleep(30_000).then(() => Promise.reject(new Error(`timeout after ${msgs} board messages`)))]);
-    return `open ${open.toFixed(0)}, welcome ${welcome.toFixed(0)}, last board msg ${last.toFixed(0)} ms (${msgs}), longest gap ${gap.toFixed(0)} ms`;
-  } catch (e) {
-    return `failed: ${e.message}`;
-  } finally {
-    ws.onclose = null;
-    ws.close(1000);
-  }
+// One join as spec 002 NFR-2 times it, and spec 006 NFR-1: a new context (empty cache), from its Connected frame to the
+// frame showing every point, Infinity when that never came. Also the tab's welcome.
+async function timedJoin(browser, room, n) {
+  const context = await browser.newContext();
+  const tab = await open(context, room);
+  const s = await status(tab.lines, 30_000);
+  const f = s?.status === "connected" ? await full(tab.lines, 30_000) : null;
+  const ms = f ? f.t - s.t : Infinity;
+  const last = tab.lines.findLast((l) => l.kind === "board");
+  console.log(`  join ${n}: ${f ? `${ms.toFixed(0)} ms` : `not shown (${s?.status ?? "timeout"}; last board line ${last ? `${last.strokes} strokes, ${last.points} points` : "none"})`}`);
+  if (f) await printBreakdown(tab, f);
+  if (n === 1) console.log(`    renderer: ${await tab.page.evaluate(webglRenderer)}`);
+  const welcome = s?.status === "connected" ? await welcomed(tab, room) : undefined;
+  await context.close();
+  return { ms, welcome };
 }
 
-// Spec 002 NFR-2 and NFR-4 in one seeded room (002 D10).
-async function fullRoom(browser, base) {
-  const id = roomId();
-  const url = roomLink(base, id);
-  const seeders = await seed(base, id, "002", (i) => strokeMessages(i, STROKE_POINTS));
-  try {
-    for (const s of seeders.slice(1)) s.ws.close(1000); // one stays, so the room exists
-    // NFR-2: a tab joining the full room, from its Connected frame to the frame showing every point.
-    const times = [];
-    console.log(`002 NFR-2 ${url}`);
-    const wsUrl = new URL(`/ws/${id}`, url.replace(/^http/, "ws")).href;
-    for (let i = 0; i < JOINS; i++) {
-      console.log(`  raw ${i + 1} (Node, no browser): ${await rawJoin(wsUrl)}`);
-      const context = await browser.newContext();
-      const tab = await open(context, url);
-      const s = await status(tab.lines, 30_000);
-      const f = s?.status === "connected" ? await full(tab.lines, 30_000) : null;
-      const ms = f ? f.t - s.t : Infinity;
-      times.push(ms);
-      const last = tab.lines.findLast((l) => l.kind === "board");
-      console.log(`  join ${i + 1}: ${f ? `${ms.toFixed(0)} ms` : `not shown (${s?.status ?? "timeout"}; last board line ${last ? `${last.strokes} strokes, ${last.points} points` : "none"})`}`);
-      if (f) {
-        await waitFor(tab.lines, (l) => l.kind === "join" && l.t >= f.t, 2000);
-        const origin = await tab.page.evaluate(() => performance.timeOrigin);
-        console.log(`    ${formatBreakdown(joinBreakdown(tab.lines, origin, f))}`);
-      }
-      if (i === 0) console.log(`    renderer: ${await tab.page.evaluate(webglRenderer)}`);
-      await context.close();
-    }
-    const m = median(times);
-    console.log(`  median ${m.toFixed(0)} ms: ${m <= JOIN_MAX_MS ? "PASS" : "FAIL"} (target: <= ${JOIN_MAX_MS} ms)`);
-    if (m > JOIN_MAX_MS) process.exitCode = 1;
+async function printBreakdown(tab, f) {
+  await waitFor(tab.lines, (l) => l.kind === "join" && l.t >= f.t, 2000);
+  const origin = await tab.page.evaluate(() => performance.timeOrigin);
+  console.log(`    ${formatBreakdown(joinBreakdown(tab.lines, origin, f))}`);
+}
 
-    // NFR-4: spec 001 NFR-1 with the full board, only the two measuring tabs in the room.
-    const { close, a, b } = await pair(browser, url);
-    for (const tab of [a, b]) if (!(await full(tab.lines, 30_000))) throw new Error("002 NFR-4: a tab never showed the full board");
-    seeders[0].ws.close(1000);
-    await sleep(1500); // the seeder's removal reaches both tabs
-    await cursorLatency("002 NFR-4", url, a, b);
-    await close();
+// Spec 002 NFR-2 and NFR-4 in one seeded room (002 D10), a measurement room (006 FR-18).
+async function fullRoom(browser, base) {
+  const room = newRoom(base, true);
+  const seeders = await seed(room, "002", (i) => strokeMessages(i, STROKE_POINTS));
+  for (const s of seeders.slice(1)) s.ws.close(1000); // one stays, so the room exists
+  // NFR-2: a tab joining the full room, from its Connected frame to the frame showing every point.
+  const times = [];
+  console.log(`002 NFR-2 ${room.page}`);
+  for (let i = 1; i <= JOINS; i++) {
+    // NFR-2 diagnosis: the same join with no browser and nothing drawn, so the server and network alone.
+    const raw = await rawBoard(room);
+    raw.ws.close(1000);
+    await checkRoom(room);
+    console.log(`  raw ${i} (Node, no browser): welcome ${raw.welcomed.toFixed(0)}, last board msg ${raw.last.toFixed(0)} ms (${raw.msgs}), longest gap ${raw.gap.toFixed(0)} ms`);
+    times.push((await timedJoin(browser, room, i)).ms);
+  }
+  console.log(`  ${await checkRoom(room, true)}`);
+  const m = median(times);
+  console.log(`  median ${m.toFixed(0)} ms: ${m <= JOIN_MAX_MS ? "PASS" : "FAIL"} (target: <= ${JOIN_MAX_MS} ms)`);
+  if (m > JOIN_MAX_MS) process.exitCode = 1;
+
+  // NFR-4: spec 001 NFR-1 with the full board, only the two measuring tabs in the room.
+  const { close, a, b } = await pair(browser, room);
+  for (const tab of [a, b]) if (!(await full(tab.lines, 30_000))) throw new Error("002 NFR-4: a tab never showed the full board");
+  seeders[0].ws.close(1000);
+  await sleep(1500); // the seeder's removal reaches both tabs
+  await cursorLatency("002 NFR-4", room, a, b);
+  await close();
+}
+
+// Spec 006 NFR-1: one join to a full saved room that nobody is in, with its evidence. [before]: the wake before everyone
+// left, or before the deploy.
+async function savedJoin(browser, room, n, before) {
+  const { ms, welcome } = await timedJoin(browser, room, n);
+  const wake = welcome?.wake;
+  console.log(`    wake ${before} before, ${wake ?? "none"} now, on version ${welcome?.version ?? "unknown"}: ${readFromStorage(before, wake) ? "read from storage" : "no evidence of a reading, so it does not count"}`);
+  return { ms, before, wake };
+}
+
+function savedJoinsResult(label, joins) {
+  const { counted, median, ok } = savedJoinsVerdict(joins);
+  console.log(`${label}: median ${median.toFixed(0)} ms of ${counted} joins read from storage: ${ok ? "PASS" : "FAIL"} (target: <= ${JOIN_MAX_MS} ms, the median of ${JOINS} that count)`);
+  if (!ok) process.exitCode = 1;
+}
+
+// Fills a saved room (spec 002's shape) and checks that it is full; its wake, by which a later join shows that it read it.
+async function drawFull(room, label) {
+  await seed(room, label, (i) => strokeMessages(i, STROKE_POINTS));
+  const c = await rawBoard(room);
+  if (c.ids.length !== STROKES) throw new Error(`${label}: ${c.ids.length} strokes drawn, not ${STROKES}`);
+  return c.welcome.wake;
+}
+
+// Spec 006 NFR-1 (a), then the worst case saved and brought back, in the same room (plan Tools).
+async function savedRoom(browser, base) {
+  const room = newRoom(base);
+  let before = await drawFull(room, "006 NFR-1 (a)");
+  closeRaw();
+  console.log(`006 NFR-1 (a) ${room.page}`);
+  const joins = [];
+  for (let i = 1; i <= JOINS; i++) {
+    await sleep(LEFT_MS);
+    joins.push(await savedJoin(browser, room, i, before));
+    before = joins.at(-1).wake ?? before;
+  }
+  savedJoinsResult("006 NFR-1 (a)", joins);
+  await worstCase(browser, room).catch((e) => console.log(`006 worst case: not recorded (${e.message.split("\n")[0]})`));
+}
+
+// Spec 006 D13, before the upload: [file] gets { version, rooms: [{ id, wake }] }, { skipped }, or also a reason when they
+// could not be drawn. The ids go in first, so that the rooms are emptied after the upload whatever happens here.
+async function fullBefore(file, base) {
+  let record = {};
+  try {
+    VERSION = await learnVersion(base);
+    const full = Array.from({ length: JOINS }, () => newRoom(base));
+    const first = await rawJoin(full[0]);
+    first.ws.close(1000);
+    if (first.welcome.wake === undefined) record = { skipped: `the previous deploy (${VERSION}) saves nothing: its welcome has no wake` };
+    else {
+      record = { version: VERSION, rooms: full.map(({ id }) => ({ id })) };
+      await writeFile(file, JSON.stringify({ ...record, reason: "the drawing did not finish" }));
+      // One after another: drawn all at once on a local server, seeders went over the 30 messages a second (002 FR-27).
+      for (const [i, room] of full.entries()) {
+        record.rooms[i].wake = await drawFull(room, `006 NFR-1 (b) room ${i + 1}`);
+        closeRaw();
+      }
+    }
+    console.log(record.skipped ?? `drew ${JOINS} full rooms before the upload, on ${VERSION}`);
+  } catch (e) {
+    record.reason = String(e.message).split("\n")[0];
+    console.log(`could not draw the full rooms before the upload (${record.reason}); reported after it`);
+  }
+  closeRaw();
+  await writeFile(file, JSON.stringify(record));
+}
+
+// Spec 006 D13, after the upload: NFR-1 (b), the first join of each room since the deploy, then every one is emptied.
+async function fullAfter(file, base) {
+  const label = "006 NFR-1 (b)";
+  let before;
+  try {
+    before = JSON.parse(await readFile(file, "utf8"));
+  } catch (e) {
+    before = { reason: `no record of them in ${file}: ${e.code ?? e.message}` };
+  }
+  if (before.skipped) return console.log(`SKIP ${label}: ${before.skipped}`);
+  const full = (before.rooms ?? []).map(({ id }) => newRoom(base, false, id));
+  try {
+    VERSION = await learnVersion(base);
+    const problem = fullRoomsProblem(before, VERSION);
+    if (problem !== null) return report(label, problem);
+    console.log(`${label}: ${JOINS} rooms drawn on ${before.version}, joined first on ${VERSION}`);
+    await withBrowser((browser) =>
+      attempt(browser, label, async () => {
+        const joins = [];
+        for (const [i, room] of full.entries()) joins.push(await savedJoin(browser, room, i + 1, before.rooms[i].wake));
+        savedJoinsResult(label, joins);
+      }),
+    );
+  } catch (e) {
+    report(label, e.message);
   } finally {
-    for (const s of seeders) s.ws.close();
+    await emptyRooms(); // FR-17
   }
 }
 
@@ -610,18 +940,17 @@ const CUT_RUN = {
 // erase or cut); the first result is the other tab's [run.shown], the second
 // the erasing tab's.
 async function eraseRun(browser, base, run) {
-  const id = roomId();
-  const url = roomLink(base, id);
+  const room = newRoom(base);
   const contexts = [await browser.newContext(), await browser.newContext()];
   let seeders = []; // the room's seeders; closed in the finally too on an early return
+  const tabs = [];
   const fail = (msg) => {
     console.log(`FAIL ${run.label}: ${msg}`);
     process.exitCode = 1;
   };
   try {
-    const tabs = [];
     for (const name of ["A", "B"]) {
-      const tab = await open(contexts[tabs.length], url);
+      const tab = await open(contexts[tabs.length], room);
       tabs.push(tab);
       const s = await status(tab.lines, 30_000);
       if (s?.status !== "connected") {
@@ -629,7 +958,7 @@ async function eraseRun(browser, base, run) {
         return;
       }
     }
-    seeders = await seed(base, id, run.label, run.generator);
+    seeders = await seed(room, run.label, run.generator);
     for (const s of seeders) s.ws.close(1000);
     await sleep(1500); // the seeders' leaves reach both tabs; only A and B remain
     for (const [name, tab] of [["A", tabs[0]], ["B", tabs[1]]]) {
@@ -675,9 +1004,10 @@ async function eraseRun(browser, base, run) {
     await sleep(1500); // trailing shown lines
     const from = of(run.logged);
     for (const [[label, what, limit], tab] of [[run.results[0], b], [run.results[1], a]]) {
-      eraseLatency(label, url, what, from, tab.lines.filter((l) => l.kind === run.shown), limit, [run.logged, run.shown]);
+      eraseLatency(label, room.page, what, from, tab.lines.filter((l) => l.kind === run.shown), limit, [run.logged, run.shown]);
     }
   } finally {
+    printBlocked(tabs);
     for (const s of seeders) s.ws.close();
     await Promise.all(contexts.map((c) => c.close()));
   }
@@ -745,102 +1075,57 @@ async function reconnectRun(browser, base, tool, trials) {
 
 const QUIET_BOARD_MS = 3000; // no board change for this long: the join has shown everything
 
-// A keyed join (spec 004) over Node's WebSocket: the bytes of every message from
-// welcome to ready, both included, and how many were erase messages.
-async function rawKeyedJoin(wsUrl) {
-  const t0 = performance.now();
-  const ws = new WebSocket(withV(`${wsUrl}?tab=${roomId()}&conn=0&seen=0`));
-  let bytes = 0, erases = 0, messages = 0, welcome = null;
-  const done = new Promise((resolve, reject) => {
-    ws.onmessage = (e) => {
-      const data = String(e.data);
-      if (data.startsWith('{"type":"ping"')) return ws.send('{"type":"pong"}');
-      if (data.startsWith('{"type":"welcome"')) welcome = performance.now() - t0;
-      if (welcome === null) return;
-      bytes += Buffer.byteLength(data);
-      messages++;
-      if (data.startsWith('{"type":"erase"')) erases++;
-      if (data.startsWith('{"type":"ready"')) resolve();
-    };
-    ws.onclose = () => reject(new Error(`closed after ${messages} messages`));
-  });
-  try {
-    await Promise.race([done, sleep(60_000).then(() => Promise.reject(new Error(`timeout after ${messages} messages`)))]);
-    return `${bytes} bytes in ${messages} messages from welcome to ready (${erases} erase), ready ${(performance.now() - t0).toFixed(0)} ms after the request`;
-  } catch (e) {
-    return `failed: ${e.message}`;
-  } finally {
-    ws.onclose = null;
-    ws.close(1000);
+// Spec 005 FR-23's worst case (005 plan: Worst case), saved and brought back (spec 006), record only: in the full room of
+// NFR-1 (a), a removal of every odd stretch of each stroke (500 pieces each, 100 erase messages of 5); everyone leaves;
+// the first tab to join again is timed from Connected to its last board change (none for 3 s), then a raw join counts
+// the board's bytes. Never fails the run.
+async function worstCase(browser, room) {
+  await sleep(LEFT_MS);
+  const eraser = await rawBoard(room);
+  const removals = worstCaseRemovals(eraser.ids.sort((x, y) => x - y));
+  for (const m of removals) {
+    eraser.ws.send(m);
+    await sleep(SEED_GAP_MS);
   }
-}
-
-// Spec 005 FR-23's worst case (plan: Worst case, R1), record only: a spec 002
-// shape room of 500 strokes of 500 points, then a removal of every odd stretch
-// of each (500 pieces each, 100 erase messages of 5, spread over the seeders);
-// a keyed raw join counts the board's bytes, and browser tabs' joins are timed
-// as 002 NFR-2's, from Connected to the last board change (no change for 3 s).
-// Never fails the run.
-async function worstCase(browser, base) {
-  const id = roomId();
-  const url = roomLink(base, id);
-  let seeders = [];
-  try {
-    seeders = await seed(base, id, "005 worst case", (i) => strokeMessages(i, STROKE_POINTS));
-    const removals = worstCaseRemovals(seeders.flatMap((s) => s.ids).sort((x, y) => x - y));
-    await Promise.all(
-      seeders.map(async (s, k) => {
-        for (let m = k; m < removals.length; m += SEEDERS) {
-          s.ws.send(removals[m]);
-          await sleep(SEED_GAP_MS);
-        }
-      }),
-    );
-    await sleep(1500); // the last removals are applied
-    if (seeders.some((s) => s.closed)) throw new Error("a seeder was closed while sending the removals");
-    for (const s of seeders.slice(1)) s.ws.close(1000); // one stays, so the room exists
-    const wsUrl = new URL(`/ws/${id}`, url.replace(/^http/, "ws")).href;
-    console.log(`005 worst case ${url} (record only)`);
-    console.log(`  ${removals.length} erase messages of up to 5 removals, largest ${Math.max(...removals.map((m) => Buffer.byteLength(m)))} bytes`);
-    console.log(`  raw keyed join: ${await rawKeyedJoin(wsUrl)}`);
-    const times = [];
-    for (let i = 0; i < JOINS; i++) {
-      const context = await browser.newContext();
-      try {
-        const tab = await open(context, url);
-        const s = await status(tab.lines, 30_000);
-        const f = s?.status === "connected" ? await full(tab.lines, 60_000) : null;
-        let last = f;
-        for (const end = Date.now() + 60_000; f && Date.now() < end; await sleep(200)) {
-          last = tab.lines.findLast((l) => l.kind === "board");
-          if (performance.timeOrigin + performance.now() - last.t > QUIET_BOARD_MS) break;
-        }
-        const ms = f ? last.t - s.t : Infinity;
-        times.push(ms);
-        console.log(`  join ${i + 1}: ${f ? `${ms.toFixed(0)} ms from Connected to the last board change` : `not shown (${s?.status ?? "timeout"})`}`);
-      } finally {
-        await context.close();
-      }
-    }
-    console.log(`  median ${median(times).toFixed(0)} ms, max ${Math.max(...times).toFixed(0)} ms (record only; the server answers a joining tab within 15 s)`);
-  } catch (e) {
-    console.log(`005 worst case: not recorded (${e.message})`);
-  } finally {
-    for (const s of seeders) s.ws.close();
+  await sleep(1500); // the last removals are applied
+  if (eraser.closed) throw new Error("the eraser was closed while sending the removals");
+  eraser.ws.close(1000);
+  await sleep(LEFT_MS);
+  console.log(`006 worst case ${room.page} (record only)`);
+  console.log(`  ${removals.length} erase messages of up to 5 removals, largest ${Math.max(...removals.map((m) => Buffer.byteLength(m)))} bytes`);
+  const context = await browser.newContext();
+  const tab = await open(context, room);
+  const s = await status(tab.lines, 30_000);
+  const f = s?.status === "connected" ? await full(tab.lines, 60_000) : null;
+  let last = f;
+  for (const end = Date.now() + 60_000; f && Date.now() < end; await sleep(200)) {
+    last = tab.lines.findLast((l) => l.kind === "board");
+    if (performance.timeOrigin + performance.now() - last.t > QUIET_BOARD_MS) break;
   }
+  const wake = tab.welcomes[0]?.wake;
+  console.log(`  first tab: ${f ? `${(last.t - s.t).toFixed(0)} ms from Connected to the last board change` : `not shown (${s?.status ?? "timeout"})`} (record only; the server answers a joining tab within 15 s)`);
+  console.log(`    wake ${eraser.welcome.wake} before, ${wake ?? "none"} now: ${readFromStorage(eraser.welcome.wake, wake) ? "read from storage" : "no evidence of a reading"}`);
+  if (f) await printBreakdown(tab, f);
+  await context.close();
+  await sleep(LEFT_MS);
+  const raw = await rawBoard(room);
+  raw.ws.close(1000);
+  console.log(`  raw join, read again: ${raw.bytes} bytes in ${raw.messages} messages from welcome to ready (${raw.ids.length} strokes, ${raw.erases} erase), welcome ${raw.welcomed.toFixed(0)}, ready ${raw.ready.toFixed(0)} ms after the request`);
 }
 
 // A route's close() is a promise that may reject once the other side is gone.
 const quiet = (p) => Promise.resolve(p).catch(() => {});
 
 async function reconnectTrial(browser, base, k, tool) {
-  const url = roomLink(base);
+  const room = newRoom(base);
   const now = () => performance.timeOrigin + performance.now(); // the tabs' clock (Q22)
   const contexts = [];
+  const tabs = [];
   try {
-    console.log(`${tool === "stroke" ? "004" : "005 NFR-6"} trial ${k} ${url}`);
+    console.log(`${tool === "stroke" ? "004" : "005 NFR-6"} trial ${k} ${room.page}`);
     contexts.push(await browser.newContext());
-    const b = await open(contexts[0], url);
+    const b = await open(contexts[0], room);
+    tabs.push(b);
     await connected(b);
     await b.page.bringToFront();
     await b.page.mouse.move(100, 300);
@@ -889,7 +1174,8 @@ async function reconnectTrial(browser, base, k, tool) {
         quiet(server.close());
       };
     });
-    const a = await open(contexts[1], url);
+    const a = await open(contexts[1], room);
+    tabs.push(a);
     await connected(a);
     if (sockets.length !== 1 || sockets[0].conn !== "0") throw new Error(`A was not admitted at its first attempt (${sockets.length} attempts)`);
     if (!(await waitFor(a.lines, (l) => l.kind === "board" && l.strokes === 1 && l.points === bPoints.length, 10_000)))
@@ -963,22 +1249,35 @@ async function reconnectTrial(browser, base, k, tool) {
     for (const l of b.lines.filter((l) => l.kind === "status" && l.status === "reconnecting")) losses.push(`B Reconnecting at ${rel(l.t)} from the restore`);
     return { nfr1, nfr2, losses };
   } finally {
+    printBlocked(tabs);
     await Promise.all(contexts.map((c) => c.close()));
   }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   // Local runs (005 T9): --runs picks runs from RUNS, --trials sets the trials of each kind.
+  // --full-before and --full-after: spec 006 NFR-1 (b), from the deploy workflow.
   const args = process.argv.slice(2);
+  const usage = () => {
+    console.error(
+      `usage: node tools/measure.mjs <base URL> [--runs ${RUNS.join(",")}] [--trials <n>]\n` +
+        "       node tools/measure.mjs --full-before <file> <base URL>\n" +
+        "       node tools/measure.mjs --full-after <file> <base URL>",
+    );
+    process.exit(2);
+  };
+  if (args[0] === "--full-before" || args[0] === "--full-after") {
+    if (args.length !== 3) usage();
+    if (args[0] === "--full-after") await fullAfter(args[1], args[2]);
+    else await fullBefore(args[1], args[2]).catch((e) => console.log(`--full-before: ${e.message}`)); // it never stops a deploy
+    process.exit();
+  }
   const option = (name) => {
     const at = args.indexOf(name);
     return at < 0 ? undefined : args.splice(at, 2)[1] ?? "";
   };
   const runs = option("--runs")?.split(",");
   const trials = option("--trials");
-  if (args.length !== 1 || runs?.some((r) => !RUNS.includes(r)) || (trials !== undefined && !/^[1-9][0-9]*$/.test(trials))) {
-    console.error(`usage: node tools/measure.mjs <base URL> [--runs ${RUNS.join(",")}] [--trials <n>]`);
-    process.exit(2);
-  }
+  if (args.length !== 1 || runs?.some((r) => !RUNS.includes(r)) || (trials !== undefined && !/^[1-9][0-9]*$/.test(trials))) usage();
   await main(args[0], { runs, trials: trials === undefined ? undefined : Number(trials) });
 }
